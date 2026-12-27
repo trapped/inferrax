@@ -451,6 +451,7 @@ const OP_N2_DENSE_F16_GEMV: u32 = 41;
 const OP_N2_HEAD_SCATTER_GREEDY: u32 = 42;
 const OP_N2_DRAFT_TAP_MIX: u32 = 43;
 const OP_N2_HEAD_SCATTER_GREEDY_MULTI: u32 = 44;
+const OP_N2_RMS_ROT_Q: u32 = 45;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -951,6 +952,62 @@ impl OpsTape {
             self.extra_projs.push(forget);
             self.extra_projs.push(gain);
             self.extra_bufs.push(nsq.unwrap_or(OpsBuf::NULL));
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: rank as u32, dim: hidden as u32, has_gamma: 0, has_resid: 0, eps: 0.0, norm_offset: 0.0 },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Batched single-pass MessagePairNorm + FP16 down_proj for 1..=3 Neutrino-2 controllers (#5).
+    pub fn n2_msg_ctrl_down_batch_f16(
+        &mut self,
+        items: &[(OpsBuf, OpsBuf, OpsBuf, OpsBuf)],
+        count: usize,
+        hidden: usize,
+        rank: usize,
+        eps: f32,
+    ) {
+        debug_assert!(!items.is_empty() && items.len() <= 3);
+        let pstart = self.extra_bufs.len();
+        let mut c = Self::blank(OP_MSG_CTRL_DOWN_BATCH);
+        c.flags = 1;
+        c.count = count as u32;
+        c.aux_u32 = ((pstart as u32) << 8) | (items.len() as u32);
+        for (k, &(x, msg, down_w, hid)) in items.iter().enumerate() {
+            c.b[k] = x;
+            c.b[3 + k] = msg;
+            c.b[6 + k] = hid;
+            c.b[9 + k] = OpsBuf::NULL;
+            self.extra_bufs.push(down_w);
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: rank as u32, dim: hidden as u32, has_gamma: 0, has_resid: 0, eps, norm_offset: 0.0 },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Batched MessageController forget+gain FP16 proj + gate apply for 1..=3 Neutrino-2 controllers (#5).
+    pub fn n2_msg_gate_batch_f16(
+        &mut self,
+        items: &[(OpsBuf, OpsBuf, OpsBuf, OpsBuf, OpsBuf, OpsBuf)],
+        count: usize,
+        hidden: usize,
+        rank: usize,
+    ) {
+        debug_assert!(!items.is_empty() && items.len() <= 3);
+        let pstart = self.extra_bufs.len();
+        let mut c = Self::blank(OP_MSG_GATE_BATCH);
+        c.flags = 1;
+        c.count = count as u32;
+        c.aux_u32 = ((pstart as u32) << 8) | (items.len() as u32);
+        for (k, &(x, msg, hid, forget_w, gain_w, out)) in items.iter().enumerate() {
+            c.b[k] = x;
+            c.b[3 + k] = msg;
+            c.b[6 + k] = hid;
+            c.b[9 + k] = out;
+            self.extra_bufs.push(forget_w);
+            self.extra_bufs.push(gain_w);
         }
         c.p = OpsParamsUnion {
             norm: OpsNormParams { count: rank as u32, dim: hidden as u32, has_gamma: 0, has_resid: 0, eps: 0.0, norm_offset: 0.0 },
@@ -1950,6 +2007,49 @@ impl OpsTape {
         c.b[0] = mid_rot; c.b[1] = top_ids; c.b[2] = top_wts; c.b[3] = dn_pay; c.b[4] = dn_al; c.b[5] = meta; c.b[6] = lut; c.b[7] = out;
         c.p = OpsParamsUnion {
             n2: OpsN2Params { count: count as u32, rows: hidden as u32, cols: inter as u32, aux0: top_k as u32, ..Default::default() },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused MoE Trellis Down + deterministic reduce + static k=4 mlp_sconv + optional resid/conv_hist (#3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn n2_moe_trellis_dn_acc_sconv(
+        &mut self,
+        mid_rot: OpsBuf, top_ids: OpsBuf, top_wts: OpsBuf,
+        dn_pay: OpsBuf, dn_al: OpsBuf, meta: OpsBuf, lut: OpsBuf,
+        conv_w: OpsBuf, conv_state: OpsBuf, resid: Option<OpsBuf>, conv_hist: Option<OpsBuf>,
+        out: OpsBuf,
+        count: usize, top_k: usize, hidden: usize, inter: usize, inv_scale: f32,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.push(conv_w);
+        self.extra_bufs.push(conv_state);
+        self.extra_bufs.push(resid.unwrap_or(OpsBuf::NULL));
+        self.extra_bufs.push(conv_hist.unwrap_or(OpsBuf::NULL));
+        let mut c = Self::blank(OP_N2_MOE_TRELLIS_DN_ACC);
+        c.flags = 1;
+        c.bytes = bstart as u64;
+        c.b[0] = mid_rot; c.b[1] = top_ids; c.b[2] = top_wts; c.b[3] = dn_pay; c.b[4] = dn_al; c.b[5] = meta; c.b[6] = lut; c.b[7] = out;
+        let flags = u32::from(conv_hist.is_some()) | (u32::from(resid.is_some()) << 1);
+        c.p = OpsParamsUnion {
+            n2: OpsN2Params { count: count as u32, rows: hidden as u32, cols: inter as u32, aux0: top_k as u32, aux1: flags, f0: inv_scale, ..Default::default() },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused RMSNorm + optional unrotated norm write + FWHT + Q rotation (#2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn n2_rms_rot_q(
+        &mut self,
+        x: OpsBuf, gamma: OpsBuf, sg: OpsBuf, qmat: OpsBuf,
+        out_rot: OpsBuf, out_norm: Option<OpsBuf>,
+        count: usize, qdim: usize, hdim: usize, eps: f32,
+    ) {
+        let mut c = Self::blank(OP_N2_RMS_ROT_Q);
+        c.b[0] = x; c.b[1] = gamma; c.b[2] = sg; c.b[3] = qmat; c.b[4] = out_rot;
+        c.b[5] = out_norm.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            n2: OpsN2Params { count: count as u32, rows: hdim as u32, cols: qdim as u32, aux0: u32::from(out_norm.is_some()), f0: eps, ..Default::default() },
         };
         self.cmds.push(c);
     }
@@ -3977,6 +4077,181 @@ mod tests {
                 assert_eq!(g_i, best_i, "n2_head_scatter_greedy_multi tok={tok} id mismatch");
                 assert!((g_v - best_v).abs() < 1e-3, "n2_head_scatter_greedy_multi tok={tok} val diff");
             }
+        }
+
+        // 10. Wave 2A: n2_msg_ctrl_down_batch_f16 + n2_msg_gate_batch_f16, n2_dense_f16_gemv_dm4,
+        //     n2_rms_rot_q, and n2_moe_trellis_dn_acc_sconv.
+        {
+            let (h, rank, count, eps) = (64usize, 16usize, 4usize, 1e-5f32);
+            let xs: [Vec<f32>; 3] = [det_vec(count * h, 201, 0.5), det_vec(count * h, 202, 0.5), det_vec(count * h, 203, 0.5)];
+            let ms: [Vec<f32>; 3] = [det_vec(count * h, 211, 0.5), det_vec(count * h, 212, 0.5), det_vec(count * h, 213, 0.5)];
+            let dws: [Vec<f32>; 3] = [
+                det_vec(rank * 2 * h, 221, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(rank * 2 * h, 222, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(rank * 2 * h, 223, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+            ];
+            let fws: [Vec<f32>; 3] = [
+                det_vec(h * rank, 231, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(h * rank, 232, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(h * rank, 233, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+            ];
+            let gws: [Vec<f32>; 3] = [
+                det_vec(h * rank, 241, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(h * rank, 242, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+                det_vec(h * rank, 243, 0.2).into_iter().map(|v| f16::from_f32(v).to_f32()).collect(),
+            ];
+            let xbs: Vec<_> = xs.iter().map(|v| upload_f32(&gpu, v)).collect();
+            let mbs: Vec<_> = ms.iter().map(|v| upload_f32(&gpu, v)).collect();
+            let dwbs: Vec<_> = dws.iter().map(|v| upload_f16(&gpu, v)).collect();
+            let fwbs: Vec<_> = fws.iter().map(|v| upload_f16(&gpu, v)).collect();
+            let gwbs: Vec<_> = gws.iter().map(|v| upload_f16(&gpu, v)).collect();
+            let hbs: Vec<_> = (0..3).map(|_| OpsBuffer::new(&gpu, count * rank * 4, true).unwrap()).collect();
+            let obs: Vec<_> = (0..3).map(|_| OpsBuffer::new(&gpu, count * h * 4, true).unwrap()).collect();
+            for &tc in &[1usize, count] {
+                let mut tape = OpsTape::default();
+                let d_items: Vec<_> = (0..3).map(|c| (xbs[c].as_buf(), mbs[c].as_buf(), dwbs[c].as_buf(), hbs[c].as_buf())).collect();
+                let g_items: Vec<_> = (0..3).map(|c| (xbs[c].as_buf(), mbs[c].as_buf(), hbs[c].as_buf(), fwbs[c].as_buf(), gwbs[c].as_buf(), obs[c].as_buf())).collect();
+                tape.n2_msg_ctrl_down_batch_f16(&d_items, tc, h, rank, eps);
+                tape.n2_msg_gate_batch_f16(&g_items, tc, h, rank);
+                tape.execute(&gpu, &[]).unwrap();
+                for c in 0..3 {
+                    let mut ref_o = vec![0.0f32; tc * h];
+                    for t in 0..tc {
+                        let xv = &xs[c][t * h..(t + 1) * h];
+                        let mv = &ms[c][t * h..(t + 1) * h];
+                        let inv_x = (xv.iter().map(|v| v * v).sum::<f32>() / h as f32 + eps).sqrt().recip();
+                        let inv_m = (mv.iter().map(|v| v * v).sum::<f32>() / h as f32 + eps).sqrt().recip();
+                        let mut hid = vec![0.0f32; rank];
+                        for r in 0..rank {
+                            let mut s = 0.0f32;
+                            for j in 0..h { s += dws[c][r * 2 * h + j] * (xv[j] * inv_x) + dws[c][r * 2 * h + h + j] * (mv[j] * inv_m); }
+                            hid[r] = s;
+                        }
+                        for j in 0..h {
+                            let f: f32 = (0..rank).map(|r| fws[c][j * rank + r] * hid[r]).sum();
+                            let g: f32 = (0..rank).map(|r| gws[c][j * rank + r] * hid[r]).sum();
+                            ref_o[t * h + j] = (1.0 - f.tanh()) * xv[j] + g.tanh() * mv[j];
+                        }
+                    }
+                    let d = max_abs_diff(obs[c].as_slice::<f32>(tc * h), &ref_o);
+                    assert!(d < 1e-3, "n2_msg_ctrl_f16 count={tc} c={c} diff={d}");
+                }
+            }
+        }
+        {
+            let (rows, cols) = (36usize, 64usize);
+            let w: Vec<f32> = det_vec(rows * cols, 251, 0.3).into_iter().map(|v| f16::from_f32(v).to_f32()).collect();
+            let wb = upload_f16(&gpu, &w);
+            for &count in &[4usize, 6usize] {
+                let x = det_vec(count * cols, 252 + count as u32, 0.5);
+                let xb = upload_f32(&gpu, &x);
+                let ob = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                let mut ref_o = vec![0.0f32; count * rows];
+                for t in 0..count {
+                    for r in 0..rows {
+                        ref_o[t * rows + r] = (0..cols).map(|k| w[r * cols + k] * x[t * cols + k]).sum();
+                    }
+                }
+                let mut tape = OpsTape::default();
+                tape.n2_dense_f16_gemv(xb.as_buf(), wb.as_buf(), ob.as_buf(), count, rows, cols, false);
+                tape.execute(&gpu, &[]).unwrap();
+                let d = max_abs_diff(ob.as_slice::<f32>(count * rows), &ref_o);
+                assert!(d < 1e-4, "n2_dense_f16_dm4 count={count} diff={d}");
+            }
+        }
+        {
+            let (qdim, hdim, count, eps) = (3usize, 64usize, 4usize, 1e-5f32);
+            let dim = qdim * hdim;
+            let x = det_vec(count * dim, 261, 0.5);
+            let gamma = det_vec(dim, 262, 0.3).into_iter().map(|v| v + 1.0).collect::<Vec<_>>();
+            let sg: Vec<f32> = (0..dim).map(|i| if (i * 17 + 3) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+            let qmat = det_vec(qdim * qdim, 263, 0.4);
+            let mut ref_n = vec![0.0f32; count * dim];
+            let mut ref_r = vec![0.0f32; count * dim];
+            for t in 0..count {
+                let xt = &x[t * dim..(t + 1) * dim];
+                let inv = (xt.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps).sqrt().recip();
+                let mut buf = vec![0.0f32; dim];
+                for k in 0..dim {
+                    ref_n[t * dim + k] = xt[k] * inv * gamma[k];
+                    buf[k] = ref_n[t * dim + k] * sg[k];
+                }
+                for q in 0..qdim {
+                    let mut step = 1usize;
+                    while step < hdim {
+                        let base = q * hdim;
+                        for i in (0..hdim).step_by(step * 2) {
+                            for j in 0..step {
+                                let a = buf[base + i + j]; let b = buf[base + i + j + step];
+                                buf[base + i + j] = a + b; buf[base + i + j + step] = a - b;
+                            }
+                        }
+                        step *= 2;
+                    }
+                }
+                let inv_s = (hdim as f32).sqrt().recip();
+                for i in 0..qdim {
+                    for b in 0..hdim {
+                        let mut acc = 0.0f32;
+                        for j in 0..qdim { acc += qmat[i * qdim + j] * buf[j * hdim + b]; }
+                        ref_r[t * dim + i * hdim + b] = acc * inv_s;
+                    }
+                }
+            }
+            let xb = upload_f32(&gpu, &x); let gb = upload_f32(&gpu, &gamma);
+            let sb = upload_f32(&gpu, &sg); let qb = upload_f32(&gpu, &qmat);
+            let rot_b = OpsBuffer::new(&gpu, count * dim * 4, true).unwrap();
+            let norm_b = OpsBuffer::new(&gpu, count * dim * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_rms_rot_q(xb.as_buf(), gb.as_buf(), sb.as_buf(), qb.as_buf(), rot_b.as_buf(), Some(norm_b.as_buf()), count, qdim, hdim, eps);
+            tape.execute(&gpu, &[]).unwrap();
+            assert!(max_abs_diff(norm_b.as_slice::<f32>(count * dim), &ref_n) < 1e-4, "n2_rms_rot_q norm mismatch");
+            assert!(max_abs_diff(rot_b.as_slice::<f32>(count * dim), &ref_r) < 1e-4, "n2_rms_rot_q rot mismatch");
+        }
+        {
+            // Verify fused dn_acc_sconv matches separate dn_acc + short_conv_tree + conv_hist!
+            let (n_exp, top_k, hidden, inter, count, rate) = (4usize, 2usize, 64usize, 576usize, 4usize, 4usize);
+            let mut dn_pay = Vec::new();
+            let mut meta = vec![0u32; n_exp * 4];
+            let mut dn_al = Vec::new();
+            for e in 0..n_exp {
+                meta[e * 4 + 1] = rate as u32;
+                meta[e * 4 + 3] = dn_pay.len() as u32;
+                let len = hidden * 18 * rate;
+                dn_pay.extend((0..len).map(|i| ((i * 53 + e * 29 + 7) & 0xFF) as u8));
+                dn_al.extend(det_vec(hidden, 270 + e as u32, 0.04).into_iter().map(|v| f16::from_f32(v.abs() + 0.01).to_f32()));
+            }
+            let mr = det_vec(count * top_k * inter, 281, 0.25);
+            let top_ids: Vec<u32> = (0..count * top_k).map(|s| ((s * 3 + 1) % n_exp) as u32).collect();
+            let top_wts: Vec<f32> = (0..count * top_k).map(|s| 0.4 + 0.1 * (s as f32)).collect();
+            let cw = det_vec(hidden * 4, 282, 0.2);
+            let cs_init = det_vec(3 * hidden, 283, 0.3);
+            let resid = det_vec(count * hidden, 284, 0.4);
+            let inv_s = 5.0f32.sqrt().recip();
+
+            let mrb = upload_f32(&gpu, &mr); let tidb = upload_u32(&gpu, &top_ids); let twtb = upload_f32(&gpu, &top_wts);
+            let dpb = upload_u8(&gpu, &dn_pay); let dab = upload_f16(&gpu, &dn_al); let mb = upload_u32(&gpu, &meta);
+            let cwb = upload_f32(&gpu, &cw); let resb = upload_f32(&gpu, &resid);
+
+            let cs1 = upload_f32(&gpu, &cs_init);
+            let ch1 = OpsBuffer::new(&gpu, (3 + count) * hidden * 4, true).unwrap();
+            let tmp = OpsBuffer::new(&gpu, count * hidden * 4, false).unwrap();
+            let out1 = OpsBuffer::new(&gpu, count * hidden * 4, true).unwrap();
+            let mut t1 = OpsTape::default();
+            t1.n2_moe_trellis_dn_acc(mrb.as_buf(), tidb.as_buf(), twtb.as_buf(), dpb.as_buf(), dab.as_buf(), mb.as_buf(), lut_b.as_buf(), tmp.as_buf(), count, top_k, hidden, inter);
+            t1.short_conv_tree(tmp.as_buf(), cwb.as_buf(), cs1.as_buf(), Some(resb.as_buf()), out1.as_buf(), Some(ch1.as_buf()), None, count, hidden, inv_s);
+            t1.execute(&gpu, &[]).unwrap();
+
+            let cs2 = upload_f32(&gpu, &cs_init);
+            let ch2 = OpsBuffer::new(&gpu, (3 + count) * hidden * 4, true).unwrap();
+            let out2 = OpsBuffer::new(&gpu, count * hidden * 4, true).unwrap();
+            let mut t2 = OpsTape::default();
+            t2.n2_moe_trellis_dn_acc_sconv(mrb.as_buf(), tidb.as_buf(), twtb.as_buf(), dpb.as_buf(), dab.as_buf(), mb.as_buf(), lut_b.as_buf(), cwb.as_buf(), cs2.as_buf(), Some(resb.as_buf()), Some(ch2.as_buf()), out2.as_buf(), count, top_k, hidden, inter, inv_s);
+            t2.execute(&gpu, &[]).unwrap();
+
+            assert!(max_abs_diff(out1.as_slice::<f32>(count * hidden), out2.as_slice::<f32>(count * hidden)) < 1e-5, "dn_acc_sconv out mismatch");
+            assert!(max_abs_diff(cs1.as_slice::<f32>(3 * hidden), cs2.as_slice::<f32>(3 * hidden)) < 1e-5, "dn_acc_sconv state mismatch");
+            assert!(max_abs_diff(ch1.as_slice::<f32>((3 + count) * hidden), ch2.as_slice::<f32>((3 + count) * hidden)) < 1e-5, "dn_acc_sconv hist mismatch");
         }
     }
 }

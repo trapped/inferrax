@@ -897,10 +897,7 @@ struct N2Scratch {
     prelude_x: OpsBuffer,
     bank: OpsBuffer,
     messages: OpsBuffer,
-    msg_pair: [OpsBuffer; 3],
     msg_hid: [OpsBuffer; 3],
-    msg_forget: [OpsBuffer; 3],
-    msg_gain: [OpsBuffer; 3],
     route_logits: OpsBuffer,
     top_ids: OpsBuffer,
     top_wts: OpsBuffer,
@@ -956,25 +953,10 @@ impl N2Scratch {
             prelude_x: OpsBuffer::new(gpu, cap * h * 4, false)?,
             bank: OpsBuffer::new(gpu, max_blocks * cap * h * 4, false)?,
             messages: OpsBuffer::new(gpu, 4 * cap * h * 4, false)?,
-            msg_pair: [
-                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
-            ],
             msg_hid: [
                 OpsBuffer::new(gpu, cap * cfg.gate_rank * 4, false)?,
                 OpsBuffer::new(gpu, cap * cfg.gate_rank * 4, false)?,
                 OpsBuffer::new(gpu, cap * cfg.gate_rank * 4, false)?,
-            ],
-            msg_forget: [
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
-            ],
-            msg_gain: [
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
-                OpsBuffer::new(gpu, cap * h * 4, false)?,
             ],
             route_logits: OpsBuffer::new(gpu, cap * cfg.n_experts * 4, false)?,
             top_ids: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
@@ -1842,9 +1824,14 @@ impl Neutrino2 {
                 else { self.scratch.mixed.at(part.min(n_mixed - 1) * block_bytes) }
             };
 
-            let (q_in_buf, k_in_buf, v_in_buf) = if layer.is_sliding && !has_messages {
-                self.tape.rms_norm(src_for_part(0), None, Some(layer.input_norm.as_ref().unwrap().as_buf()), self.scratch.q_in.as_buf(), count, h, eps, 0.0);
-                (self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf())
+            let (q_in_buf, k_in_buf, v_in_buf, q_pre_rot) = if layer.is_sliding && !has_messages {
+                self.tape.n2_rms_rot_q(
+                    src_for_part(0), layer.input_norm.as_ref().unwrap().as_buf(),
+                    layer.sg_attn.as_buf(), layer.q_attn.as_buf(),
+                    self.scratch.x_rot.as_buf(), Some(self.scratch.q_in.as_buf()),
+                    count, 9, h / 9, eps,
+                );
+                (self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf(), true)
             } else {
                 let dsts = [self.scratch.q_in.as_buf(), self.scratch.k_in.as_buf(), self.scratch.v_in.as_buf()];
                 let norms = if layer.is_sliding {
@@ -1855,25 +1842,38 @@ impl Neutrino2 {
                 };
                 if has_messages {
                     let ctrls = layer.controllers.as_ref().unwrap();
-                    for p in 0..3 {
-                        self.tape.message_pair_norm(src_for_part(p), self.scratch.messages.at(p * block_bytes), self.scratch.msg_pair[p].as_buf(), count, h, eps);
-                        self.tape.n2_dense_f16_gemv(self.scratch.msg_pair[p].as_buf(), ctrls[p].down.as_buf(), self.scratch.msg_hid[p].as_buf(), count, self.cfg.gate_rank, 2 * h, false);
-                        self.tape.n2_dense_f16_gemv(self.scratch.msg_hid[p].as_buf(), ctrls[p].forget.as_buf(), self.scratch.msg_forget[p].as_buf(), count, h, self.cfg.gate_rank, false);
-                        self.tape.n2_dense_f16_gemv(self.scratch.msg_hid[p].as_buf(), ctrls[p].gain.as_buf(), self.scratch.msg_gain[p].as_buf(), count, h, self.cfg.gate_rank, false);
-                        self.tape.message_gate_apply(src_for_part(p), self.scratch.messages.at(p * block_bytes), self.scratch.msg_forget[p].as_buf(), self.scratch.msg_gain[p].as_buf(), self.scratch.x_norm[p].as_buf(), count * h);
-                        self.tape.rms_norm(self.scratch.x_norm[p].as_buf(), None, Some(norms[p]), dsts[p], count, h, eps, 0.0);
-                    }
+                    let d_items = [
+                        (src_for_part(0), self.scratch.messages.at(0), ctrls[0].down.as_buf(), self.scratch.msg_hid[0].as_buf()),
+                        (src_for_part(1), self.scratch.messages.at(block_bytes), ctrls[1].down.as_buf(), self.scratch.msg_hid[1].as_buf()),
+                        (src_for_part(2), self.scratch.messages.at(2 * block_bytes), ctrls[2].down.as_buf(), self.scratch.msg_hid[2].as_buf()),
+                    ];
+                    let g_items = [
+                        (src_for_part(0), self.scratch.messages.at(0), self.scratch.msg_hid[0].as_buf(), ctrls[0].forget.as_buf(), ctrls[0].gain.as_buf(), self.scratch.x_norm[0].as_buf()),
+                        (src_for_part(1), self.scratch.messages.at(block_bytes), self.scratch.msg_hid[1].as_buf(), ctrls[1].forget.as_buf(), ctrls[1].gain.as_buf(), self.scratch.x_norm[1].as_buf()),
+                        (src_for_part(2), self.scratch.messages.at(2 * block_bytes), self.scratch.msg_hid[2].as_buf(), ctrls[2].forget.as_buf(), ctrls[2].gain.as_buf(), self.scratch.x_norm[2].as_buf()),
+                    ];
+                    self.tape.n2_msg_ctrl_down_batch_f16(&d_items, count, h, self.cfg.gate_rank, eps);
+                    self.tape.n2_msg_gate_batch_f16(&g_items, count, h, self.cfg.gate_rank);
+                    self.tape.n2_rms_rot_q(
+                        self.scratch.x_norm[0].as_buf(), norms[0],
+                        layer.sg_attn.as_buf(), layer.q_attn.as_buf(),
+                        self.scratch.x_rot.as_buf(), Some(dsts[0]),
+                        count, 9, h / 9, eps,
+                    );
                 } else {
-                    for p in 0..3 {
-                        self.tape.rms_norm(src_for_part(p), None, Some(norms[p]), dsts[p], count, h, eps, 0.0);
-                    }
+                    self.tape.n2_rms_rot_q(
+                        src_for_part(0), norms[0],
+                        layer.sg_attn.as_buf(), layer.q_attn.as_buf(),
+                        self.scratch.x_rot.as_buf(), Some(dsts[0]),
+                        count, 9, h / 9, eps,
+                    );
                 }
-                (dsts[0], dsts[1], dsts[2])
+                (dsts[0], dsts[1], dsts[2], true)
             };
 
-            // Rotate q_in -> x_rot, project Q, R, Gate, Sink (+ K, V if same_qkv)
+            // x_rot already holds rotated q_in via fused n2_rms_rot_q!
             let same_qkv = layer.is_sliding && !has_messages;
-            self.tape.n2_rot_q(q_in_buf, layer.sg_attn.as_buf(), layer.q_attn.as_buf(), self.scratch.x_rot.as_buf(), count, 9, h / 9);
+            let _ = q_pre_rot;
             self.tape.n2_nf_gemv(layer.q_proj.bits, self.scratch.x_rot.as_buf(), layer.q_proj.pay.as_buf(), layer.q_proj.sc.as_buf(), self.scratch.attn_q.as_buf(), count, q_dim, h, false);
             if let (Some(ea), Some(eb)) = (&layer.q_proj.eora_a, &layer.q_proj.eora_b) {
                 self.tape.lora_add(q_in_buf, eb.as_buf(), ea.as_buf(), self.scratch.attn_q.as_buf(), count, h, q_dim, layer.q_proj.eora_rank, 1.0);
@@ -1885,12 +1885,31 @@ impl Neutrino2 {
                 self.tape.n2_nf_gemv(layer.k_proj.bits, self.scratch.x_rot.as_buf(), layer.k_proj.pay.as_buf(), layer.k_proj.sc.as_buf(), self.scratch.attn_k.as_buf(), count, kv_dim, h, false);
                 self.tape.n2_nf_gemv(layer.v_proj.bits, self.scratch.x_rot.as_buf(), layer.v_proj.pay.as_buf(), layer.v_proj.sc.as_buf(), self.scratch.attn_v.as_buf(), count, kv_dim, h, false);
             } else {
-                self.tape.n2_rot_q(k_in_buf, layer.sg_attn.as_buf(), layer.q_attn.as_buf(), self.scratch.x_rot.as_buf(), count, 9, h / 9);
+                let is_dyn = matches!(layer.kv_conv, N2KvConv::Dynamic { .. });
+                let (k_src, k_gamma, v_src, v_gamma) = if layer.is_sliding {
+                    let w = layer.input_norm.as_ref().unwrap().as_buf();
+                    if has_messages { (self.scratch.x_norm[1].as_buf(), w, self.scratch.x_norm[2].as_buf(), w) }
+                    else { (src_for_part(1), w, src_for_part(2), w) }
+                } else {
+                    let kw = layer.k_norm.as_ref().unwrap().as_buf();
+                    let vw = layer.v_norm.as_ref().unwrap().as_buf();
+                    if has_messages { (self.scratch.x_norm[1].as_buf(), kw, self.scratch.x_norm[2].as_buf(), vw) }
+                    else { (src_for_part(1), kw, src_for_part(2), vw) }
+                };
+                self.tape.n2_rms_rot_q(
+                    k_src, k_gamma, layer.sg_attn.as_buf(), layer.q_attn.as_buf(),
+                    self.scratch.x_rot.as_buf(), is_dyn.then_some(k_in_buf),
+                    count, 9, h / 9, eps,
+                );
                 self.tape.n2_nf_gemv(layer.k_proj.bits, self.scratch.x_rot.as_buf(), layer.k_proj.pay.as_buf(), layer.k_proj.sc.as_buf(), self.scratch.attn_k.as_buf(), count, kv_dim, h, false);
                 if let N2KvConv::Dynamic { k_proj, .. } = &layer.kv_conv {
                     self.tape.n2_dense_f16_gemv(k_in_buf, k_proj.as_buf(), self.scratch.dyn_kw.as_buf(), count, self.cfg.nk * 4, h, false);
                 }
-                self.tape.n2_rot_q(v_in_buf, layer.sg_attn.as_buf(), layer.q_attn.as_buf(), self.scratch.x_rot.as_buf(), count, 9, h / 9);
+                self.tape.n2_rms_rot_q(
+                    v_src, v_gamma, layer.sg_attn.as_buf(), layer.q_attn.as_buf(),
+                    self.scratch.x_rot.as_buf(), is_dyn.then_some(v_in_buf),
+                    count, 9, h / 9, eps,
+                );
                 self.tape.n2_nf_gemv(layer.v_proj.bits, self.scratch.x_rot.as_buf(), layer.v_proj.pay.as_buf(), layer.v_proj.sc.as_buf(), self.scratch.attn_v.as_buf(), count, kv_dim, h, false);
                 if let N2KvConv::Dynamic { v_proj, .. } = &layer.kv_conv {
                     self.tape.n2_dense_f16_gemv(v_in_buf, v_proj.as_buf(), self.scratch.dyn_vw.as_buf(), count, self.cfg.nk * 4, h, false);
@@ -2009,16 +2028,20 @@ impl Neutrino2 {
             );
             let mlp_pre_norm = if has_messages {
                 let ctrls = layer.controllers.as_ref().unwrap();
-                self.tape.message_pair_norm(self.scratch.mlp_in.as_buf(), self.scratch.messages.at(3 * block_bytes), self.scratch.msg_pair[0].as_buf(), count, h, eps);
-                self.tape.n2_dense_f16_gemv(self.scratch.msg_pair[0].as_buf(), ctrls[3].down.as_buf(), self.scratch.msg_hid[0].as_buf(), count, self.cfg.gate_rank, 2 * h, false);
-                self.tape.n2_dense_f16_gemv(self.scratch.msg_hid[0].as_buf(), ctrls[3].forget.as_buf(), self.scratch.msg_forget[0].as_buf(), count, h, self.cfg.gate_rank, false);
-                self.tape.n2_dense_f16_gemv(self.scratch.msg_hid[0].as_buf(), ctrls[3].gain.as_buf(), self.scratch.msg_gain[0].as_buf(), count, h, self.cfg.gate_rank, false);
-                self.tape.message_gate_apply(self.scratch.mlp_in.as_buf(), self.scratch.messages.at(3 * block_bytes), self.scratch.msg_forget[0].as_buf(), self.scratch.msg_gain[0].as_buf(), self.scratch.x_norm[0].as_buf(), count * h);
+                let d_items = [(self.scratch.mlp_in.as_buf(), self.scratch.messages.at(3 * block_bytes), ctrls[3].down.as_buf(), self.scratch.msg_hid[0].as_buf())];
+                let g_items = [(self.scratch.mlp_in.as_buf(), self.scratch.messages.at(3 * block_bytes), self.scratch.msg_hid[0].as_buf(), ctrls[3].forget.as_buf(), ctrls[3].gain.as_buf(), self.scratch.x_norm[0].as_buf())];
+                self.tape.n2_msg_ctrl_down_batch_f16(&d_items, count, h, self.cfg.gate_rank, eps);
+                self.tape.n2_msg_gate_batch_f16(&g_items, count, h, self.cfg.gate_rank);
                 self.scratch.x_norm[0].as_buf()
             } else {
                 self.scratch.mlp_in.as_buf()
             };
-            self.tape.rms_norm(mlp_pre_norm, None, Some(layer.post_attn_norm.as_buf()), self.scratch.mlp_in.as_buf(), count, h, eps, 0.0);
+            self.tape.n2_rms_rot_q(
+                mlp_pre_norm, layer.post_attn_norm.as_buf(),
+                layer.sg_gu.as_buf(), layer.q_gu.as_buf(),
+                self.scratch.mlp_rot.as_buf(), Some(self.scratch.mlp_in.as_buf()),
+                count, 9, h / 9, eps,
+            );
             self.tape.n2_dense_f16_gemv(self.scratch.mlp_in.as_buf(), layer.router_proj.as_buf(), self.scratch.route_logits.as_buf(), count, self.cfg.n_experts, h, false);
             self.tape.moe_route(
                 self.scratch.route_logits.as_buf(), Some(layer.router_bias.as_buf()),
@@ -2029,8 +2052,7 @@ impl Neutrino2 {
                 },
             );
 
-            // Trellis MoE (gu + softcapped SwiGLU -> rotate -> dn weighted combine -> mlp_sconv + resid)
-            self.tape.n2_rot_q(self.scratch.mlp_in.as_buf(), layer.sg_gu.as_buf(), layer.q_gu.as_buf(), self.scratch.mlp_rot.as_buf(), count, 9, h / 9);
+            // Trellis MoE (gu + softcapped SwiGLU -> rotate -> dn weighted combine [+ fused sconv for count <= 16])
             self.tape.n2_moe_trellis_gu_act(
                 self.scratch.mlp_rot.as_buf(), self.scratch.top_ids.as_buf(),
                 layer.gu_pay.as_buf(), layer.gu_al.as_buf(), layer.moe_meta.as_buf(), self.exp_lut.as_buf(),
@@ -2038,17 +2060,29 @@ impl Neutrino2 {
                 self.cfg.gate_softcap, self.cfg.up_softcap,
             );
             self.tape.n2_rot_q(self.scratch.moe_mid.as_buf(), layer.sg_dn.as_buf(), layer.q_dn.as_buf(), self.scratch.moe_mid_rot.as_buf(), count * self.cfg.top_k, 9, self.cfg.inter / 9);
-            self.tape.n2_moe_trellis_dn_acc(
-                self.scratch.moe_mid_rot.as_buf(), self.scratch.top_ids.as_buf(), self.scratch.top_wts.as_buf(),
-                layer.dn_pay.as_buf(), layer.dn_al.as_buf(), layer.moe_meta.as_buf(), self.exp_lut.as_buf(),
-                self.scratch.mlp_out.as_buf(), count, self.cfg.top_k, h, self.cfg.inter,
-            );
-            self.tape.short_conv_tree(
-                self.scratch.mlp_out.as_buf(), layer.mlp_sconv_w.as_buf(), vc.convs[3].as_buf(),
-                Some(self.scratch.resid.as_buf()), self.scratch.x_cur.as_buf(),
-                save_conv_hist.then(|| vc.conv_hists.as_ref().unwrap()[3].as_buf()),
-                None, count, h, inv_s5,
-            );
+            if count <= 16 {
+                self.tape.n2_moe_trellis_dn_acc_sconv(
+                    self.scratch.moe_mid_rot.as_buf(), self.scratch.top_ids.as_buf(), self.scratch.top_wts.as_buf(),
+                    layer.dn_pay.as_buf(), layer.dn_al.as_buf(), layer.moe_meta.as_buf(), self.exp_lut.as_buf(),
+                    layer.mlp_sconv_w.as_buf(), vc.convs[3].as_buf(),
+                    Some(self.scratch.resid.as_buf()),
+                    save_conv_hist.then(|| vc.conv_hists.as_ref().unwrap()[3].as_buf()),
+                    self.scratch.x_cur.as_buf(),
+                    count, self.cfg.top_k, h, self.cfg.inter, inv_s5,
+                );
+            } else {
+                self.tape.n2_moe_trellis_dn_acc(
+                    self.scratch.moe_mid_rot.as_buf(), self.scratch.top_ids.as_buf(), self.scratch.top_wts.as_buf(),
+                    layer.dn_pay.as_buf(), layer.dn_al.as_buf(), layer.moe_meta.as_buf(), self.exp_lut.as_buf(),
+                    self.scratch.mlp_out.as_buf(), count, self.cfg.top_k, h, self.cfg.inter,
+                );
+                self.tape.short_conv_tree(
+                    self.scratch.mlp_out.as_buf(), layer.mlp_sconv_w.as_buf(), vc.convs[3].as_buf(),
+                    Some(self.scratch.resid.as_buf()), self.scratch.x_cur.as_buf(),
+                    save_conv_hist.then(|| vc.conv_hists.as_ref().unwrap()[3].as_buf()),
+                    None, count, h, inv_s5,
+                );
+            }
             if capture_taps {
                 let d = self.draft.as_ref().unwrap();
                 for ti in 0..3 {
