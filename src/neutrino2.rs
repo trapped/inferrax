@@ -303,7 +303,6 @@ struct Neutrino2Draft {
     eps: f32,
     rope_theta: f32,
     tap_visits: [usize; 3],
-    vocab_ids: Vec<u32>,
     mix_buf: OpsBuffer,
     norms_buf: OpsBuffer,
     rec_norm_scaled: OpsBuffer,
@@ -336,6 +335,9 @@ struct Neutrino2Draft {
     head_t0_out: OpsBuffer,
     verify_win_ids: OpsBuffer,
     verify_win_vals: OpsBuffer,
+    vocab_ids_gpu: OpsBuffer,
+    proposed_toks: OpsBuffer,
+    proposed_probs: OpsBuffer,
     ctx_len: usize,
     // Declared BEFORE `_file` so every zero-copy MTLBuffer drops before munmap!
     _packed: Vec<Packed>,
@@ -442,8 +444,10 @@ impl Neutrino2Draft {
         let q_dim = nq * hd;
         let kv_dim = nk * hd;
         let n_tiles = (target_cfg.unpadded_vocab + 511) / 512;
+        let mut vocab_ids_gpu = OpsBuffer::new(gpu, vocab_ids.len() * 4, true)?;
+        vocab_ids_gpu.as_mut_slice::<u32>(vocab_ids.len()).copy_from_slice(&vocab_ids);
         Ok(Self {
-            hidden, inter, nq, nk, hd, eps, rope_theta, tap_visits, vocab_ids,
+            hidden, inter, nq, nk, hd, eps, rope_theta, tap_visits,
             mix_buf, norms_buf, rec_norm_scaled, step_bias, norm_weight, layers,
             tap_cap,
             taps: [
@@ -476,6 +480,9 @@ impl Neutrino2Draft {
             head_t0_out: OpsBuffer::new(gpu, VERIFY_MAX_TOK * head_n0 * 4, false)?,
             verify_win_ids: OpsBuffer::new(gpu, VERIFY_MAX_TOK * n_tiles * 4, true)?,
             verify_win_vals: OpsBuffer::new(gpu, VERIFY_MAX_TOK * n_tiles * 4, true)?,
+            vocab_ids_gpu,
+            proposed_toks: OpsBuffer::new(gpu, VERIFY_MAX_TOK * 4, true)?,
+            proposed_probs: OpsBuffer::new(gpu, VERIFY_MAX_TOK * 4, true)?,
             ctx_len: 0,
             _packed: packed,
             _file: file,
@@ -1180,6 +1187,12 @@ impl EmbedTable {
     }
 }
 
+struct PendingPostVerify {
+    keep: usize,
+    count: usize,
+    base_pos: usize,
+}
+
 pub(crate) struct Neutrino2 {
     cfg: N2Config,
     infer_loop: InferLoopConfig,
@@ -1194,6 +1207,15 @@ pub(crate) struct Neutrino2 {
     final_norm: OpsBuffer,
     exp_lut: ZcBuf,
     vocab_lut: ZcBuf,
+    emb_tier_of_tok: ZcBuf,
+    emb_row_of_tok: ZcBuf,
+    emb_q4_q: ZcBuf,
+    emb_q4_sc: ZcBuf,
+    emb_q3_q: ZcBuf,
+    emb_q3_sc: ZcBuf,
+    emb_t0_w: ZcBuf,
+    emb_sg: ZcBuf,
+    emb_q: ZcBuf,
     head_sg: ZcBuf,
     head_q: ZcBuf,
     head_t1_pay: ZcBuf,
@@ -1216,6 +1238,7 @@ pub(crate) struct Neutrino2 {
     emb_scratch: Vec<f32>,
     draft: Option<Neutrino2Draft>,
     conv_restore_tbl: Option<OpsBuffer>,
+    pending_post: Option<PendingPostVerify>,
     tape: OpsTape,
     // Declared BEFORE `_file` so every zero-copy MTLBuffer drops before munmap!
     _packed: Vec<Packed>,
@@ -1239,6 +1262,15 @@ impl Neutrino2 {
         let final_norm = upload_f32(gpu, &file.read_f32_vec("side.norm.weight")?)?;
         let exp_lut = wrap_zc(&file, gpu, &mut packed, "exp_lut_i8")?;
         let vocab_lut = wrap_zc(&file, gpu, &mut packed, "vocab_lut_i8")?;
+        let emb_tier_of_tok = wrap_zc(&file, gpu, &mut packed, "embed.tier_of_tok")?;
+        let emb_row_of_tok = wrap_zc(&file, gpu, &mut packed, "embed.row_of_tok")?;
+        let emb_q4_q = wrap_zc(&file, gpu, &mut packed, "embed.q4_q")?;
+        let emb_q4_sc = wrap_zc(&file, gpu, &mut packed, "embed.q4_sc")?;
+        let emb_q3_q = wrap_zc(&file, gpu, &mut packed, "embed.q3_q")?;
+        let emb_q3_sc = wrap_zc(&file, gpu, &mut packed, "embed.q3_sc")?;
+        let emb_t0_w = wrap_zc(&file, gpu, &mut packed, "embed.t0_w")?;
+        let emb_sg = wrap_zc(&file, gpu, &mut packed, "embed.sg")?;
+        let emb_q = wrap_zc(&file, gpu, &mut packed, "embed.Q")?;
         let head_sg = wrap_zc(&file, gpu, &mut packed, "head.sg")?;
         let head_q = wrap_zc(&file, gpu, &mut packed, "head.Q")?;
         let head_t1_pay = wrap_zc(&file, gpu, &mut packed, "head.t1_pay")?;
@@ -1414,12 +1446,14 @@ impl Neutrino2 {
             draft_min_prob: c.draft_min_prob(),
             moe_top_p: c.moe_top_p(),
             embed_norm, final_res_q, final_norm,
-            exp_lut, vocab_lut, head_sg, head_q,
+            exp_lut, vocab_lut,
+            emb_tier_of_tok, emb_row_of_tok, emb_q4_q, emb_q4_sc, emb_q3_q, emb_q3_sc, emb_t0_w, emb_sg, emb_q,
+            head_sg, head_q,
             head_t1_pay, head_t1_sc, head_t2_pay, head_t2_sc,
             head_t3_pay, head_t3_al, head_t0_w, head_inv_perm,
             head_n4, head_n3, head_nt, head_n0,
             message_queries, layers, visits, scratch,
-            embed, emb_scratch: Vec::new(), draft: None, conv_restore_tbl: None, tape: OpsTape::default(),
+            embed, emb_scratch: Vec::new(), draft: None, conv_restore_tbl: None, pending_post: None, tape: OpsTape::default(),
             _packed: packed, _file: file,
         })
     }
@@ -1484,13 +1518,78 @@ impl Neutrino2 {
         Ok(())
     }
 
+    fn encode_pending_post(&mut self, tape: &mut OpsTape) {
+        let Some(p) = self.pending_post.take() else { return; };
+        if p.keep < p.count {
+            if let Some(tbl) = &self.conv_restore_tbl {
+                let mut max_ch = self.cfg.hidden;
+                let mut res: Vec<OpsBuf> = Vec::with_capacity(self.visits.len() * 8);
+                for vc in &self.visits {
+                    if let Some(ch) = &vc.conv_hists {
+                        max_ch = max_ch.max(vc.nk * vc.hd);
+                        for k in 0..4 {
+                            res.push(vc.convs[k].as_buf());
+                            res.push(ch[k].as_buf());
+                        }
+                    }
+                }
+                let rows = [p.keep as u8, (p.keep + 1) as u8, (p.keep + 2) as u8];
+                tape.conv_hist_restore_batch(tbl.as_buf(), self.visits.len() * 4, max_ch, rows, &res);
+            } else {
+                let h = self.cfg.hidden;
+                let kv_dim = self.cfg.nk * self.cfg.hd;
+                for vc in &self.visits {
+                    if let Some(hists) = &vc.conv_hists {
+                        tape.conv_hist(vc.convs[0].as_buf(), None, hists[0].as_buf(), p.keep, kv_dim, true);
+                        tape.conv_hist(vc.convs[1].as_buf(), None, hists[1].as_buf(), p.keep, kv_dim, true);
+                        tape.conv_hist(vc.convs[2].as_buf(), None, hists[2].as_buf(), p.keep, h, true);
+                        tape.conv_hist(vc.convs[3].as_buf(), None, hists[3].as_buf(), p.keep, h, true);
+                    }
+                }
+            }
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            if p.base_pos < DRAFT_MAX_CTX {
+                draft.encode_inject_taps(tape, p.base_pos, p.keep);
+            }
+        }
+    }
+
+    fn flush_pending_post(&mut self, gpu: &Linear) -> Result<(), String> {
+        if self.pending_post.is_none() { return Ok(()); }
+        let mut tape = OpsTape::default();
+        self.encode_pending_post(&mut tape);
+        if !tape.is_empty() {
+            tape.execute(gpu, &[])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn propose_mtp(&mut self, c: &Checkpoint, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, String> {
-        if max_drafts == 0 { return Ok(Vec::new()); }
-        let Some(draft) = self.draft.as_mut() else { return Ok(Vec::new()); };
-        if draft.ctx_len == 0 || draft.ctx_len >= DRAFT_MAX_CTX {
+        if max_drafts == 0 || self.draft.is_none() { return Ok(Vec::new()); }
+        let gpu = c.gpu()?;
+        let eff_ctx = self.pending_post.as_ref()
+            .filter(|p| p.base_pos < DRAFT_MAX_CTX)
+            .map_or_else(|| self.draft.as_ref().unwrap().ctx_len, |p| p.base_pos + p.keep);
+        if eff_ctx == 0 || eff_ctx >= DRAFT_MAX_CTX {
+            self.flush_pending_post(gpu)?;
             return Ok(Vec::new());
         }
-        let gpu = c.gpu()?;
+        let max_drafts = max_drafts.min(VERIFY_MAX_TOK);
+        let need_splits = (eff_ctx + max_drafts).div_ceil(128).max(4);
+        self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits)?;
+
+        // Rare Tier-2 anchor fallback (not in FEAG3M01 hot vocab): flush pending post first.
+        let anchor_is_tier2 = self.embed.tier_of_tok.get(anchor_token as usize).copied() == Some(2);
+        let mut tape = OpsTape::default();
+        if anchor_is_tier2 {
+            self.flush_pending_post(gpu)?;
+        } else {
+            // Fuse deferred conv_hist rollback + tap injection directly into the draft rollout CB (#6)!
+            self.encode_pending_post(&mut tape);
+        }
+
+        let draft = self.draft.as_mut().unwrap();
         let h = draft.hidden;
         let q_dim = draft.nq * draft.hd;
         let kv_dim = draft.nk * draft.hd;
@@ -1498,21 +1597,36 @@ impl Neutrino2 {
         let eps = draft.eps;
         let scale = (draft.hd as f32).sqrt().recip();
         let n_draft_vocab = self.head_n4 + self.head_n0;
-        let mut cur_tok = anchor_token;
-        let mut out = Vec::with_capacity(max_drafts);
-        for step in 0..max_drafts {
-            let pos = draft.ctx_len + step;
-            let need_splits = pos.div_ceil(128).max(4);
-            self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits)?;
+        let compute_prob = self.draft_min_prob > 0.0;
+        let base_ctx = draft.ctx_len;
+
+        if anchor_is_tier2 {
             self.emb_scratch.clear();
             self.emb_scratch.reserve(h);
-            self.embed.lookup_into(&self._file, cur_tok, &mut self.emb_scratch)?;
+            self.embed.lookup_into(&self._file, anchor_token, &mut self.emb_scratch)?;
             draft.emb_in.as_mut_slice::<f32>(h).copy_from_slice(&self.emb_scratch);
+        }
 
-            let mut tape = OpsTape::default();
-            tape.rms_norm(draft.emb_in.as_buf(), None, Some(self.embed_norm.as_buf()), draft.h_cur.as_buf(), 1, h, eps, 0.0);
-            tape.add_resid(draft.h_cur.as_buf(), draft.step_bias.as_buf(), h);
-            tape.add_resid(draft.h_cur.as_buf(), draft.rec_cur.as_buf(), h);
+        for step in 0..max_drafts {
+            let pos = base_ctx + step;
+            if step == 0 && anchor_is_tier2 {
+                tape.rms_norm(draft.emb_in.as_buf(), None, Some(self.embed_norm.as_buf()), draft.h_cur.as_buf(), 1, h, eps, 0.0);
+                tape.add_resid(draft.h_cur.as_buf(), draft.step_bias.as_buf(), h);
+                tape.add_resid(draft.h_cur.as_buf(), draft.rec_cur.as_buf(), h);
+            } else {
+                tape.n2_draft_embed_norm(
+                    draft.proposed_toks.as_buf(),
+                    self.emb_tier_of_tok.as_buf(),
+                    self.emb_row_of_tok.as_buf(),
+                    self.emb_q4_q.as_buf(), self.emb_q4_sc.as_buf(),
+                    self.emb_q3_q.as_buf(), self.emb_q3_sc.as_buf(),
+                    self.emb_t0_w.as_buf(),
+                    self.emb_sg.as_buf(), self.emb_q.as_buf(),
+                    self.embed_norm.as_buf(), draft.step_bias.as_buf(),
+                    draft.rec_cur.as_buf(), draft.h_cur.as_buf(),
+                    h, step.saturating_sub(1), anchor_token, step == 0, eps,
+                );
+            }
             for el in &draft.layers {
                 tape.rms_norm(draft.h_cur.as_buf(), None, Some(el.in_norm.as_buf()), draft.x_norm.as_buf(), 1, h, eps, 0.0);
                 tape.n2_nf4_gemv_draft(draft.x_norm.as_buf(), el.q.pay.as_buf(), el.q.sc.as_buf(), draft.q.as_buf(), 1, q_dim, h, false);
@@ -1559,24 +1673,29 @@ impl Neutrino2 {
             tape.n2_rot_q(draft.x_norm.as_buf(), self.head_sg.as_buf(), self.head_q.as_buf(), draft.x_rot.as_buf(), 1, 9, h / 9);
             tape.n2_nf_gemv(4, draft.x_rot.as_buf(), self.head_t1_pay.as_buf(), self.head_t1_sc.as_buf(), draft.logits.as_buf(), 1, self.head_n4, h, false);
             tape.n2_dense_f16_gemv(draft.x_norm.as_buf(), self.head_t0_w.as_buf(), draft.logits.at(self.head_n4 * 4), 1, self.head_n0, h, false);
-            tape.execute(gpu, &[])?;
+            tape.n2_draft_argmax(
+                draft.logits.as_buf(),
+                draft.vocab_ids_gpu.as_buf(),
+                draft.proposed_toks.as_buf(),
+                compute_prob.then(|| draft.proposed_probs.as_buf()),
+                n_draft_vocab,
+                step,
+            );
+        }
+        // Single Metal submission & sync for ALL draft steps (+ deferred rollback/tap inject) (#1 + #6)!
+        tape.execute(gpu, &[])?;
 
-            let logits_sl = draft.logits.as_slice::<f32>(n_draft_vocab);
-            let best_idx = crate::decoder::greedy_token(logits_sl)? as usize;
-            let next_tok = draft.vocab_ids[best_idx];
+        let toks = draft.proposed_toks.as_slice::<u32>(max_drafts);
+        let probs = compute_prob.then(|| draft.proposed_probs.as_slice::<f32>(max_drafts));
+        let mut out = Vec::with_capacity(max_drafts);
+        for step in 0..max_drafts {
+            let next_tok = toks[step];
             out.push(next_tok);
-            cur_tok = next_tok;
             if c.is_eos(next_tok) {
                 break;
             }
-            if self.draft_min_prob > 0.0 && step + 1 < max_drafts {
-                let max_l = logits_sl[best_idx];
-                let mut sum_e = 0.0f32;
-                for &lv in logits_sl {
-                    sum_e += (lv - max_l).exp();
-                }
-                let top_p = 1.0 / sum_e.max(1e-30);
-                if top_p < self.draft_min_prob {
+            if let Some(ps) = probs {
+                if step + 1 < max_drafts && ps[step] < self.draft_min_prob {
                     break;
                 }
             }
@@ -1595,49 +1714,8 @@ impl Neutrino2 {
         let keep = accepted + 1;
         let mut emitted = target_ids;
         emitted.truncate(keep);
-        let mut post_tape = OpsTape::default();
-        if keep < count {
-            if let Some(tbl) = &self.conv_restore_tbl {
-                let mut max_ch = self.cfg.hidden;
-                let mut res: Vec<OpsBuf> = Vec::with_capacity(self.visits.len() * 8);
-                for vc in &self.visits {
-                    if let Some(ch) = &vc.conv_hists {
-                        max_ch = max_ch.max(vc.nk * vc.hd);
-                        for k in 0..4 {
-                            res.push(vc.convs[k].as_buf());
-                            res.push(ch[k].as_buf());
-                        }
-                    }
-                }
-                let rows = [keep as u8, (keep + 1) as u8, (keep + 2) as u8];
-                post_tape.conv_hist_restore_batch(
-                    tbl.as_buf(),
-                    self.visits.len() * 4,
-                    max_ch,
-                    rows,
-                    &res,
-                );
-            } else {
-                let h = self.cfg.hidden;
-                let kv_dim = self.cfg.nk * self.cfg.hd;
-                for vc in &self.visits {
-                    if let Some(hists) = &vc.conv_hists {
-                        post_tape.conv_hist(vc.convs[0].as_buf(), None, hists[0].as_buf(), keep, kv_dim, true);
-                        post_tape.conv_hist(vc.convs[1].as_buf(), None, hists[1].as_buf(), keep, kv_dim, true);
-                        post_tape.conv_hist(vc.convs[2].as_buf(), None, hists[2].as_buf(), keep, h, true);
-                        post_tape.conv_hist(vc.convs[3].as_buf(), None, hists[3].as_buf(), keep, h, true);
-                    }
-                }
-            }
-        }
-        if let Some(draft) = self.draft.as_mut() {
-            if base_pos < DRAFT_MAX_CTX {
-                draft.encode_inject_taps(&mut post_tape, base_pos, keep);
-            }
-        }
-        if !post_tape.is_empty() {
-            post_tape.execute(gpu, &[])?;
-        }
+        // Defer conv_hist rollback + tap injection into next propose_mtp() / forward_chunk_impl() (#6)!
+        self.pending_post = Some(PendingPostVerify { keep, count, base_pos });
         Ok((emitted, 0))
     }
 
@@ -1722,6 +1800,7 @@ impl Neutrino2 {
         emit_all_greedy: bool,
     ) -> Result<(Vec<f32>, Option<u32>, Vec<u32>), String> {
         let count = tokens.len();
+        self.flush_pending_post(gpu)?;
         let h = self.cfg.hidden;
         let q_dim = self.cfg.nq * self.cfg.hd;
         let kv_dim = self.cfg.nk * self.cfg.hd;

@@ -257,6 +257,8 @@ enum {
     OpsOpN2DraftTapMix        = 43,
     OpsOpN2HeadScatterGreedyMulti = 44,
     OpsOpN2RmsRotQ                = 45,
+    OpsOpN2DraftArgmax            = 46,
+    OpsOpN2DraftEmbedNorm         = 47,
 };
 
 typedef struct {
@@ -471,10 +473,14 @@ typedef struct {
     id<MTLComputePipelineState> n2_moe_trellis_dn_b4;
     id<MTLComputePipelineState> n2_dense_f16_gemv;
     id<MTLComputePipelineState> n2_dense_f16_gemv_dm4;
+    id<MTLComputePipelineState> n2_dense_f16_gemm;
     id<MTLComputePipelineState> n2_rms_rot_q;
+    id<MTLComputePipelineState> n2_draft_argmax;
+    id<MTLComputePipelineState> n2_draft_embed_norm;
     id<MTLComputePipelineState> n2_head_scatter_greedy;
     id<MTLComputePipelineState> n2_head_scatter_greedy_multi;
     id<MTLComputePipelineState> n2_draft_tap_mix;
+    uint32_t gpu_family;
     id<MTLBuffer> lora_h;
     size_t lora_h_cap;
     id<MTLBuffer> n2_dn_part;
@@ -591,6 +597,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         report(error, capacity, @"Could not initialize Metal ops state");
         return nil;
     }
+    st->gpu_family = emlx_metal_gpu_family();
     NSError *err = nil;
     NSString *names[] = {
         @"ops_copy_f32", @"ops_copy_u8",
@@ -626,7 +633,9 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_n2_moe_trellis_dn_part", @"ops_n2_moe_dn_reduce", @"ops_n2_moe_dn_reduce_sconv",
         @"ops_n2_moe_bucket", @"ops_n2_moe_trellis_gu_batched", @"ops_n2_moe_trellis_dn_batched",
         @"ops_n2_moe_trellis_gu_b4", @"ops_n2_moe_trellis_dn_b4",
-        @"ops_n2_dense_f16_gemv", @"ops_n2_dense_f16_gemv_dm4", @"ops_n2_rms_rot_q", @"ops_n2_head_scatter_greedy", @"ops_n2_head_scatter_greedy_multi", @"ops_n2_draft_tap_mix"
+        @"ops_n2_dense_f16_gemv", @"ops_n2_dense_f16_gemv_dm4", @"ops_n2_dense_f16_gemm", @"ops_n2_rms_rot_q",
+        @"ops_n2_draft_argmax", @"ops_n2_draft_embed_norm",
+        @"ops_n2_head_scatter_greedy", @"ops_n2_head_scatter_greedy_multi", @"ops_n2_draft_tap_mix"
     };
     id<MTLComputePipelineState> __strong *dsts[] = {
         &st->copy_f32, &st->copy_u8,
@@ -662,7 +671,9 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->n2_moe_trellis_dn_part, &st->n2_moe_dn_reduce, &st->n2_moe_dn_reduce_sconv,
         &st->n2_moe_bucket, &st->n2_moe_trellis_gu_batched, &st->n2_moe_trellis_dn_batched,
         &st->n2_moe_trellis_gu_b4, &st->n2_moe_trellis_dn_b4,
-        &st->n2_dense_f16_gemv, &st->n2_dense_f16_gemv_dm4, &st->n2_rms_rot_q, &st->n2_head_scatter_greedy, &st->n2_head_scatter_greedy_multi, &st->n2_draft_tap_mix
+        &st->n2_dense_f16_gemv, &st->n2_dense_f16_gemv_dm4, &st->n2_dense_f16_gemm, &st->n2_rms_rot_q,
+        &st->n2_draft_argmax, &st->n2_draft_embed_norm,
+        &st->n2_head_scatter_greedy, &st->n2_head_scatter_greedy_multi, &st->n2_draft_tap_mix
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -1513,6 +1524,19 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_OUT(4);
             if (c->p.n2.aux0) HZ_OUT(5);
             break;
+        case OpsOpN2DraftArgmax:
+            HZ_IN(0); HZ_IN(1); HZ_OUT(2);
+            if (c->p.n2.aux1) HZ_OUT(3);
+            force = true;
+            break;
+        case OpsOpN2DraftEmbedNorm:
+            if (c->p.n2.aux2 == 0u) HZ_IN(0);
+            if (extra_bufs && (size_t)c->bytes + 1u < extra_buf_count) {
+                HZ_IN_PTR(extra_bufs[(size_t)c->bytes + 0u].buf);
+                HZ_OUT_PTR(extra_bufs[(size_t)c->bytes + 1u].buf);
+            }
+            force = true;
+            break;
         case OpsOpConvHist:
             if (c->p.conv_hist.mode == 0u) {
                 HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -1636,8 +1660,8 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 step_prof = true;
             }
         }
-        double prof_gpu_ms[46] = {0};
-        uint32_t prof_cnt[46] = {0};
+        double prof_gpu_ms[48] = {0};
+        uint32_t prof_cnt[48] = {0};
 
         bool use_mtl4 = false;
         id<MTLCommandBuffer> cb = nil;
@@ -3960,6 +3984,13 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBuffer:ops_buf(c->b[2]) offset:o2_off atIndex:2];
                         [enc setBytes:&p2 length:sizeof(p2) atIndex:3];
                         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                    } else if (c->p.n2.count >= 9u) {
+                        [enc setComputePipelineState:st->n2_dense_f16_gemm];
+                        for (uint32_t bi = 0u; bi < 3u; ++bi)
+                            [enc setBuffer:ops_buf(c->b[bi]) offset:c->b[bi].off atIndex:bi];
+                        [enc setBytes:&c->p.n2 length:sizeof(c->p.n2) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((c->p.n2.rows + 31u) / 32u, (c->p.n2.count + 31u) / 32u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc setComputePipelineState:st->n2_dense_f16_gemv];
                         for (uint32_t bi = 0u; bi < 3u; ++bi)
@@ -4007,6 +4038,60 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     break;
                 }
+                case OpsOpN2DraftArgmax: {
+                    [enc setComputePipelineState:st->n2_draft_argmax];
+                    for (uint32_t bi = 0u; bi < 3u; ++bi)
+                        [enc setBuffer:ops_buf(c->b[bi]) offset:c->b[bi].off atIndex:bi];
+                    [enc setBuffer:c->b[3].buf ? ops_buf(c->b[3]) : ops_buf(c->b[2]) offset:c->b[3].buf ? c->b[3].off : 0 atIndex:3];
+                    [enc setBytes:&c->p.n2 length:sizeof(c->p.n2) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    break;
+                }
+                case OpsOpN2DraftEmbedNorm: {
+                    if (!extra_bufs || (size_t)c->bytes + 1u >= extra_buf_count) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsN2DraftEmbedNorm missing extra buffers");
+                        return false;
+                    }
+                    struct {
+                        uint64_t tok_buf, tier_of_tok, row_of_tok;
+                        uint64_t q4_q, q4_sc, q3_q, q3_sc, t0_w;
+                        uint64_t embed_sg, embed_q, embed_norm, step_bias;
+                        uint64_t rec_cur, h_cur;
+                        uint32_t hidden, step, immediate_tok, use_immediate;
+                        float eps, pad;
+                    } ep = {0};
+                    uint64_t *ptrs = (uint64_t *)&ep;
+                    for (uint32_t bi = 0u; bi < 12u; ++bi) {
+                        id<MTLBuffer> bb = ops_buf(c->b[bi]);
+                        if (bb) [enc useResource:bb usage:MTLResourceUsageRead];
+                        ptrs[bi] = bb ? (bb.gpuAddress + c->b[bi].off) : 0ull;
+                    }
+                    OpsBuf eb_rec = extra_bufs[(size_t)c->bytes + 0u];
+                    OpsBuf eb_hc = extra_bufs[(size_t)c->bytes + 1u];
+                    id<MTLBuffer> recb = ops_buf(eb_rec);
+                    id<MTLBuffer> hcb = ops_buf(eb_hc);
+                    if (!recb || !hcb) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsN2DraftEmbedNorm missing rec/h_cur");
+                        return false;
+                    }
+                    [enc useResource:recb usage:MTLResourceUsageRead];
+                    [enc useResource:hcb usage:MTLResourceUsageWrite];
+                    ep.rec_cur = recb.gpuAddress + eb_rec.off;
+                    ep.h_cur = hcb.gpuAddress + eb_hc.off;
+                    ep.hidden = c->p.n2.rows;
+                    ep.step = c->p.n2.aux0;
+                    ep.immediate_tok = c->p.n2.aux1;
+                    ep.use_immediate = c->p.n2.aux2;
+                    ep.eps = c->p.n2.f0;
+                    [enc setComputePipelineState:st->n2_draft_embed_norm];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    break;
+                }
                 default:
                     [enc endEncoding];
                     report(error, capacity, @"Unknown OpsCmd opcode");
@@ -4021,14 +4106,14 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 if (c->op == OpsOpProject && c->proj.layout.bits == 0u) cat = 31u;
                 if (c->op == OpsOpMoeRun && c->p.moe.fmt == 1u) cat = 32u;
                 if (c->op == OpsOpLoraAdd) cat = 33u;
-                else if (c->op >= OpsOpN2RotQ && c->op <= OpsOpN2RmsRotQ) cat = 34u + (c->op - OpsOpN2RotQ);
+                else if (c->op >= OpsOpN2RotQ && c->op <= OpsOpN2DraftEmbedNorm) cat = 34u + (c->op - OpsOpN2RotQ);
                 prof_gpu_ms[cat] += dt;
                 prof_cnt[cat] += 1u;
             }
         }
 
         if (step_prof) {
-            static const char *kCatNames[46] = {
+            static const char *kCatNames[48] = {
                 "RmsNorm", "PrepHalfSum", "Project(Q)", "L2ClipScale",
                 "ShortConv", "DynShortConv", "AttnResidual", "MsgPairNorm",
                 "MsgGateApply", "SigmoidGate", "KvWrite", "AttnFlash",
@@ -4040,16 +4125,17 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 "Other", "Project(BF16)", "MoeRun(MXFP8)",
                 "LoraAdd/EoRA",
                 "N2RotQ", "N2Nf4", "N2Nf5", "N2Nf3",
-                "N2Trellis", "N2MoeGu", "N2MoeDn", "N2DenseF16", "N2HeadScatter", "N2DraftTapMix", "N2HeadScatterM", "N2RmsRotQ"
+                "N2Trellis", "N2MoeGu", "N2MoeDn", "N2DenseF16", "N2HeadScatter", "N2DraftTapMix", "N2HeadScatterM", "N2RmsRotQ",
+                "N2DraftArgmax", "N2DraftEmbed"
             };
             double tot = 0.0;
-            for (int k = 0; k < 46; ++k) tot += prof_gpu_ms[k];
+            for (int k = 0; k < 48; ++k) tot += prof_gpu_ms[k];
             uint32_t tok_n = 0u;
             for (size_t k = 0; k < cmd_count && tok_n == 0u; ++k) {
                 if (cmds[k].op == OpsOpRmsNorm) tok_n = cmds[k].p.norm.count;
             }
             fprintf(stderr, "=== [ops-prof2] tokens=%u cmds=%zu total_gpu=%.2fms ===\n", tok_n, cmd_count, tot);
-            for (int k = 0; k < 46; ++k) {
+            for (int k = 0; k < 48; ++k) {
                 if (prof_cnt[k] > 0u) {
                     fprintf(stderr, "  %-18s n=%4u  total=%7.2fms  avg=%6.1fus  (%5.1f%%)\n",
                             kCatNames[k], prof_cnt[k], prof_gpu_ms[k],

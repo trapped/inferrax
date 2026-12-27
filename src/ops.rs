@@ -452,6 +452,8 @@ const OP_N2_HEAD_SCATTER_GREEDY: u32 = 42;
 const OP_N2_DRAFT_TAP_MIX: u32 = 43;
 const OP_N2_HEAD_SCATTER_GREEDY_MULTI: u32 = 44;
 const OP_N2_RMS_ROT_Q: u32 = 45;
+const OP_N2_DRAFT_ARGMAX: u32 = 46;
+const OP_N2_DRAFT_EMBED_NORM: u32 = 47;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -2050,6 +2052,51 @@ impl OpsTape {
         c.b[5] = out_norm.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             n2: OpsN2Params { count: count as u32, rows: hdim as u32, cols: qdim as u32, aux0: u32::from(out_norm.is_some()), f0: eps, ..Default::default() },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Persistent FEAG3M01 draft greedy argmax + optional top-1 softmax prob (#1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn n2_draft_argmax(
+        &mut self,
+        logits: OpsBuf, vocab_ids: OpsBuf, out_toks: OpsBuf, out_probs: Option<OpsBuf>,
+        n_draft_vocab: usize, step: usize,
+    ) {
+        let mut c = Self::blank(OP_N2_DRAFT_ARGMAX);
+        c.b[0] = logits; c.b[1] = vocab_ids; c.b[2] = out_toks;
+        c.b[3] = out_probs.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            n2: OpsN2Params { cols: n_draft_vocab as u32, aux0: step as u32, aux1: u32::from(out_probs.is_some()), ..Default::default() },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Persistent FEAG3M01 GPU embedding lookup (Tiers 0/1/3 + unrot) + fused rms_norm + step_bias + rec_cur (#1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn n2_draft_embed_norm(
+        &mut self,
+        tok_buf: OpsBuf, tier_of_tok: OpsBuf, row_of_tok: OpsBuf,
+        q4_q: OpsBuf, q4_sc: OpsBuf, q3_q: OpsBuf, q3_sc: OpsBuf, t0_w: OpsBuf,
+        embed_sg: OpsBuf, embed_q: OpsBuf, embed_norm: OpsBuf, step_bias: OpsBuf,
+        rec_cur: OpsBuf, h_cur: OpsBuf,
+        hidden: usize, step: usize, immediate_tok: u32, use_immediate: bool, eps: f32,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.push(rec_cur);
+        self.extra_bufs.push(h_cur);
+        let mut c = Self::blank(OP_N2_DRAFT_EMBED_NORM);
+        c.bytes = bstart as u64;
+        c.b = [tok_buf, tier_of_tok, row_of_tok, q4_q, q4_sc, q3_q, q3_sc, t0_w, embed_sg, embed_q, embed_norm, step_bias];
+        c.p = OpsParamsUnion {
+            n2: OpsN2Params {
+                rows: hidden as u32,
+                aux0: step as u32,
+                aux1: immediate_tok,
+                aux2: u32::from(use_immediate),
+                f0: eps,
+                ..Default::default()
+            },
         };
         self.cmds.push(c);
     }
@@ -4252,6 +4299,137 @@ mod tests {
             assert!(max_abs_diff(out1.as_slice::<f32>(count * hidden), out2.as_slice::<f32>(count * hidden)) < 1e-5, "dn_acc_sconv out mismatch");
             assert!(max_abs_diff(cs1.as_slice::<f32>(3 * hidden), cs2.as_slice::<f32>(3 * hidden)) < 1e-5, "dn_acc_sconv state mismatch");
             assert!(max_abs_diff(ch1.as_slice::<f32>((3 + count) * hidden), ch2.as_slice::<f32>((3 + count) * hidden)) < 1e-5, "dn_acc_sconv hist mismatch");
+        }
+
+        // 11. Wave 2B: ops_n2_dense_f16_gemm (count=20, non-mult-32), ops_n2_draft_argmax, ops_n2_draft_embed_norm (tiers 0/1/3).
+        {
+            let (rows, cols, count) = (45usize, 128usize, 20usize);
+            let x = det_vec(count * cols, 291, 0.3);
+            let w: Vec<f32> = det_vec(rows * cols, 292, 0.25).into_iter().map(|v| f16::from_f32(v).to_f32()).collect();
+            let mut ref_o = vec![0.0f32; count * rows];
+            for t in 0..count {
+                for r in 0..rows {
+                    ref_o[t * rows + r] = (0..cols).map(|k| x[t * cols + k] * w[r * cols + k]).sum();
+                }
+            }
+            let xb = upload_f32(&gpu, &x); let wb = upload_f16(&gpu, &w);
+            let ob = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_dense_f16_gemv(xb.as_buf(), wb.as_buf(), ob.as_buf(), count, rows, cols, false);
+            tape.execute(&gpu, &[]).unwrap();
+            let d = max_abs_diff(ob.as_slice::<f32>(count * rows), &ref_o);
+            assert!(d < 5e-3, "n2_dense_f16_gemm diff={d}");
+        }
+        {
+            let nv = 2048usize;
+            let mut logits = det_vec(nv, 301, 4.0);
+            logits[777] = 9.5;
+            logits[999] = 9.5; // tie -> lowest index 777 must win!
+            let vids: Vec<u32> = (0..nv as u32).map(|i| i * 3 + 11).collect();
+            let lb = upload_f32(&gpu, &logits); let vb = upload_u32(&gpu, &vids);
+            let out_t = OpsBuffer::new(&gpu, 16 * 4, true).unwrap();
+            let out_p = OpsBuffer::new(&gpu, 16 * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_draft_argmax(lb.as_buf(), vb.as_buf(), out_t.as_buf(), Some(out_p.as_buf()), nv, 2);
+            tape.execute(&gpu, &[]).unwrap();
+            assert_eq!(out_t.as_slice::<u32>(16)[2], vids[777], "n2_draft_argmax tie-break");
+            let max_l = 9.5f32;
+            let sum_e: f32 = logits.iter().map(|&v| (v - max_l).exp()).sum();
+            let ref_p = 1.0 / sum_e;
+            assert!((out_p.as_slice::<f32>(16)[2] - ref_p).abs() < 1e-4, "n2_draft_argmax prob mismatch");
+        }
+        {
+            let (qdim, hdim, eps) = (9usize, 128usize, 1e-5f32);
+            let h = qdim * hdim;
+            let ng = h / 128;
+            let tier_of: Vec<u8> = vec![0, 1, 3];
+            let row_of: Vec<u32> = vec![0, 0, 0];
+            let mut q4_q = vec![0u8; h / 2];
+            for (i, b) in q4_q.iter_mut().enumerate() { *b = ((i * 37 + 19) & 0xFF) as u8; }
+            let q4_sc: Vec<f32> = det_vec(ng, 311, 0.2).into_iter().map(|v| f16::from_f32(v.abs() + 0.05).to_f32()).collect();
+            let mut q3_q = vec![0u8; h * 3 / 8];
+            for (i, b) in q3_q.iter_mut().enumerate() { *b = ((i * 53 + 7) & 0xFF) as u8; }
+            let q3_sc: Vec<f32> = det_vec(ng, 312, 0.2).into_iter().map(|v| f16::from_f32(v.abs() + 0.05).to_f32()).collect();
+            let t0_w = det_vec(h, 313, 0.5);
+            let esg: Vec<f32> = (0..h).map(|i| if (i * 11 + 5) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+            let eq = det_vec(qdim * qdim, 314, 0.35);
+            let en = det_vec(h, 315, 0.2).into_iter().map(|v| v + 1.0).collect::<Vec<_>>();
+            let sb = det_vec(h, 316, 0.1);
+            let rc = det_vec(h, 317, 0.1);
+
+            let unrot_cpu = |raw: &[f32]| -> Vec<f32> {
+                let mut y = vec![0.0f32; h];
+                for j in 0..qdim {
+                    for b in 0..hdim {
+                        y[j * hdim + b] = (0..qdim).map(|i| eq[i * qdim + j] * raw[i * hdim + b]).sum();
+                    }
+                }
+                for j in 0..qdim {
+                    let sl = &mut y[j * hdim..(j + 1) * hdim];
+                    let mut st = 1usize;
+                    while st < hdim {
+                        for i in (0..hdim).step_by(st * 2) {
+                            for k in 0..st {
+                                let a = sl[i + k]; let b = sl[i + k + st];
+                                sl[i + k] = a + b; sl[i + k + st] = a - b;
+                            }
+                        }
+                        st *= 2;
+                    }
+                    let inv = (hdim as f32).sqrt().recip();
+                    for v in sl.iter_mut() { *v *= inv; }
+                }
+                for k in 0..h { y[k] *= esg[k]; }
+                y
+            };
+
+            let b_tok = upload_u32(&gpu, &[0, 1, 2]);
+            let b_tier = upload_u8(&gpu, &tier_of);
+            let b_row = upload_u32(&gpu, &row_of);
+            let b_q4q = upload_u8(&gpu, &q4_q); let b_q4s = upload_f16(&gpu, &q4_sc);
+            let b_q3q = upload_u8(&gpu, &q3_q); let b_q3s = upload_f16(&gpu, &q3_sc);
+            let b_t0 = upload_f32(&gpu, &t0_w);
+            let b_esg = upload_f32(&gpu, &esg); let b_eq = upload_f32(&gpu, &eq);
+            let b_en = upload_f32(&gpu, &en); let b_sb = upload_f32(&gpu, &sb);
+            let b_rc = upload_f32(&gpu, &rc);
+            let b_hc = OpsBuffer::new(&gpu, h * 4, true).unwrap();
+
+            for &(tok, use_imm) in &[(0u32, true), (1u32, false), (2u32, false)] {
+                let mut tape = OpsTape::default();
+                tape.n2_draft_embed_norm(
+                    b_tok.as_buf(), b_tier.as_buf(), b_row.as_buf(),
+                    b_q4q.as_buf(), b_q4s.as_buf(), b_q3q.as_buf(), b_q3s.as_buf(), b_t0.as_buf(),
+                    b_esg.as_buf(), b_eq.as_buf(), b_en.as_buf(), b_sb.as_buf(),
+                    b_rc.as_buf(), b_hc.as_buf(),
+                    h, tok as usize, tok, use_imm, eps,
+                );
+                tape.execute(&gpu, &[]).unwrap();
+                let raw = match tok {
+                    0 => {
+                        let mut v = vec![0.0f32; h];
+                        for k in 0..h {
+                            let b = q4_q[k / 2];
+                            let nib = if k & 1 == 0 { b & 15 } else { b >> 4 };
+                            v[k] = NF4[nib as usize] * q4_sc[k / 128];
+                        }
+                        unrot_cpu(&v)
+                    }
+                    1 => {
+                        let mut v = vec![0.0f32; h];
+                        for k in 0..h {
+                            let bp = k * 3; let bi = bp >> 3; let sh = bp & 7;
+                            let w = (q3_q[bi] as u32) | (q3_q.get(bi + 1).copied().unwrap_or(0) as u32) << 8;
+                            v[k] = NF3[((w >> sh) & 7) as usize] * q3_sc[k / 128];
+                        }
+                        unrot_cpu(&v)
+                    }
+                    _ => t0_w.clone(),
+                };
+                let inv = (raw.iter().map(|v| v * v).sum::<f32>() / h as f32 + eps).sqrt().recip();
+                let ref_h: Vec<f32> = (0..h).map(|k| raw[k] * inv * en[k] + sb[k] + rc[k]).collect();
+                let d = max_abs_diff(b_hc.as_slice::<f32>(h), &ref_h);
+                assert!(d < 1e-4, "n2_draft_embed_norm tier_tok={tok} imm={use_imm} diff={d}");
+            }
         }
     }
 }
