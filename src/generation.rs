@@ -402,7 +402,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         let _ = model.prewarm_experts();
     }
     if let Some(dpath) = resolved_draft.as_deref() {
-        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
+        if model.is_neutrino2() || (model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath)) {
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
             model.set_mtp_path(dpath, fmt)?;
             resolved_draft = None;
@@ -492,7 +492,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut decoder = model.decoder()?;
-    let mtp_depth = if model.has_builtin_mtp() && lookahead != Some(0) {
+    let mtp_depth = if !no_draft && model.has_builtin_mtp() && lookahead != Some(0) {
         let d = lookahead.unwrap_or_else(|| model.default_mtp_lookahead());
         if d > 0 {
             decoder.enable_mtp()?;

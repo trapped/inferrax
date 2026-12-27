@@ -208,8 +208,8 @@ impl WspAdapter {
                 continue;
             }
             let eff_rank = active.len();
-            if eff_rank > 16 {
-                return Err(format!("wsp: effective rank {eff_rank} > 16 unsupported for {stem}"));
+            if eff_rank > 32 {
+                return Err(format!("wsp: effective rank {eff_rank} > 32 unsupported for {stem}"));
             }
             let mut a = Vec::with_capacity(eff_rank * in_dim);
             for &r in &active {

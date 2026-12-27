@@ -2,6 +2,7 @@ use crate::{
     Checkpoint,
     inkling2::{Inkling2, Inkling2PromptSnap},
     mistral5::{Mistral5, Mistral5PromptSnap},
+    neutrino2::Neutrino2,
     qwen4::{Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
     vision::PromptMultimodal,
@@ -57,6 +58,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 
 enum State {
     Inkling2(Inkling2),
+    Neutrino2(Neutrino2),
     Qwen35(Qwen35),
     Qwen4(Qwen4),
     Mistral5(Mistral5),
@@ -95,23 +97,36 @@ impl Checkpoint {
         }
         let vocab = cfg["vocab_size"].as_u64().filter(|n| (1..=4_194_304).contains(n))
             .ok_or("invalid vocab_size")? as usize;
-        let mut state = match kind {
-            "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
-                State::Qwen35(Qwen35::new(self)?)
+        let mut state = if self.is_neutrino2() {
+            State::Neutrino2(Neutrino2::new(self)?)
+        } else {
+            match kind {
+                "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
+                    State::Qwen35(Qwen35::new(self)?)
+                }
+                "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
+                "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
+                "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" => {
+                    State::Inkling2(Inkling2::new(self)?)
+                }
+                _ => return Err(format!("unsupported text model_type: {kind}")),
             }
-            "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
-            "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
-            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" => {
-                State::Inkling2(Inkling2::new(self)?)
-            }
-            _ => return Err(format!("unsupported text model_type: {kind}")),
         };
         let vocab = match &state {
             State::Inkling2(s) => s.vocab_size(),
+            State::Neutrino2(s) => s.vocab_size(),
             _ => vocab,
         };
         let limit = match &mut state {
             State::Inkling2(s) => {
+                if let Some(req) = max_model_len {
+                    s.set_context_limit(req);
+                    s.context_limit()
+                } else {
+                    model_max.min(s.context_limit())
+                }
+            }
+            State::Neutrino2(s) => {
                 if let Some(req) = max_model_len {
                     s.set_context_limit(req);
                     s.context_limit()
@@ -171,6 +186,7 @@ impl Decoder<'_> {
             State::Mistral5(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Mistral5),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
+            State::Neutrino2(_) => None,
         }
     }
 
@@ -199,7 +215,7 @@ impl Decoder<'_> {
         let cloned_state = match &mut self.state {
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
-            State::Mistral5(_) | State::Qwen35(_) => return None,
+            State::Mistral5(_) | State::Qwen35(_) | State::Neutrino2(_) => return None,
         };
         Some(Self {
             checkpoint: self.checkpoint,
@@ -219,6 +235,13 @@ impl Decoder<'_> {
 
     /// Append a nonempty prompt, projecting only its last state to vocabulary logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if matches!(self.state, State::Neutrino2(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Neutrino2(s) = &mut self.state else { unreachable!() };
+            let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true, true)?;
+            return self.finish_projection(end, logits);
+        }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
@@ -393,6 +416,7 @@ impl Decoder<'_> {
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
             State::Inkling2(s) => s.can_verify(),
+            State::Neutrino2(_) => true,
             State::Qwen4(s) => s.can_verify(),
             State::Mistral5(s) => s.can_verify(),
             _ => false,
@@ -406,6 +430,7 @@ impl Decoder<'_> {
     pub fn has_builtin_mtp(&self) -> bool {
         match &self.state {
             State::Inkling2(s) => s.has_mtp(),
+            State::Neutrino2(s) => s.has_mtp(),
             State::Mistral5(s) => s.has_mtp(),
             State::Qwen4(s) => s.has_mtp(),
             _ => false,
@@ -415,6 +440,7 @@ impl Decoder<'_> {
     pub fn enable_mtp(&mut self) -> Result<(), String> {
         match &mut self.state {
             State::Inkling2(s) => s.enable_mtp(self.checkpoint),
+            State::Neutrino2(s) => s.enable_mtp(self.checkpoint),
             State::Mistral5(s) => { s.enable_mtp(); Ok(()) }
             State::Qwen4(s) => { s.enable_mtp(); Ok(()) }
             _ => Ok(()),
@@ -426,6 +452,7 @@ impl Decoder<'_> {
         let vocab = self.vocab;
         match &mut self.state {
             State::Inkling2(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
+            State::Neutrino2(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Mistral5(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Qwen4(s) => s.propose_mtp(self.checkpoint, &head, vocab, anchor_token, max_drafts),
             _ => Ok(Vec::new()),
@@ -463,6 +490,22 @@ impl Decoder<'_> {
                     s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
                 decoder.finish_advance(start + ids.len());
                 Ok((ids, submitted, replayed, captured))
+            }).collect();
+        }
+        if matches!(first.state, State::Neutrino2(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                let end = decoder.begin_chunk(tokens)?;
+                let start = end - tokens.len();
+                let submitted = tokens.len() - 1;
+                let State::Neutrino2(s) = &mut decoder.state else {
+                    return Err("mixed verification model types".into());
+                };
+                let (ids, replayed) = s.verify_greedy(c, tokens, start)?;
+                decoder.finish_advance(start + ids.len());
+                Ok((ids, submitted, replayed, Vec::new()))
             }).collect();
         }
         if matches!(first.state, State::Mistral5(_)) {
@@ -586,6 +629,7 @@ impl Decoder<'_> {
     pub(crate) fn head(&self) -> &str {
         match &self.state {
             State::Inkling2(_) => "language_model.lm_head",
+            State::Neutrino2(_) => "neutrino2.lm_head",
             State::Qwen35(s) => s.head.as_str(),
             State::Qwen4(s) => s.head,
             State::Mistral5(_) => "language_model.lm_head",
@@ -603,6 +647,14 @@ impl Decoder<'_> {
 
     /// Append an intermediate prompt chunk without computing vocabulary logits.
     pub fn advance(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if matches!(self.state, State::Neutrino2(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Neutrino2(s) = &mut self.state else { unreachable!() };
+            s.advance_tokens(self.checkpoint, tokens, start)?;
+            self.finish_advance(end);
+            return Ok(());
+        }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
@@ -626,7 +678,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
-            State::Inkling2(_) | State::Qwen35(_) => (),
+            State::Inkling2(_) | State::Neutrino2(_) | State::Qwen35(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
         }
@@ -655,6 +707,13 @@ impl Decoder<'_> {
         if matches!(self.state, State::Qwen4(_)) {
             return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
                 .pop().ok_or("missing Qwen4 row")?;
+        }
+        if matches!(self.state, State::Neutrino2(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Neutrino2(s) = &mut self.state else { unreachable!() };
+            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
+            return Ok((end, Vec::new(), Vec::new(), pre_tok));
         }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;

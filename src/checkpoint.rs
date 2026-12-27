@@ -181,6 +181,7 @@ pub struct Checkpoint {
     is_standalone_file: bool,
     rax_default_quant: Option<String>,
     rax_assets: HashMap<String, Vec<u8>>,
+    neutrino2_file: Option<std::sync::Arc<crate::neutrino2::Neutrino2File>>,
 }
 
 fn json(path: &Path) -> Result<Value, String> {
@@ -267,6 +268,31 @@ impl Checkpoint {
     pub unsafe fn open(dir: &Path) -> Result<Self, String> {
         if crate::rax::is_rax_path(dir) {
             return unsafe { Self::open_rax(dir) };
+        }
+        let n2_cand = if dir.is_file() {
+            crate::neutrino2::Neutrino2File::is_fv51mac1(dir).then(|| dir.to_path_buf())
+        } else {
+            let p = dir.join("neutrino-2-mac.weights");
+            (p.is_file() && crate::neutrino2::Neutrino2File::is_fv51mac1(&p)).then_some(p)
+        };
+        if let Some(n2_path) = n2_cand {
+            let nf = std::sync::Arc::new(crate::neutrino2::Neutrino2File::open(&n2_path)?);
+            let config = nf.config.clone();
+            let eos = config.get("eos_token_id").and_then(Value::as_u64).map(|n| vec![n as u32]).unwrap_or_default();
+            return Ok(Self {
+                dir: dir.to_path_buf(), config, eos,
+                entries: Vec::new(), entry_index: HashMap::new(), entry_names: Vec::new(),
+                aux_buffers: RefCell::new(HashMap::new()), qwen4_template: RefCell::new(None),
+                mtp_path: crate::neutrino2::resolve_draft_file(dir), dspark_format: QuantFormat::MxFp8, dspark_model: RefCell::new(None),
+                mmap_metal: RefCell::new(HashMap::new()), shards: Vec::new(), sources: Vec::new(),
+                prefetched_pages: RefCell::new(Vec::new()), experts: None, prism: None, gpu: OnceCell::new(),
+                shared_budget: 0, shared_used: Cell::new(0),
+                shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
+                kv_cache: KvCacheMode::Int8, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
+                wsp_adapter: None, loop_cfg: LoopConfig::default(),
+                is_rax: false, is_standalone_file: dir.is_file(), rax_default_quant: None, rax_assets: HashMap::new(),
+                neutrino2_file: Some(nf),
+            });
         }
         let config = json(&dir.join("config.json"))?;
         let index = dir.join("model.safetensors.index.json");
@@ -365,7 +391,8 @@ impl Checkpoint {
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
             wsp_adapter: None, loop_cfg: LoopConfig::default(),
-            is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new() })
+            is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new(),
+            neutrino2_file: None })
     }
 
     unsafe fn open_rax(path: &Path) -> Result<Self, String> {
@@ -463,7 +490,16 @@ impl Checkpoint {
             is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
             rax_assets: parts.assets,
+            neutrino2_file: None,
         })
+    }
+
+    pub(crate) fn neutrino2_file(&self) -> Option<std::sync::Arc<crate::neutrino2::Neutrino2File>> {
+        self.neutrino2_file.clone()
+    }
+
+    pub fn is_neutrino2(&self) -> bool {
+        self.neutrino2_file.is_some()
     }
 
     pub fn is_rax(&self) -> bool {
@@ -2354,8 +2390,15 @@ impl Checkpoint {
             && self.config.get("mtp_config").is_some_and(Value::is_object)
     }
 
-    /// Attach a standalone `mtp.safetensors` file (or directory containing it) for Inkling-2 DSpark/MTP.
+    /// Attach a standalone `mtp.safetensors` file (or directory containing it) for Inkling-2 DSpark/MTP
+    /// or `neutrino-2-draft-mac-v4.weights` (`FEAG3M01`) for Neutrino-2.
     pub fn set_mtp_path(&mut self, path: &Path, fmt: QuantFormat) -> Result<(), String> {
+        if self.is_neutrino2() {
+            let resolved = crate::neutrino2::resolve_draft_file(path)
+                .ok_or_else(|| format!("FEAG3M01 draft weights not found at {}", path.display()))?;
+            self.mtp_path = Some(resolved);
+            return Ok(());
+        }
         if !self.is_inkling2_mtp_target() {
             return Err("checkpoint does not declare Inkling-2 mtp_config".into());
         }
@@ -2367,18 +2410,28 @@ impl Checkpoint {
         Ok(())
     }
 
+    pub(crate) fn mtp_path(&self) -> Option<&Path> {
+        self.mtp_path.as_deref()
+    }
+
     pub fn has_inkling2_mtp(&self) -> bool {
-        self.is_inkling2_mtp_target() && self.mtp_path.is_some()
+        !self.is_neutrino2() && self.is_inkling2_mtp_target() && self.mtp_path.is_some()
+    }
+
+    pub fn has_neutrino2_mtp(&self) -> bool {
+        self.is_neutrino2() && self.mtp_path.is_some()
     }
 
     pub fn dspark_format(&self) -> QuantFormat {
         self.dspark_format
     }
 
-    /// Recommended default MTP draft depth (`4` for Inkling-2 MoE DSpark where 5-token verify
-    /// maximizes tok/s across active experts, `3` for Mistral5/Qwen4; override with `--lookahead`).
+    /// Recommended default MTP draft depth (`4` for Inkling-2 MoE DSpark,
+    /// `3` for Neutrino-2 FEAG3M01 / Mistral5 / Qwen4; override with `--lookahead`).
     pub fn default_mtp_lookahead(&self) -> usize {
-        if self.has_inkling2_mtp() {
+        if self.has_neutrino2_mtp() || self.has_mistral5_mtp() || self.has_qwen4_mtp() {
+            3
+        } else if self.has_inkling2_mtp() {
             let bs = self
                 .config
                 .get("mtp_config")
@@ -2386,8 +2439,6 @@ impl Checkpoint {
                 .and_then(Value::as_u64)
                 .unwrap_or(8) as usize;
             bs.saturating_sub(1).clamp(1, 4)
-        } else if self.has_mistral5_mtp() || self.has_qwen4_mtp() {
-            3
         } else {
             0
         }
@@ -2408,7 +2459,7 @@ impl Checkpoint {
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
-        self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
+        self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp() || self.has_neutrino2_mtp()
     }
 
     /// Total effective layer visits (equals `num_hidden_layers` for non-looped models,
