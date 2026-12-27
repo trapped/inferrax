@@ -1487,6 +1487,394 @@ inline float gqa_kv_i4_load1_f32(device const uchar *kvu, ulong tb, ulong kv_off
     return fma(q4, float(sz.x), float(sz.y));
 }
 
+// ============================================================================
+// Sub-4-bit KV cache codecs for Qwen4 GQA/QSA:
+//   s.gate == 5 -> Turbo3 (3-bit WHT32 + Gaussian Lloyd-Max, 5.12x vs FP16)
+//   s.gate == 6 -> Polar3 (3-bit WHT32 + 5-level PolarQuant, 5.12x vs FP16)
+//   s.gate == 7 -> QJL2   (2-bit K/V + 1-bit sign residual K sketch, 6.10x vs FP16)
+// Per-token layout: [ K_words | V_words | K_sc (half for 5/6, half2 for 7) | V_sc (half) | pad16 ]
+// ============================================================================
+constant float kGqaKvGauss3C[8] = {
+    -2.1506832f, -1.3425174f, -0.7548109f, -0.2446017f,
+     0.2446017f,  0.7548109f,  1.3425174f,  2.1506832f
+};
+constant float kGqaKvGauss3B[7] = {
+    -1.7466003f, -1.0486641f, -0.4997063f, 0.0f, 0.4997063f, 1.0486641f, 1.7466003f
+};
+constant float kGqaKvGauss2C[4] = {-1.5099329f, -0.4525483f, 0.4525483f, 1.5099329f};
+constant float kGqaKvGauss2B[3] = {-0.9812406f, 0.0f, 0.9812406f};
+
+constant float kGqaKvPolarL1C[8] = {
+    -0.9238795f, -0.3826834f,  0.3826834f,  0.9238795f,
+     0.9238795f,  0.3826834f, -0.3826834f, -0.9238795f
+};
+constant float kGqaKvPolarL1S[8] = {
+    -0.3826834f, -0.9238795f, -0.9238795f, -0.3826834f,
+     0.3826834f,  0.9238795f,  0.9238795f,  0.3826834f
+};
+constant float kGqaKvPolarL2B[7] = {0.284434f, 0.464369f, 0.627900f, 0.785398f, 0.942896f, 1.106427f, 1.286362f};
+constant float kGqaKvPolarL2C[8] = {0.982265f, 0.928569f, 0.853317f, 0.760106f, 0.649799f, 0.521392f, 0.371159f, 0.187496f};
+constant float kGqaKvPolarL2S[8] = {0.187496f, 0.371159f, 0.521392f, 0.649799f, 0.760106f, 0.853317f, 0.928569f, 0.982265f};
+constant float kGqaKvPolarL3B[7] = {0.390555f, 0.539843f, 0.666547f, 0.785398f, 0.904250f, 1.030953f, 1.180241f};
+constant float kGqaKvPolarL3C[8] = {0.953035f, 0.890016f, 0.821779f, 0.747289f, 0.664499f, 0.569806f, 0.455930f, 0.302861f};
+constant float kGqaKvPolarL3S[8] = {0.302861f, 0.455930f, 0.569806f, 0.664499f, 0.747289f, 0.821779f, 0.890016f, 0.953035f};
+constant float kGqaKvPolarL4B[7] = {0.490923f, 0.605439f, 0.698972f, 0.785398f, 0.871824f, 0.965358f, 1.079873f};
+constant float kGqaKvPolarL4C[8] = {0.910641f, 0.849434f, 0.793052f, 0.736475f, 0.676464f, 0.609154f, 0.527694f, 0.413198f};
+constant float kGqaKvPolarL4S[8] = {0.413198f, 0.527694f, 0.609154f, 0.676464f, 0.736475f, 0.793052f, 0.849434f, 0.910641f};
+constant float kGqaKvPolarL5B[7] = {0.571969f, 0.656117f, 0.723556f, 0.785398f, 0.847241f, 0.914679f, 0.998827f};
+constant float kGqaKvPolarL5C[8] = {0.865957f, 0.813760f, 0.769951f, 0.728217f, 0.685347f, 0.638103f, 0.581201f, 0.500118f};
+constant float kGqaKvPolarL5S[8] = {0.500118f, 0.581201f, 0.638103f, 0.685347f, 0.728217f, 0.769951f, 0.813760f, 0.865957f};
+constant float kGqaKvPolarRB[7]  = {0.788951f, 0.870552f, 0.936694f, 0.998349f, 1.061287f, 1.131765f, 1.223197f};
+constant float kGqaKvPolarRC[8]  = {0.742344f, 0.835558f, 0.905545f, 0.967842f, 1.028857f, 1.093717f, 1.169813f, 1.276581f};
+
+inline ulong gqa_kv_sub4_stride(uint gate, uint nk, uint dk) {
+    uint ng = dk >> 5;
+    if (gate == 7u) return ((ulong(nk) * ng * 20ul + 6ul * nk) + 15ul) & ~15ul;
+    return ((2ul * ulong(nk) * ng * 12ul + 4ul * nk) + 15ul) & ~15ul;
+}
+
+inline float gqa_kv_rad(uint idx, uint seed) {
+    uint h = idx * 0x9e3779b1u ^ seed;
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+inline float gqa_kv_wht32_lane(float v, uint lane) {
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 32u; s <<= 1) {
+        float p = simd_shuffle_xor(v, s);
+        v = ((lane & s) != 0u) ? (p - v) : (v + p);
+    }
+    return v * 0.176776695f;
+}
+
+inline float4 gqa_kv_wht32_f4(float4 v, uint lane) {
+    float4 a = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 8u; s <<= 1) {
+        float4 p = simd_shuffle_xor(v, s);
+        v = ((lane & s) != 0u) ? (p - v) : (v + p);
+    }
+    return v * 0.176776695f;
+}
+
+inline void gqa_kv_wht32_f4x2(thread float4 &a, thread float4 &b, uint lane) {
+    // Stage 1 (stride 1 inside float4)
+    a = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
+    b = float4(b.x + b.y, b.x - b.y, b.z + b.w, b.z - b.w);
+    // Stage 2 (stride 2 inside float4)
+    a = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    b = float4(b.x + b.z, b.y + b.w, b.x - b.z, b.y - b.w);
+    // Stage 4 (between a and b)
+    float4 ta = a + b;
+    float4 tb = a - b;
+    a = ta; b = tb;
+    // Stages 8, 16 -> lane xor 1, 2 (4-lane aligned group = 32 dims!)
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 4u; s <<= 1) {
+        float4 pa = simd_shuffle_xor(a, s);
+        float4 pb = simd_shuffle_xor(b, s);
+        bool hi = (lane & s) != 0u;
+        a = hi ? (pa - a) : (a + pa);
+        b = hi ? (pb - b) : (b + pb);
+    }
+    a *= 0.176776695f;
+    b *= 0.176776695f;
+}
+
+inline uint gqa_kv_qbin7(float v, constant const float *b) {
+    return uint(v >= b[0]) + uint(v >= b[1]) + uint(v >= b[2]) + uint(v >= b[3])
+         + uint(v >= b[4]) + uint(v >= b[5]) + uint(v >= b[6]);
+}
+
+inline uint gqa_kv_u3_get(uint b0, uint b1, uint b2, uint bit) {
+    return ((b0 >> bit) & 1u) | (((b1 >> bit) & 1u) << 1) | (((b2 >> bit) & 1u) << 2);
+}
+
+inline uint gqa_kv_ballot_u32(bool pred) {
+    return uint(simd_vote::vote_t(simd_ballot(pred)));
+}
+
+inline void gqa_kv_store_polar3_blk(device uint *dst, float y, float r5_exp, uint lane) {
+    float r1 = 0.0f, th1 = 0.0f;
+    float p_l1 = simd_shuffle_xor(y, 1u);
+    if ((lane & 1u) == 0u) { r1 = sqrt(y * y + p_l1 * p_l1); th1 = atan2(p_l1, y); }
+    float r2 = 0.0f, th2 = 0.0f;
+    float p_l2 = simd_shuffle_down(r1, 2u);
+    if ((lane & 3u) == 0u) { r2 = sqrt(r1 * r1 + p_l2 * p_l2); th2 = atan2(p_l2, r1); }
+    float r3 = 0.0f, th3 = 0.0f;
+    float p_l3 = simd_shuffle_down(r2, 4u);
+    if ((lane & 7u) == 0u) { r3 = sqrt(r2 * r2 + p_l3 * p_l3); th3 = atan2(p_l3, r2); }
+    float r4 = 0.0f, th4 = 0.0f;
+    float p_l4 = simd_shuffle_down(r3, 8u);
+    if ((lane & 15u) == 0u) { r4 = sqrt(r3 * r3 + p_l4 * p_l4); th4 = atan2(p_l4, r3); }
+    float r5 = 0.0f, th5 = 0.0f;
+    float p_l5 = simd_shuffle_down(r4, 16u);
+    if (lane == 0u) { r5 = sqrt(r4 * r4 + p_l5 * p_l5); th5 = atan2(p_l5, r4); }
+    // Execute ALL simd_shuffle reads uniformly across all 32 lanes.
+    float t1 = simd_shuffle(th1, (lane & 15u) * 2u);
+    float t2 = simd_shuffle(th2, (lane & 7u) * 4u);
+    float t3 = simd_shuffle(th3, (lane & 3u) * 8u);
+    float t4 = simd_shuffle(th4, (lane & 1u) * 16u);
+    float t5 = simd_shuffle(th5, 0u);
+    float r5_all = simd_shuffle(r5, 0u);
+    uint q = 0u;
+    if (lane < 16u) {
+        q = uint(clamp(floor((t1 + 3.14159265f) * (4.0f / 3.14159265f)), 0.0f, 7.0f));
+    } else if (lane < 24u) {
+        q = gqa_kv_qbin7(t2, kGqaKvPolarL2B);
+    } else if (lane < 28u) {
+        q = gqa_kv_qbin7(t3, kGqaKvPolarL3B);
+    } else if (lane < 30u) {
+        q = gqa_kv_qbin7(t4, kGqaKvPolarL4B);
+    } else if (lane == 30u) {
+        q = gqa_kv_qbin7(t5, kGqaKvPolarL5B);
+    } else {
+        q = gqa_kv_qbin7(r5_all / max(r5_exp, 1e-8f), kGqaKvPolarRB);
+    }
+    dst[0] = gqa_kv_ballot_u32((q & 1u) != 0u);
+    dst[1] = gqa_kv_ballot_u32((q & 2u) != 0u);
+    dst[2] = gqa_kv_ballot_u32((q & 4u) != 0u);
+}
+
+inline void gqa_kv_sub4_store_vec(uint gate, bool is_key, device uint *dst, device half *sc_ptr,
+                                  uint dk, uint ng, thread const float vals[8], uint lane) {
+    uint words_per_blk = (gate == 7u && !is_key) ? 2u : 3u;
+    float sum_sq = 0.0f;
+    for (uint g = 0u; g < ng; ++g) sum_sq += vals[g] * vals[g];
+    float total_sq = simd_sum(sum_sq);
+    float rms = sqrt(total_sq / float(dk));
+    float inv_rms = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
+    if (gate == 5u) {
+        if (lane == 0u) sc_ptr[0] = half(rms);
+        for (uint g = 0u; g < ng; ++g) {
+            uint d = g * 32u + lane;
+            float y = gqa_kv_wht32_lane(vals[g] * gqa_kv_rad(d, 0x13579bdfu), lane);
+            uint q = gqa_kv_qbin7(y * inv_rms, kGqaKvGauss3B);
+            dst[g * 3u + 0u] = gqa_kv_ballot_u32((q & 1u) != 0u);
+            dst[g * 3u + 1u] = gqa_kv_ballot_u32((q & 2u) != 0u);
+            dst[g * 3u + 2u] = gqa_kv_ballot_u32((q & 4u) != 0u);
+        }
+    } else if (gate == 6u) {
+        float r5_exp = sqrt(total_sq / float(ng));
+        if (lane == 0u) sc_ptr[0] = half(r5_exp);
+        for (uint g = 0u; g < ng; ++g) {
+            uint d = g * 32u + lane;
+            float y = gqa_kv_wht32_lane(vals[g] * gqa_kv_rad(d, 0x13579bdfu), lane);
+            gqa_kv_store_polar3_blk(dst + g * 3u, y, r5_exp, lane);
+        }
+    } else {
+        float e_sq = 0.0f;
+        for (uint g = 0u; g < ng; ++g) {
+            uint d = g * 32u + lane;
+            float y = gqa_kv_wht32_lane(vals[g] * gqa_kv_rad(d, 0x13579bdfu), lane);
+            float yn = y * inv_rms;
+            uint q = uint(yn >= kGqaKvGauss2B[0]) + uint(yn >= kGqaKvGauss2B[1]) + uint(yn >= kGqaKvGauss2B[2]);
+            dst[g * words_per_blk + 0u] = gqa_kv_ballot_u32((q & 1u) != 0u);
+            dst[g * words_per_blk + 1u] = gqa_kv_ballot_u32((q & 2u) != 0u);
+            if (is_key) {
+                float res = y - rms * kGqaKvGauss2C[q];
+                e_sq += res * res;
+                float se = gqa_kv_wht32_lane(res * gqa_kv_rad(d, 0x2468ace1u), lane);
+                dst[g * words_per_blk + 2u] = gqa_kv_ballot_u32(se >= 0.0f);
+            }
+        }
+        if (is_key) {
+            float gamma = sqrt(simd_sum(e_sq)) * 1.253314137f * rsqrt(float(dk));
+            if (lane == 0u) *reinterpret_cast<device half2 *>(sc_ptr) = half2(half(rms), half(gamma));
+        } else {
+            if (lane == 0u) sc_ptr[0] = half(rms);
+        }
+    }
+}
+
+inline void gqa_kv_sub4_store_head(uint gate, device float *kv, uint nk, uint dk, uint time, uint kh,
+                                   threadgroup const float *tg_k, device const float *v_src, uint lane) {
+    device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+    ulong tb = ulong(time) * gqa_kv_sub4_stride(gate, nk, dk);
+    uint ng = dk >> 5;
+    ulong k_bytes = ulong(nk) * ng * 12ul;
+    ulong v_bytes = ulong(nk) * ng * ((gate == 7u) ? 8ul : 12ul);
+    ulong v_wpb = (gate == 7u) ? 2ul : 3ul;
+    device uint *kd = reinterpret_cast<device uint *>(kvu + tb) + ulong(kh) * (ng * 3ul);
+    device uint *vd = reinterpret_cast<device uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * v_wpb);
+    device uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+    device half *ksc = reinterpret_cast<device half *>(sc_base + ulong(kh) * ((gate == 7u) ? 4ul : 2ul));
+    device half *vsc = reinterpret_cast<device half *>(sc_base + ulong(nk) * ((gate == 7u) ? 4ul : 2ul) + ulong(kh) * 2ul);
+    float kb[8] = {}, vb[8] = {};
+    for (uint g = 0u; g < ng; ++g) {
+        uint d = g * 32u + lane;
+        kb[g] = tg_k[d];
+        vb[g] = v_src[d];
+    }
+    gqa_kv_sub4_store_vec(gate, true, kd, ksc, dk, ng, kb, lane);
+    gqa_kv_sub4_store_vec(gate, false, vd, vsc, dk, ng, vb, lane);
+}
+
+inline float gqa_kv_sub4_load1_f32(uint gate, bool is_key, device const uchar *kvu, ulong tb,
+                                   uint nk, uint dk, uint kh, uint d, uint lane) {
+    uint ng = dk >> 5;
+    uint g = d >> 5;
+    uint wpb = (gate == 7u && !is_key) ? 2u : 3u;
+    ulong k_bytes = ulong(nk) * ng * 12ul;
+    ulong v_bytes = ulong(nk) * ng * ((gate == 7u) ? 8ul : 12ul);
+    device const uint *src = is_key
+        ? (reinterpret_cast<device const uint *>(kvu + tb) + ulong(kh) * (ng * 3ul) + g * 3ul)
+        : (reinterpret_cast<device const uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * wpb) + g * wpb);
+    device const uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+    uint b0 = src[0], b1 = src[1], b2 = (wpb == 3u) ? src[2] : 0u;
+    float y;
+    if (gate == 5u) {
+        half s = reinterpret_cast<device const half *>(sc_base)[(is_key ? 0u : nk) + kh];
+        y = kGqaKvGauss3C[gqa_kv_u3_get(b0, b1, b2, lane)] * float(s);
+    } else if (gate == 6u) {
+        half s = reinterpret_cast<device const half *>(sc_base)[(is_key ? 0u : nk) + kh];
+        uint sub = lane >> 2, elem = lane & 3u;
+        float r = float(s) * kGqaKvPolarRC[gqa_kv_u3_get(b0, b1, b2, 31u)];
+        uint q5 = gqa_kv_u3_get(b0, b1, b2, 30u);
+        r *= ((sub >> 2) & 1u) ? kGqaKvPolarL5S[q5] : kGqaKvPolarL5C[q5];
+        uint q4 = gqa_kv_u3_get(b0, b1, b2, 28u + (sub >> 2));
+        r *= ((sub >> 1) & 1u) ? kGqaKvPolarL4S[q4] : kGqaKvPolarL4C[q4];
+        uint q3 = gqa_kv_u3_get(b0, b1, b2, 24u + (sub >> 1));
+        r *= (sub & 1u) ? kGqaKvPolarL3S[q3] : kGqaKvPolarL3C[q3];
+        uint q2 = gqa_kv_u3_get(b0, b1, b2, 16u + sub);
+        r *= (elem >= 2u) ? kGqaKvPolarL2S[q2] : kGqaKvPolarL2C[q2];
+        uint q1 = gqa_kv_u3_get(b0, b1, b2, sub * 2u + (elem >> 1));
+        y = r * ((elem & 1u) ? kGqaKvPolarL1S[q1] : kGqaKvPolarL1C[q1]);
+    } else {
+        float s, gamma = 0.0f;
+        if (is_key) {
+            half2 sg = reinterpret_cast<device const half2 *>(sc_base)[kh];
+            s = float(sg.x); gamma = float(sg.y);
+        } else {
+            s = float(reinterpret_cast<device const half *>(sc_base + ulong(nk) * 4ul)[kh]);
+        }
+        uint c = ((b0 >> lane) & 1u) | (((b1 >> lane) & 1u) << 1);
+        y = kGqaKvGauss2C[c] * s;
+        if (is_key) {
+            float z = ((b2 >> lane) & 1u) ? 1.0f : -1.0f;
+            y += gamma * gqa_kv_wht32_lane(z, lane) * gqa_kv_rad(d, 0x2468ace1u);
+        }
+    }
+    return gqa_kv_wht32_lane(y, lane) * gqa_kv_rad(d, 0x13579bdfu);
+}
+
+inline float4 gqa_kv_sub4_decode_f4_raw(uint gate, bool is_key, device const uchar *sc_base, uint nk, uint kh,
+                                        uint b0, uint b1, uint b2, uint sub, uint base, uint lane_unused) {
+    (void)lane_unused;
+    uint bit0 = sub * 4u;
+    if (gate == 5u) {
+        half s = reinterpret_cast<device const half *>(sc_base)[(is_key ? 0u : nk) + kh];
+        return float4(
+            kGqaKvGauss3C[gqa_kv_u3_get(b0, b1, b2, bit0 + 0u)],
+            kGqaKvGauss3C[gqa_kv_u3_get(b0, b1, b2, bit0 + 1u)],
+            kGqaKvGauss3C[gqa_kv_u3_get(b0, b1, b2, bit0 + 2u)],
+            kGqaKvGauss3C[gqa_kv_u3_get(b0, b1, b2, bit0 + 3u)]) * float(s);
+    } else if (gate == 6u) {
+        half s = reinterpret_cast<device const half *>(sc_base)[(is_key ? 0u : nk) + kh];
+        float r = float(s) * kGqaKvPolarRC[gqa_kv_u3_get(b0, b1, b2, 31u)];
+        uint q5 = gqa_kv_u3_get(b0, b1, b2, 30u);
+        r *= ((sub >> 2) & 1u) ? kGqaKvPolarL5S[q5] : kGqaKvPolarL5C[q5];
+        uint q4 = gqa_kv_u3_get(b0, b1, b2, 28u + (sub >> 2));
+        r *= ((sub >> 1) & 1u) ? kGqaKvPolarL4S[q4] : kGqaKvPolarL4C[q4];
+        uint q3 = gqa_kv_u3_get(b0, b1, b2, 24u + (sub >> 1));
+        r *= (sub & 1u) ? kGqaKvPolarL3S[q3] : kGqaKvPolarL3C[q3];
+        uint q2 = gqa_kv_u3_get(b0, b1, b2, 16u + sub);
+        float r_lo = r * kGqaKvPolarL2C[q2];
+        float r_hi = r * kGqaKvPolarL2S[q2];
+        uint q1a = gqa_kv_u3_get(b0, b1, b2, sub * 2u);
+        uint q1b = gqa_kv_u3_get(b0, b1, b2, sub * 2u + 1u);
+        return float4(r_lo * kGqaKvPolarL1C[q1a], r_lo * kGqaKvPolarL1S[q1a],
+                      r_hi * kGqaKvPolarL1C[q1b], r_hi * kGqaKvPolarL1S[q1b]);
+    } else {
+        float s = is_key ? float(reinterpret_cast<device const half2 *>(sc_base)[kh].x)
+                         : float(reinterpret_cast<device const half *>(sc_base + ulong(nk) * 4ul)[kh]);
+        uint c0 = ((b0 >> (bit0 + 0u)) & 1u) | (((b1 >> (bit0 + 0u)) & 1u) << 1);
+        uint c1 = ((b0 >> (bit0 + 1u)) & 1u) | (((b1 >> (bit0 + 1u)) & 1u) << 1);
+        uint c2 = ((b0 >> (bit0 + 2u)) & 1u) | (((b1 >> (bit0 + 2u)) & 1u) << 1);
+        uint c3 = ((b0 >> (bit0 + 3u)) & 1u) | (((b1 >> (bit0 + 3u)) & 1u) << 1);
+        (void)base;
+        return float4(kGqaKvGauss2C[c0], kGqaKvGauss2C[c1], kGqaKvGauss2C[c2], kGqaKvGauss2C[c3]) * s;
+    }
+}
+
+inline float4 gqa_kv_sub4_load4_f32(uint gate, bool is_key, device const uchar *kvu, ulong tb,
+                                    uint nk, uint dk, uint kh, uint d4, uint lane) {
+    uint ng = dk >> 5;
+    uint g = d4 >> 3;
+    uint sub = d4 & 7u;
+    uint wpb = (gate == 7u && !is_key) ? 2u : 3u;
+    ulong k_bytes = ulong(nk) * ng * 12ul;
+    ulong v_bytes = ulong(nk) * ng * ((gate == 7u) ? 8ul : 12ul);
+    device const uint *src = is_key
+        ? (reinterpret_cast<device const uint *>(kvu + tb) + ulong(kh) * (ng * 3ul) + g * 3ul)
+        : (reinterpret_cast<device const uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * wpb) + g * wpb);
+    device const uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+    uint b0 = src[0], b1 = src[1], b2 = (wpb == 3u) ? src[2] : 0u;
+    uint base = d4 * 4u;
+    float4 y = gqa_kv_sub4_decode_f4_raw(gate, is_key, sc_base, nk, kh, b0, b1, b2, sub, base, lane);
+    if (gate == 7u && is_key) {
+        float gamma = float(reinterpret_cast<device const half2 *>(sc_base)[kh].y);
+        uint bit0 = sub * 4u;
+        float4 z = float4(((b2 >> (bit0 + 0u)) & 1u) ? 1.0f : -1.0f,
+                          ((b2 >> (bit0 + 1u)) & 1u) ? 1.0f : -1.0f,
+                          ((b2 >> (bit0 + 2u)) & 1u) ? 1.0f : -1.0f,
+                          ((b2 >> (bit0 + 3u)) & 1u) ? 1.0f : -1.0f);
+        float4 sz = gqa_kv_wht32_f4(z, lane);
+        y += gamma * sz * float4(gqa_kv_rad(base + 0u, 0x2468ace1u), gqa_kv_rad(base + 1u, 0x2468ace1u),
+                                 gqa_kv_rad(base + 2u, 0x2468ace1u), gqa_kv_rad(base + 3u, 0x2468ace1u));
+    }
+    return gqa_kv_wht32_f4(y, lane) * float4(gqa_kv_rad(base + 0u, 0x13579bdfu), gqa_kv_rad(base + 1u, 0x13579bdfu),
+                                             gqa_kv_rad(base + 2u, 0x13579bdfu), gqa_kv_rad(base + 3u, 0x13579bdfu));
+}
+
+inline half4 gqa_kv_sub4_load4_f16(uint gate, bool is_key, device const uchar *kvu, ulong tb,
+                                   uint nk, uint dk, uint kh, uint d4, uint lane) {
+    return half4(gqa_kv_sub4_load4_f32(gate, is_key, kvu, tb, nk, dk, kh, d4, lane));
+}
+
+// 4-lane packed loader for QSA kernels where each lane holds (d4=lane*2, d4=lane*2+1).
+inline void gqa_kv_sub4_load8_f32(uint gate, bool is_key, device const uchar *kvu, ulong tb,
+                                  uint nk, uint dk, uint kh, uint lane,
+                                  thread float4 &out_a, thread float4 &out_b) {
+    uint d4a = lane * 2u;
+    uint ng = dk >> 5;
+    uint g = d4a >> 3;
+    uint suba = d4a & 7u;
+    uint wpb = (gate == 7u && !is_key) ? 2u : 3u;
+    ulong k_bytes = ulong(nk) * ng * 12ul;
+    ulong v_bytes = ulong(nk) * ng * ((gate == 7u) ? 8ul : 12ul);
+    device const uint *src = is_key
+        ? (reinterpret_cast<device const uint *>(kvu + tb) + ulong(kh) * (ng * 3ul) + g * 3ul)
+        : (reinterpret_cast<device const uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * wpb) + g * wpb);
+    device const uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+    uint b0 = src[0], b1 = src[1], b2 = (wpb == 3u) ? src[2] : 0u;
+    uint base_a = d4a * 4u, base_b = base_a + 4u;
+    float4 ya = gqa_kv_sub4_decode_f4_raw(gate, is_key, sc_base, nk, kh, b0, b1, b2, suba, base_a, lane);
+    float4 yb = gqa_kv_sub4_decode_f4_raw(gate, is_key, sc_base, nk, kh, b0, b1, b2, suba + 1u, base_b, lane);
+    if (gate == 7u && is_key) {
+        float gamma = float(reinterpret_cast<device const half2 *>(sc_base)[kh].y);
+        uint ba0 = suba * 4u, bb0 = ba0 + 4u;
+        float4 za = float4(((b2 >> (ba0 + 0u)) & 1u) ? 1.0f : -1.0f, ((b2 >> (ba0 + 1u)) & 1u) ? 1.0f : -1.0f,
+                           ((b2 >> (ba0 + 2u)) & 1u) ? 1.0f : -1.0f, ((b2 >> (ba0 + 3u)) & 1u) ? 1.0f : -1.0f);
+        float4 zb = float4(((b2 >> (bb0 + 0u)) & 1u) ? 1.0f : -1.0f, ((b2 >> (bb0 + 1u)) & 1u) ? 1.0f : -1.0f,
+                           ((b2 >> (bb0 + 2u)) & 1u) ? 1.0f : -1.0f, ((b2 >> (bb0 + 3u)) & 1u) ? 1.0f : -1.0f);
+        gqa_kv_wht32_f4x2(za, zb, lane);
+        ya += gamma * za * float4(gqa_kv_rad(base_a + 0u, 0x2468ace1u), gqa_kv_rad(base_a + 1u, 0x2468ace1u),
+                                  gqa_kv_rad(base_a + 2u, 0x2468ace1u), gqa_kv_rad(base_a + 3u, 0x2468ace1u));
+        yb += gamma * zb * float4(gqa_kv_rad(base_b + 0u, 0x2468ace1u), gqa_kv_rad(base_b + 1u, 0x2468ace1u),
+                                  gqa_kv_rad(base_b + 2u, 0x2468ace1u), gqa_kv_rad(base_b + 3u, 0x2468ace1u));
+    }
+    gqa_kv_wht32_f4x2(ya, yb, lane);
+    out_a = ya * float4(gqa_kv_rad(base_a + 0u, 0x13579bdfu), gqa_kv_rad(base_a + 1u, 0x13579bdfu),
+                        gqa_kv_rad(base_a + 2u, 0x13579bdfu), gqa_kv_rad(base_a + 3u, 0x13579bdfu));
+    out_b = yb * float4(gqa_kv_rad(base_b + 0u, 0x13579bdfu), gqa_kv_rad(base_b + 1u, 0x13579bdfu),
+                        gqa_kv_rad(base_b + 2u, 0x13579bdfu), gqa_kv_rad(base_b + 3u, 0x13579bdfu));
+}
+
 inline void gqa_kv_i8_store_head(device float *kv, uint nk, uint dk, uint time, uint kh,
                                  threadgroup const float *tg_k, device const float *v_src, uint lane) {
     float kmax = 0.0f, vmax = 0.0f;
@@ -1528,7 +1916,7 @@ kernel void gqa_prepare(constant AttentionShape &s [[buffer(0)]], device float *
     uint h = pos.x, time = s.pos + pos.y;
     bool query = h < s.heads;
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     uint start = query ? h * 2 * s.dk : (h - s.heads) * s.dk;
     uint width = s.nk * s.dk;
     q += pos.y * 2 * s.heads * s.dk;
@@ -1575,7 +1963,10 @@ kernel void gqa_prepare(constant AttentionShape &s [[buffer(0)]], device float *
         else dst[i] = rv;
     }
     if (!query) {
-        if (s.gate == 4u) {
+        if (s.gate >= 5u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            gqa_kv_sub4_store_head(s.gate, kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
+        } else if (s.gate == 4u) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
             gqa_kv_i4_store_head(kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
         } else if (kv_int8) {
@@ -1602,7 +1993,7 @@ kernel void gqa_prepare_tree(constant AttentionShape &s [[buffer(0)]], device fl
     uint h = pos.x, time = s.pos + pos.y;
     bool query = h < s.heads;
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     uint start = query ? h * 2 * s.dk : (h - s.heads) * s.dk;
     uint width = s.nk * s.dk;
     q += pos.y * 2 * s.heads * s.dk;
@@ -1648,7 +2039,10 @@ kernel void gqa_prepare_tree(constant AttentionShape &s [[buffer(0)]], device fl
         else dst[i] = rv;
     }
     if (!query) {
-        if (s.gate == 4u) {
+        if (s.gate >= 5u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            gqa_kv_sub4_store_head(s.gate, kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
+        } else if (s.gate == 4u) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
             gqa_kv_i4_store_head(kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
         } else if (kv_int8) {
@@ -1676,7 +2070,7 @@ kernel void gqa_prepare_mrope(constant AttentionShape &s [[buffer(0)]], device f
     uint h = pos.x, time = s.pos + pos.y;
     bool query = h < s.heads;
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     uint start = query ? h * 2 * s.dk : (h - s.heads) * s.dk;
     uint width = s.nk * s.dk;
     q += pos.y * 2 * s.heads * s.dk;
@@ -1723,7 +2117,10 @@ kernel void gqa_prepare_mrope(constant AttentionShape &s [[buffer(0)]], device f
         else dst[i] = rv;
     }
     if (!query) {
-        if (s.gate == 4u) {
+        if (s.gate >= 5u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            gqa_kv_sub4_store_head(s.gate, kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
+        } else if (s.gate == 4u) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
             gqa_kv_i4_store_head(kv, s.nk, s.dk, time, h - s.heads, tg_k, v + start, lane);
         } else if (kv_int8) {
@@ -1917,7 +2314,7 @@ kernel void gqa_flash(constant AttentionShape &s [[buffer(0)]],
     uint tok = group.y;
     uint length = s.pos + tok + 1;
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     device const half *kvh = reinterpret_cast<device const half *>(kv);
     device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
     ulong i8_stride = gqa_kv_i8_stride(s.nk, s.dk);
@@ -1942,7 +2339,10 @@ kernel void gqa_flash(constant AttentionShape &s [[buffer(0)]],
         for (uint j = sg; j < tile_len; j += 8) {
             uint tpos = tile_start + j;
             float sum = 0.0f;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong tb = ulong(tpos) * gqa_kv_sub4_stride(s.gate, s.nk, s.dk);
+                for (uint i = lane; i < s.dk; i += 32u) sum += tg_q[i] * gqa_kv_sub4_load1_f32(s.gate, true, kvu, tb, s.nk, s.dk, kv_h, i, lane);
+            } else if (s.gate == 4u) {
                 ulong tb = ulong(tpos) * gqa_kv_i4_stride(s.nk, s.dk);
                 ulong koff = ulong(kv_h) * ulong(s.dk >> 1);
                 ulong soff = ulong(s.nk * s.dk);
@@ -1992,7 +2392,13 @@ kernel void gqa_flash(constant AttentionShape &s [[buffer(0)]],
         if (tid < s.dk) {
             float y = acc * alpha;
             uint j = 0;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong s4_stride = gqa_kv_sub4_stride(s.gate, s.nk, s.dk);
+                for (; j < tile_len; ++j) {
+                    ulong tb = ulong(tile_start + j) * s4_stride;
+                    y += tg_scores[j] * gqa_kv_sub4_load1_f32(s.gate, false, kvu, tb, s.nk, s.dk, kv_h, tid, lane);
+                }
+            } else if (s.gate == 4u) {
                 ulong voff = ulong(s.nk + kv_h) * ulong(s.dk >> 1);
                 ulong soff = ulong(s.nk * s.dk);
                 ulong i4_stride = gqa_kv_i4_stride(s.nk, s.dk);
@@ -2325,10 +2731,10 @@ inline void gqa_flash_split_impl(constant AttentionShape &s,
     uint t_full = min(t1, s.pos + tok_base);
     ulong q_tok_stride4 = ulong(2u * s.heads * dk4);
 
-    if (s.gate == 4u) {
-        // Vectorized Q4_G32 INT4 KV Split-K path (3.2x less KV DRAM bandwidth than FP16 for any dk <= 256, dk % 32 == 0).
+    if (s.gate >= 4u) {
+        // Vectorized Q4_G32 (4) & Sub-4-bit (5/6/7) KV Split-K path for any dk <= 256, dk % 32 == 0.
         device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
-        ulong i4_stride = gqa_kv_i4_stride(s.nk, dk);
+        ulong i4_stride = (s.gate >= 5u) ? gqa_kv_sub4_stride(s.gate, s.nk, dk) : gqa_kv_i4_stride(s.nk, dk);
         ulong i4_k_off = ulong(kv_h) * ulong(dk >> 1);
         ulong i4_v_off = ulong(s.nk + kv_h) * ulong(dk >> 1);
         ulong i4_sc_off = ulong(s.nk * dk);
@@ -2347,10 +2753,22 @@ inline void gqa_flash_split_impl(constant AttentionShape &s,
         }
         for (uint t = t0; t < t1; ++t) {
             ulong tb = ulong(t) * i4_stride;
-            float4 ka = has_a ? gqa_kv_i4_load4_f32(kvu, tb, i4_k_off, i4_sc_off, kv_h, dk, lane) : float4(0.0f);
-            float4 kb = has_b ? gqa_kv_i4_load4_f32(kvu, tb, i4_k_off, i4_sc_off, kv_h, dk, lane + 32u) : float4(0.0f);
-            float4 va = has_a ? gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, dk, lane) : float4(0.0f);
-            float4 vb = has_b ? gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, dk, lane + 32u) : float4(0.0f);
+            float4 ka = float4(0.0f), kb = float4(0.0f), va = float4(0.0f), vb = float4(0.0f);
+            if (s.gate >= 5u) {
+                if (has_a) {
+                    ka = gqa_kv_sub4_load4_f32(s.gate, true, kvu, tb, s.nk, dk, kv_h, lane, lane);
+                    va = gqa_kv_sub4_load4_f32(s.gate, false, kvu, tb, s.nk, dk, kv_h, lane, lane);
+                }
+                if (has_b) {
+                    kb = gqa_kv_sub4_load4_f32(s.gate, true, kvu, tb, s.nk, dk, kv_h, lane + 32u, lane);
+                    vb = gqa_kv_sub4_load4_f32(s.gate, false, kvu, tb, s.nk, dk, kv_h, lane + 32u, lane);
+                }
+            } else {
+                ka = has_a ? gqa_kv_i4_load4_f32(kvu, tb, i4_k_off, i4_sc_off, kv_h, dk, lane) : float4(0.0f);
+                kb = has_b ? gqa_kv_i4_load4_f32(kvu, tb, i4_k_off, i4_sc_off, kv_h, dk, lane + 32u) : float4(0.0f);
+                va = has_a ? gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, dk, lane) : float4(0.0f);
+                vb = has_b ? gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, dk, lane + 32u) : float4(0.0f);
+            }
             #pragma clang loop unroll(full)
             for (uint bi = 0; bi < N; ++bi) {
                 if (bi < ntok && t <= s.pos + tok_base + bi) {
@@ -4273,7 +4691,7 @@ kernel void gqa_qsa_sparse_attn(constant AttentionShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     device const half *kvh = reinterpret_cast<device const half *>(kv);
     device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
     ulong i8_stride = gqa_kv_i8_stride(s.nk, dk);
@@ -4315,7 +4733,10 @@ kernel void gqa_qsa_sparse_attn(constant AttentionShape &s [[buffer(0)]],
         for (uint j = sg; j < tile_len; j += 8u) {
             uint tpos = tg_pos[j];
             float sum = 0.0f;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong tb = ulong(tpos) * gqa_kv_sub4_stride(s.gate, s.nk, dk);
+                for (uint i = lane; i < dk; i += 32u) sum += tg_q[i] * gqa_kv_sub4_load1_f32(s.gate, true, kvu, tb, s.nk, dk, kv_h, i, lane);
+            } else if (s.gate == 4u) {
                 ulong tb = ulong(tpos) * gqa_kv_i4_stride(s.nk, dk);
                 ulong koff = ulong(kv_h) * ulong(dk >> 1);
                 ulong soff = ulong(s.nk * dk);
@@ -4373,7 +4794,13 @@ kernel void gqa_qsa_sparse_attn(constant AttentionShape &s [[buffer(0)]],
         if (tid < dk) {
             float y = acc * alpha;
             uint j = 0;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong s4_stride = gqa_kv_sub4_stride(s.gate, s.nk, dk);
+                for (; j < tile_len; ++j) {
+                    ulong tb = ulong(tg_pos[j]) * s4_stride;
+                    y += tg_scores[j] * gqa_kv_sub4_load1_f32(s.gate, false, kvu, tb, s.nk, dk, kv_h, tid, lane);
+                }
+            } else if (s.gate == 4u) {
                 ulong voff = ulong(s.nk + kv_h) * ulong(dk >> 1);
                 ulong soff = ulong(s.nk * dk);
                 ulong i4_stride = gqa_kv_i4_stride(s.nk, dk);
@@ -4580,9 +5007,9 @@ kernel void gqa_qsa_sparse_split(constant AttentionShape &s [[buffer(0)]],
     float m = -INFINITY;
     float l = 0.0f;
 
-    if (s.gate == 4u) {
+    if (s.gate >= 4u) {
         device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
-        ulong i4_stride = gqa_kv_i4_stride(s.nk, 256u);
+        ulong i4_stride = (s.gate >= 5u) ? gqa_kv_sub4_stride(s.gate, s.nk, 256u) : gqa_kv_i4_stride(s.nk, 256u);
         ulong i4_k_off = ulong(kv_h) * 128u;
         ulong i4_v_off = ulong(s.nk + kv_h) * 128u;
         ulong i4_sc_off = ulong(s.nk * 256u);
@@ -4592,8 +5019,15 @@ kernel void gqa_qsa_sparse_split(constant AttentionShape &s [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint sub = 0u; sub < 4u; ++sub) {
                 ulong tb = ulong(bpos + sub) * i4_stride;
-                half4 ka = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
-                half4 kb = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
+                half4 ka, kb;
+                if (s.gate >= 5u) {
+                    float4 fa, fb;
+                    gqa_kv_sub4_load8_f32(s.gate, true, kvu, tb, s.nk, 256u, kv_h, lane, fa, fb);
+                    ka = half4(fa); kb = half4(fb);
+                } else {
+                    ka = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
+                    kb = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
+                }
                 scs[sub] = simd_sum(float(dot(qa, ka) + dot(qb, kb)));
             }
             float mt = max(max(scs[0], scs[1]), max(scs[2], scs[3]));
@@ -4611,23 +5045,44 @@ kernel void gqa_qsa_sparse_split(constant AttentionShape &s [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint sub = 0u; sub < 4u; ++sub) {
                 ulong tb = ulong(bpos + sub) * i4_stride;
-                acc_a = fma(ps[sub], gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u), acc_a);
-                acc_b = fma(ps[sub], gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u), acc_b);
+                float4 va, vb;
+                if (s.gate >= 5u) {
+                    gqa_kv_sub4_load8_f32(s.gate, false, kvu, tb, s.nk, 256u, kv_h, lane, va, vb);
+                } else {
+                    va = gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u);
+                    vb = gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u);
+                }
+                acc_a = fma(ps[sub], va, acc_a);
+                acc_b = fma(ps[sub], vb, acc_b);
             }
         }
         if (do_tail) {
             for (uint tpos = tail_start; tpos < length; ++tpos) {
                 ulong tb = ulong(tpos) * i4_stride;
-                half4 ka = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
-                half4 kb = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
+                half4 ka, kb;
+                if (s.gate >= 5u) {
+                    float4 fa, fb;
+                    gqa_kv_sub4_load8_f32(s.gate, true, kvu, tb, s.nk, 256u, kv_h, lane, fa, fb);
+                    ka = half4(fa); kb = half4(fb);
+                } else {
+                    ka = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
+                    kb = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
+                }
                 float sc = simd_sum(float(dot(qa, ka) + dot(qb, kb)));
                 float mn = max(m, sc);
                 float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
                 float pv = isfinite(mn) ? exp(sc - mn) : 0.0f;
                 m = mn;
                 l = l * alpha + pv;
-                acc_a = fma(pv, gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u), acc_a * alpha);
-                acc_b = fma(pv, gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u), acc_b * alpha);
+                float4 va, vb;
+                if (s.gate >= 5u) {
+                    gqa_kv_sub4_load8_f32(s.gate, false, kvu, tb, s.nk, 256u, kv_h, lane, va, vb);
+                } else {
+                    va = gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u);
+                    vb = gqa_kv_i4_load4_f32(kvu, tb, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u);
+                }
+                acc_a = fma(pv, va, acc_a * alpha);
+                acc_b = fma(pv, vb, acc_b * alpha);
             }
         }
         device float4 *dst4 = reinterpret_cast<device float4 *>(dst);
@@ -4815,6 +5270,7 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
     ulong kv_stride_u4 = ulong(2u * s.nk * 32u);
     ulong k_base_u4 = ulong(kv_h * 32u);
     ulong v_base_u4 = ulong((s.nk + kv_h) * 32u);
+    bool kv_sub4 = (s.gate >= 5u);
     bool kv_int4 = (s.gate == 4u);
     bool kv_int8 = (s.gate == 3u);
     device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
@@ -4822,7 +5278,7 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
     ulong i8_k_off = ulong(kv_h) * 256u;
     ulong i8_v_off = ulong(s.nk + kv_h) * 256u;
     ulong i8_sc_off = ulong(2u * s.nk * 256u);
-    ulong i4_stride = gqa_kv_i4_stride(s.nk, 256u);
+    ulong i4_stride = kv_sub4 ? gqa_kv_sub4_stride(s.gate, s.nk, 256u) : gqa_kv_i4_stride(s.nk, 256u);
     ulong i4_k_off = ulong(kv_h) * 128u;
     ulong i4_v_off = ulong(s.nk + kv_h) * 128u;
     ulong i4_sc_off = ulong(s.nk * 256u);
@@ -4836,7 +5292,12 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
         for (uint half_blk = 0u; half_blk < 4u; half_blk += 2u) {
             half4 ka0, kb0, ka1, kb1;
             float ksc0 = 1.0f, ksc1 = 1.0f, vsc0 = 1.0f, vsc1 = 1.0f;
-            if (kv_int4) {
+            if (kv_sub4) {
+                ulong tb0 = ulong(bpos + half_blk + 0u) * i4_stride;
+                float4 fa0, fb0;
+                gqa_kv_sub4_load8_f32(s.gate, true, kvu, tb0, s.nk, 256u, kv_h, lane, fa0, fb0);
+                ka0 = half4(fa0); kb0 = half4(fb0);
+            } else if (kv_int4) {
                 ulong tb0 = ulong(bpos + half_blk + 0u) * i4_stride;
                 ka0 = gqa_kv_i4_load4_f16(kvu, tb0, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
                 kb0 = gqa_kv_i4_load4_f16(kvu, tb0, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
@@ -4855,7 +5316,12 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
             for (uint j = 0u; j < N; ++j) {
                 s0[j] = ((mask & (1u << j)) != 0u) ? (simd_sum(float(dot(qa[j], ka0) + dot(qb[j], kb0))) * ksc0) : -INFINITY;
             }
-            if (kv_int4) {
+            if (kv_sub4) {
+                ulong tb1 = ulong(bpos + half_blk + 1u) * i4_stride;
+                float4 fa1, fb1;
+                gqa_kv_sub4_load8_f32(s.gate, true, kvu, tb1, s.nk, 256u, kv_h, lane, fa1, fb1);
+                ka1 = half4(fa1); kb1 = half4(fb1);
+            } else if (kv_int4) {
                 ulong tb1 = ulong(bpos + half_blk + 1u) * i4_stride;
                 ka1 = gqa_kv_i4_load4_f16(kvu, tb1, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
                 kb1 = gqa_kv_i4_load4_f16(kvu, tb1, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
@@ -4886,7 +5352,10 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                 al[j] = alpha; p0[j] = w0 * vsc0; p1[j] = w1 * vsc1;
             }
             float4 va0, vb0, va1, vb1;
-            if (kv_int4) {
+            if (kv_sub4) {
+                ulong tb0 = ulong(bpos + half_blk + 0u) * i4_stride;
+                gqa_kv_sub4_load8_f32(s.gate, false, kvu, tb0, s.nk, 256u, kv_h, lane, va0, vb0);
+            } else if (kv_int4) {
                 ulong tb0 = ulong(bpos + half_blk + 0u) * i4_stride;
                 va0 = gqa_kv_i4_load4_f32(kvu, tb0, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u);
                 vb0 = gqa_kv_i4_load4_f32(kvu, tb0, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u);
@@ -4904,7 +5373,10 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                 acc_a[j] = fma(p0[j], va0, acc_a[j] * al[j]);
                 acc_b[j] = fma(p0[j], vb0, acc_b[j] * al[j]);
             }
-            if (kv_int4) {
+            if (kv_sub4) {
+                ulong tb1 = ulong(bpos + half_blk + 1u) * i4_stride;
+                gqa_kv_sub4_load8_f32(s.gate, false, kvu, tb1, s.nk, 256u, kv_h, lane, va1, vb1);
+            } else if (kv_int4) {
                 ulong tb1 = ulong(bpos + half_blk + 1u) * i4_stride;
                 va1 = gqa_kv_i4_load4_f32(kvu, tb1, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u);
                 vb1 = gqa_kv_i4_load4_f32(kvu, tb1, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, lane * 2u + 1u);
@@ -4937,7 +5409,13 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                 if (tree.enabled && tpos >= p.pos0 && ((anc & (1u << (tpos - p.pos0))) == 0u)) continue;
                 float sc, vsc = 1.0f;
                 float4 va, vb;
-                if (kv_int4) {
+                if (kv_sub4) {
+                    ulong tb = ulong(tpos) * i4_stride;
+                    float4 fa, fb;
+                    gqa_kv_sub4_load8_f32(s.gate, true, kvu, tb, s.nk, 256u, kv_h, lane, fa, fb);
+                    sc = simd_sum(float(dot(qa[j], half4(fa)) + dot(qb[j], half4(fb))));
+                    gqa_kv_sub4_load8_f32(s.gate, false, kvu, tb, s.nk, 256u, kv_h, lane, va, vb);
+                } else if (kv_int4) {
                     ulong tb = ulong(tpos) * i4_stride;
                     half4 ka = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u);
                     half4 kb = gqa_kv_i4_load4_f16(kvu, tb, i4_k_off, i4_sc_off, kv_h, 256u, lane * 2u + 1u);
@@ -5267,6 +5745,7 @@ kernel void gqa_qsa_sparse_split_nax(constant AttentionShape &s [[buffer(0)]],
     uint total_tiles = n_union_tiles + ((tail_len > 0u) ? 1u : 0u);
 
     device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
+    bool kv_sub4 = (s.gate >= 5u);
     bool kv_int4 = (s.gate == 4u);
     bool kv_int8 = (s.gate == 3u);
     device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
@@ -5274,7 +5753,7 @@ kernel void gqa_qsa_sparse_split_nax(constant AttentionShape &s [[buffer(0)]],
     ulong i8_k_off = ulong(kv_h) * 256u;
     ulong i8_v_off = ulong(s.nk + kv_h) * 256u;
     ulong i8_sc_off = ulong(2u * s.nk * 256u);
-    ulong i4_stride = gqa_kv_i4_stride(s.nk, 256u);
+    ulong i4_stride = kv_sub4 ? gqa_kv_sub4_stride(s.gate, s.nk, 256u) : gqa_kv_i4_stride(s.nk, 256u);
     ulong i4_k_off = ulong(kv_h) * 128u;
     ulong i4_v_off = ulong(s.nk + kv_h) * 128u;
     ulong i4_sc_off = ulong(s.nk * 256u);
@@ -5366,7 +5845,9 @@ kernel void gqa_qsa_sparse_split_nax(constant AttentionShape &s [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint pass = 0u; pass < 4u; ++pass) {
                 uint r = r_base + pass * 16u;
-                if (kv_int4) {
+                if (kv_sub4) {
+                    tg_k4[r * 16u + c4] = gqa_kv_sub4_load4_f16(s.gate, true, kvu, ulong(tg_pos[r]) * i4_stride, s.nk, 256u, kv_h, d4, lane);
+                } else if (kv_int4) {
                     tg_k4[r * 16u + c4] = gqa_kv_i4_load4_f16(kvu, ulong(tg_pos[r]) * i4_stride, i4_k_off, i4_sc_off, kv_h, 256u, d4);
                 } else if (kv_int8) {
                     device const char4 *kp = reinterpret_cast<device const char4 *>(kvu + ulong(tg_pos[r]) * i8_stride + i8_k_off);
@@ -5428,7 +5909,9 @@ kernel void gqa_qsa_sparse_split_nax(constant AttentionShape &s [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint pass = 0u; pass < 4u; ++pass) {
                 uint r = r_base + pass * 16u;
-                if (kv_int4) {
+                if (kv_sub4) {
+                    tg_v04[r * 16u + c4] = gqa_kv_sub4_load4_f16(s.gate, false, kvu, ulong(tg_pos[r]) * i4_stride, s.nk, 256u, kv_h, d4, lane);
+                } else if (kv_int4) {
                     tg_v04[r * 16u + c4] = gqa_kv_i4_load4_f16(kvu, ulong(tg_pos[r]) * i4_stride, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, d4);
                 } else if (kv_int8) {
                     device const char4 *vp = reinterpret_cast<device const char4 *>(kvu + ulong(tg_pos[r]) * i8_stride + i8_v_off);
@@ -5452,7 +5935,9 @@ kernel void gqa_qsa_sparse_split_nax(constant AttentionShape &s [[buffer(0)]],
                 #pragma clang loop unroll(full)
                 for (uint pass = 0u; pass < 4u; ++pass) {
                     uint r = r_base + pass * 16u;
-                    if (kv_int4) {
+                    if (kv_sub4) {
+                        dstN[r * 16u + c4] = gqa_kv_sub4_load4_f16(s.gate, false, kvu, ulong(tg_pos[r]) * i4_stride, s.nk, 256u, kv_h, d4, lane);
+                    } else if (kv_int4) {
                         dstN[r * 16u + c4] = gqa_kv_i4_load4_f16(kvu, ulong(tg_pos[r]) * i4_stride, i4_v_off, i4_sc_off, s.nk + kv_h, 256u, d4);
                     } else if (kv_int8) {
                         device const char4 *vp = reinterpret_cast<device const char4 *>(kvu + ulong(tg_pos[r]) * i8_stride + i8_v_off);
@@ -5530,7 +6015,7 @@ kernel void gqa_tree_attn(constant AttentionShape &s [[buffer(0)]],
 
     uint dk = s.dk;
     bool kv_fp16 = (s.gate == 2u);
-    bool kv_int8 = (s.gate == 3u || s.gate == 4u);
+    bool kv_int8 = (s.gate >= 3u);
     device const half *kvh = reinterpret_cast<device const half *>(kv);
     device const uchar *kvu = reinterpret_cast<device const uchar *>(kv);
     ulong i8_stride = gqa_kv_i8_stride(s.nk, dk);
@@ -5581,7 +6066,10 @@ kernel void gqa_tree_attn(constant AttentionShape &s [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = sg; j < tile_len; j += 8u) {
             float sum = 0.0f;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong tb = ulong(tg_pos[j]) * gqa_kv_sub4_stride(s.gate, s.nk, dk);
+                for (uint i = lane; i < dk; i += 32u) sum += tg_q[i] * gqa_kv_sub4_load1_f32(s.gate, true, kvu, tb, s.nk, dk, kv_h, i, lane);
+            } else if (s.gate == 4u) {
                 ulong tb = ulong(tg_pos[j]) * gqa_kv_i4_stride(s.nk, dk);
                 ulong koff = ulong(kv_h) * ulong(dk >> 1);
                 ulong soff = ulong(s.nk * dk);
@@ -5624,7 +6112,13 @@ kernel void gqa_tree_attn(constant AttentionShape &s [[buffer(0)]],
         l_sum = l_sum * alpha + tg_tile_sum;
         if (tid < dk) {
             float y = acc * alpha;
-            if (s.gate == 4u) {
+            if (s.gate >= 5u) {
+                ulong s4_stride = gqa_kv_sub4_stride(s.gate, s.nk, dk);
+                for (uint j = 0u; j < tile_len; ++j) {
+                    ulong tb = ulong(tg_pos[j]) * s4_stride;
+                    y += tg_scores[j] * gqa_kv_sub4_load1_f32(s.gate, false, kvu, tb, s.nk, dk, kv_h, tid, lane);
+                }
+            } else if (s.gate == 4u) {
                 ulong voff = ulong(s.nk + kv_h) * ulong(dk >> 1);
                 ulong soff = ulong(s.nk * dk);
                 ulong i4_stride = gqa_kv_i4_stride(s.nk, dk);
@@ -5664,8 +6158,8 @@ kernel void gqa_tree_compact(constant AttentionShape &s [[buffer(0)]],
     uint kv_elems = 2u * s.nk * s.dk;
     uint qsa_elems = (qsa.block_topk > 0u) ? qsa.head_dim : 0u;
     if (e < kv_elems) {
-        if (s.gate == 4u) {
-            ulong i4_stride = gqa_kv_i4_stride(s.nk, s.dk);
+        if (s.gate >= 4u) {
+            ulong i4_stride = (s.gate >= 5u) ? gqa_kv_sub4_stride(s.gate, s.nk, s.dk) : gqa_kv_i4_stride(s.nk, s.dk);
             uint n_words = uint(i4_stride >> 2);
             if (e < n_words) {
                 device uint *kvu = reinterpret_cast<device uint *>(kv);

@@ -1949,7 +1949,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
-            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16; turbo3/polar3/qjl2 <3.2 bpw)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
@@ -2029,7 +2029,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: 2048)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
-            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16; turbo3/polar3/qjl2 <3.2 bpw)"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
             s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push('\n');
@@ -2050,7 +2050,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format (mxfp4, nvfp4, int4, int8, bf16, fp16, native)"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
-            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
             s.push_str(&flag("--draft <PATH>", "Inkling-2 mtp.safetensors (for DFlash2 use `chat`, `serve`, or `batch`)"));
@@ -2074,7 +2074,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive throughput depth (auto) or fixed probability clip"));
             s.push_str(&flag("--lookahead <N>", "Max draft window"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format"));
-            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision"));
+            s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
             s.push_str(&flag("--max-model-len <N|32k|131k>", "Max sequence context length"));

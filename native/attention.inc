@@ -70,6 +70,14 @@ static bool qsa_ensure_scratch(EmlxLinear *linear, size_t score_bytes, size_t se
 }
 
 static inline size_t gqa_kv_token_bytes(AttentionShape s) {
+    if (s.gate == 7u) {
+        size_t raw = (size_t)s.nk * (size_t)(s.dk / 32u) * 20u + 6u * (size_t)s.nk;
+        return (raw + 15u) & ~(size_t)15u;
+    }
+    if (s.gate == 5u || s.gate == 6u) {
+        size_t raw = 2u * (size_t)s.nk * (size_t)(s.dk / 32u) * 12u + 4u * (size_t)s.nk;
+        return (raw + 15u) & ~(size_t)15u;
+    }
     if (s.gate == 4u) {
         size_t raw = (size_t)s.nk * (size_t)s.dk + (size_t)s.nk * (size_t)(s.dk / 32u) * 8u;
         return (raw + 15u) & ~(size_t)15u;
@@ -345,7 +353,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             }
             size_t limit = MIN(liveLimit, top);
             size_t capture = 0;
-            bool kv_i8 = (!s.conv && (s.gate == 3u || s.gate == 4u));
+            bool kv_i8 = (!s.conv && s.gate >= 3u);
             bool tree_dense_sram = is_tree && !use_qsa_sparse && !s.conv && s.gate == 2u && s.dk == 256u &&
                 s.nk > 0u && (s.heads % s.nk) == 0u && (s.heads / s.nk) == 8u && span >= 2 && span <= 16 &&
                 linear->pipelines[GqaFlashSplitSram].maxTotalThreadsPerThreadgroup >= 256 &&
@@ -383,7 +391,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 if (qsa_union_base + union_extra > max_qsa_sel_bytes) max_qsa_sel_bytes = qsa_union_base + union_extra;
             }
             uint32_t gqa_splits = 16u;
-            bool qsa_split_ok = use_qsa_sparse && (s.gate == 2u || s.gate == 3u || s.gate == 4u) && s.dk == 256u &&
+            bool qsa_split_ok = use_qsa_sparse && s.gate >= 2u && s.dk == 256u &&
                 item->qsa.compress_ratio == 4u && s.nk > 0u && (s.heads % s.nk) == 0u &&
                 (s.heads / s.nk) <= 8u &&
                 linear->pipelines[GqaQsaSparseSplit].maxTotalThreadsPerThreadgroup >= (s.heads / s.nk) * SimdWidth &&
@@ -966,7 +974,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     // Metal 4.1 Hardware NAX Split-K QSA FlashAttention (BM=64 = all 8 Q-heads x 8 tokens, 4x less KV DRAM!),
                     // falling back to Shared-SRAM 8-Q-head x 4-token SIMT on Metal 3.2 or non-G8 shapes.
                     bool qsa_nax = (linear->gqa_qsa_sparse_split_nax != nil &&
-                                    g_ratio == 8u && s.dk == 256u && (s.gate == 2u || s.gate == 3u || s.gate == 4u) && span >= 2u && span <= 16u &&
+                                    g_ratio == 8u && s.dk == 256u && s.gate >= 2u && span >= 2u && span <= 16u &&
                                     linear->gqa_qsa_sparse_split_nax.maxTotalThreadsPerThreadgroup >= 256);
                     bool qsa_sram = (!qsa_nax && g_ratio == 8u && s.dk == 256u && s.gate == 2u &&
                                      ((is_tree && span >= 2u && span <= 16u) || (!is_tree && span >= 3u && span <= 16u)) &&

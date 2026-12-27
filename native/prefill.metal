@@ -117,6 +117,28 @@ kernel void prefill_kv_int8_to_half(device const uchar *src [[buffer(0)]],
     }
 }
 
+// Fast Sub-4-bit (Turbo3=5, Polar3=6, QJL2=7) KV -> FP16 KV prefix hydration for prefill.
+kernel void prefill_kv_sub4_to_half(device const uchar *src [[buffer(0)]],
+                                    device half *dst [[buffer(1)]],
+                                    constant uint4 &dims [[buffer(2)]], // (pos, nk, dk, stride_bytes)
+                                    constant uint &gate [[buffer(3)]],
+                                    uint2 pos [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint kh = pos.x;
+    uint t = pos.y;
+    uint nk = dims.y, dk = dims.z;
+    if (kh >= nk || t >= dims.x) return;
+    ulong tbase = ulong(t) * dims.w;
+    uint ng = dk >> 5;
+    ulong width = ulong(nk) * dk;
+    ulong dbase = ulong(t) * (2ul * width) + ulong(kh) * dk;
+    for (uint g = 0u; g < ng; ++g) {
+        uint i = g * 32u + lane;
+        dst[dbase + i] = half(gqa_kv_sub4_load1_f32(gate, true, src, tbase, nk, dk, kh, i, lane));
+        dst[dbase + width + i] = half(gqa_kv_sub4_load1_f32(gate, false, src, tbase, nk, dk, kh, i, lane));
+    }
+}
+
 // Fast Q4_G32 INT4 KV -> FP16 KV prefix hydration for prefill when persistent KV is INT4 (s.gate == 4).
 kernel void prefill_kv_int4_to_half(device const uchar *src [[buffer(0)]],
                                     device half *dst [[buffer(1)]],
@@ -1904,7 +1926,28 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
         }
-        if (s.gate == 4u) {
+        if (s.gate >= 5u) {
+            uint kh = h - s.heads;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tb = ulong(time) * gqa_kv_sub4_stride(s.gate, s.nk, s.dk);
+            uint ng = s.dk >> 5;
+            ulong k_bytes = ulong(s.nk) * ng * 12ul;
+            ulong v_bytes = ulong(s.nk) * ng * ((s.gate == 7u) ? 8ul : 12ul);
+            ulong v_wpb = (s.gate == 7u) ? 2ul : 3ul;
+            device uint *kd = reinterpret_cast<device uint *>(kvu + tb) + ulong(kh) * (ng * 3ul);
+            device uint *vd = reinterpret_cast<device uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * v_wpb);
+            device uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+            device half *ksc = reinterpret_cast<device half *>(sc_base + ulong(kh) * ((s.gate == 7u) ? 4ul : 2ul));
+            device half *vsc = reinterpret_cast<device half *>(sc_base + ulong(s.nk) * ((s.gate == 7u) ? 4ul : 2ul) + ulong(kh) * 2ul);
+            float kb[8] = {}, vb[8] = {};
+            for (uint g = 0u; g < ng; ++g) {
+                uint d = g * 32u + lane;
+                kb[g] = float(dst_h[d]);
+                vb[g] = float(dst_h[width + d]);
+            }
+            gqa_kv_sub4_store_vec(s.gate, true, kd, ksc, s.dk, ng, kb, lane);
+            gqa_kv_sub4_store_vec(s.gate, false, vd, vsc, s.dk, ng, vb, lane);
+        } else if (s.gate == 4u) {
             uint kh = h - s.heads;
             device uchar *kvu = reinterpret_cast<device uchar *>(kv);
             ulong tbase = ulong(time) * gqa_kv_i4_stride(s.nk, s.dk);
@@ -2038,7 +2081,28 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
         }
-        if (s.gate == 4u) {
+        if (s.gate >= 5u) {
+            uint kh = h - s.heads;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tb = ulong(time) * gqa_kv_sub4_stride(s.gate, s.nk, s.dk);
+            uint ng = s.dk >> 5;
+            ulong k_bytes = ulong(s.nk) * ng * 12ul;
+            ulong v_bytes = ulong(s.nk) * ng * ((s.gate == 7u) ? 8ul : 12ul);
+            ulong v_wpb = (s.gate == 7u) ? 2ul : 3ul;
+            device uint *kd = reinterpret_cast<device uint *>(kvu + tb) + ulong(kh) * (ng * 3ul);
+            device uint *vd = reinterpret_cast<device uint *>(kvu + tb + k_bytes) + ulong(kh) * (ng * v_wpb);
+            device uchar *sc_base = kvu + tb + k_bytes + v_bytes;
+            device half *ksc = reinterpret_cast<device half *>(sc_base + ulong(kh) * ((s.gate == 7u) ? 4ul : 2ul));
+            device half *vsc = reinterpret_cast<device half *>(sc_base + ulong(s.nk) * ((s.gate == 7u) ? 4ul : 2ul) + ulong(kh) * 2ul);
+            float kb[8] = {}, vb[8] = {};
+            for (uint g = 0u; g < ng; ++g) {
+                uint d = g * 32u + lane;
+                kb[g] = float(dst_h[d]);
+                vb[g] = float(dst_h[width + d]);
+            }
+            gqa_kv_sub4_store_vec(s.gate, true, kd, ksc, s.dk, ng, kb, lane);
+            gqa_kv_sub4_store_vec(s.gate, false, vd, vsc, s.dk, ng, vb, lane);
+        } else if (s.gate == 4u) {
             uint kh = h - s.heads;
             device uchar *kvu = reinterpret_cast<device uchar *>(kv);
             ulong tbase = ulong(time) * gqa_kv_i4_stride(s.nk, s.dk);

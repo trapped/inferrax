@@ -257,11 +257,13 @@ struct LayerWeights {
     wsp_o: Option<(OpsBuffer, OpsBuffer, usize, f32)>,
 }
 
-fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize) {
+fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize, usize, usize) {
     match kv_mode {
-        2 => (nk * (hd / 2), nk * (hd / 32) * 4),
-        1 => (nk * hd, nk * 2),
-        _ => (nk * hd * 2, 0),
+        5 => (nk * (hd / 32) * 12, nk * (hd / 32) * 8, nk * 4, nk * 2),
+        3 | 4 => (nk * (hd / 32) * 12, nk * (hd / 32) * 12, nk * 2, nk * 2),
+        2 => (nk * (hd / 2), nk * (hd / 2), nk * (hd / 32) * 4, nk * (hd / 32) * 4),
+        1 => (nk * hd, nk * hd, nk * 2, nk * 2),
+        _ => (nk * hd * 2, nk * hd * 2, 0, 0),
     }
 }
 
@@ -280,21 +282,20 @@ struct VisitCache {
 
 impl VisitCache {
     fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_mode: u32) -> Result<Self, String> {
-        if kv_mode == 2 && hd % 32 != 0 {
-            return Err(format!("inkling2: INT4 KV cache requires head_dim % 32 == 0, got {hd}"));
+        if kv_mode >= 2 && hd % 32 != 0 {
+            return Err(format!("inkling2: quantized KV mode {kv_mode} requires head_dim % 32 == 0, got {hd}"));
         }
         let is_sliding = sliding > 0;
         // Power-of-2 ring capacity >= sliding + PREFILL_CHUNK so Metal uses 1-cycle bitmask
         // instead of 32-bit integer modulo on every KV token AND a prefill chunk never wraps onto itself!
         let kv_cap = if is_sliding { (sliding + PREFILL_CHUNK).next_power_of_two() } else { 256 };
-        let (slot_kv, slot_sc) = kv_slot_bytes(nk, hd, kv_mode);
-        let kv_bytes = kv_cap * slot_kv;
-        let k_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
-        let v_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
-        let (k_scales, v_scales) = if slot_sc > 0 {
+        let (k_slot_kv, v_slot_kv, k_slot_sc, v_slot_sc) = kv_slot_bytes(nk, hd, kv_mode);
+        let k_cache = OpsBuffer::new(gpu, kv_cap * k_slot_kv, false)?;
+        let v_cache = OpsBuffer::new(gpu, kv_cap * v_slot_kv, false)?;
+        let (k_scales, v_scales) = if k_slot_sc > 0 {
             (
-                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
-                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * k_slot_sc, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * v_slot_sc, false)?),
             )
         } else {
             (None, None)
@@ -327,22 +328,20 @@ impl VisitCache {
         while new_cap < need_pos {
             new_cap *= 2;
         }
-        let (slot_kv, slot_sc) = kv_slot_bytes(self.nk, self.hd, self.kv_mode);
-        let new_k = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
-        let new_v = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
+        let (k_slot_kv, v_slot_kv, k_slot_sc, v_slot_sc) = kv_slot_bytes(self.nk, self.hd, self.kv_mode);
+        let new_k = OpsBuffer::new(gpu, new_cap * k_slot_kv, false)?;
+        let new_v = OpsBuffer::new(gpu, new_cap * v_slot_kv, false)?;
         let mut tape = OpsTape::default();
-        let copy_kv = used_pos * slot_kv;
-        if copy_kv > 0 {
-            tape.copy_buf(self.k_cache.as_buf(), new_k.as_buf(), copy_kv);
-            tape.copy_buf(self.v_cache.as_buf(), new_v.as_buf(), copy_kv);
+        if used_pos > 0 {
+            tape.copy_buf(self.k_cache.as_buf(), new_k.as_buf(), used_pos * k_slot_kv);
+            tape.copy_buf(self.v_cache.as_buf(), new_v.as_buf(), used_pos * v_slot_kv);
         }
-        let (new_ks, new_vs) = if slot_sc > 0 {
-            let ks = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
-            let vs = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
-            let copy_sc = used_pos * slot_sc;
-            if copy_sc > 0 {
-                tape.copy_buf(self.k_scales.as_ref().unwrap().as_buf(), ks.as_buf(), copy_sc);
-                tape.copy_buf(self.v_scales.as_ref().unwrap().as_buf(), vs.as_buf(), copy_sc);
+        let (new_ks, new_vs) = if k_slot_sc > 0 {
+            let ks = OpsBuffer::new(gpu, new_cap * k_slot_sc, false)?;
+            let vs = OpsBuffer::new(gpu, new_cap * v_slot_sc, false)?;
+            if used_pos > 0 {
+                tape.copy_buf(self.k_scales.as_ref().unwrap().as_buf(), ks.as_buf(), used_pos * k_slot_sc);
+                tape.copy_buf(self.v_scales.as_ref().unwrap().as_buf(), vs.as_buf(), used_pos * v_slot_sc);
             }
             (Some(ks), Some(vs))
         } else {
@@ -759,6 +758,9 @@ impl Inkling2 {
         let cfg = Inkling2Config::from_checkpoint(c)?;
         let gpu = c.gpu()?;
         let kv_mode = match c.kv_cache() {
+            KvCacheMode::Qjl2 => 5u32,
+            KvCacheMode::Polar3 => 4u32,
+            KvCacheMode::Turbo3 => 3u32,
             KvCacheMode::Int4 => 2u32,
             KvCacheMode::Int8 => 1u32,
             _ => 0u32,

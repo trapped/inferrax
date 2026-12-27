@@ -3054,7 +3054,7 @@ struct OpsAttnParams {
     uint rel_extent;   // e.g. 1024
     uint has_sink;     // 1 = per-query-head sink logit
     uint has_gate;     // 1 = fuse out * sigmoid(gate)
-    uint kv_int8;      // 0 = FP16 KV; 1 = per-head symmetric INT8 KV + half scale; 2 = Q4_G32 asymmetric INT4 KV + half2(s,z)
+    uint kv_int8;      // 0 = FP16; 1 = INT8; 2 = Q4_G32; 3 = Turbo3; 4 = Polar3; 5 = QJL2
     float scale;       // rsqrt(head_dim)
     uint splits;       // split-K partitions for long-context decode
     float k_clip_thresh; // >0: fuse per-head K L2-norm clip directly in ops_kv_write (0 = off)
@@ -3103,6 +3103,354 @@ inline half4 ops_kv_q4_load4_f16(device const uchar *cache,
     device const half2 *sc2 = reinterpret_cast<device const half2 *>(scales);
     half2 sz = sc2[slot_head * ulong(hd4 >> 3) + ulong(d4 >> 3)];
     return half4(half(b2 & 0xFu), half((b2 >> 4) & 0xFu), half((b2 >> 8) & 0xFu), half((b2 >> 12) & 0xFu)) * sz.x + sz.y;
+}
+
+// ============================================================================
+// Sub-4-bit KV cache codecs: Turbo3 (3), Polar3 (4), QJL2 (5)
+// All use per-32-dim randomized Walsh-Hadamard preconditioning R_32(x)=H_32(D_1*x)
+// and unrotate on read in registers so attention/output math stays unchanged.
+// ============================================================================
+constant float kOpsKvGauss3C[8] = {
+    -2.1506832f, -1.3425174f, -0.7548109f, -0.2446017f,
+     0.2446017f,  0.7548109f,  1.3425174f,  2.1506832f
+};
+constant float kOpsKvGauss3B[7] = {
+    -1.7466003f, -1.0486641f, -0.4997063f, 0.0f, 0.4997063f, 1.0486641f, 1.7466003f
+};
+constant float kOpsKvGauss2C[4] = {-1.5099329f, -0.4525483f, 0.4525483f, 1.5099329f};
+constant float kOpsKvGauss2B[3] = {-0.9812406f, 0.0f, 0.9812406f};
+
+constant float kOpsKvPolarL1C[8] = {
+    -0.9238795f, -0.3826834f,  0.3826834f,  0.9238795f,
+     0.9238795f,  0.3826834f, -0.3826834f, -0.9238795f
+};
+constant float kOpsKvPolarL1S[8] = {
+    -0.3826834f, -0.9238795f, -0.9238795f, -0.3826834f,
+     0.3826834f,  0.9238795f,  0.9238795f,  0.3826834f
+};
+constant float kOpsKvPolarL2B[7] = {0.284434f, 0.464369f, 0.627900f, 0.785398f, 0.942896f, 1.106427f, 1.286362f};
+constant float kOpsKvPolarL2C[8] = {0.982265f, 0.928569f, 0.853317f, 0.760106f, 0.649799f, 0.521392f, 0.371159f, 0.187496f};
+constant float kOpsKvPolarL2S[8] = {0.187496f, 0.371159f, 0.521392f, 0.649799f, 0.760106f, 0.853317f, 0.928569f, 0.982265f};
+constant float kOpsKvPolarL3B[7] = {0.390555f, 0.539843f, 0.666547f, 0.785398f, 0.904250f, 1.030953f, 1.180241f};
+constant float kOpsKvPolarL3C[8] = {0.953035f, 0.890016f, 0.821779f, 0.747289f, 0.664499f, 0.569806f, 0.455930f, 0.302861f};
+constant float kOpsKvPolarL3S[8] = {0.302861f, 0.455930f, 0.569806f, 0.664499f, 0.747289f, 0.821779f, 0.890016f, 0.953035f};
+constant float kOpsKvPolarL4B[7] = {0.490923f, 0.605439f, 0.698972f, 0.785398f, 0.871824f, 0.965358f, 1.079873f};
+constant float kOpsKvPolarL4C[8] = {0.910641f, 0.849434f, 0.793052f, 0.736475f, 0.676464f, 0.609154f, 0.527694f, 0.413198f};
+constant float kOpsKvPolarL4S[8] = {0.413198f, 0.527694f, 0.609154f, 0.676464f, 0.736475f, 0.793052f, 0.849434f, 0.910641f};
+constant float kOpsKvPolarL5B[7] = {0.571969f, 0.656117f, 0.723556f, 0.785398f, 0.847241f, 0.914679f, 0.998827f};
+constant float kOpsKvPolarL5C[8] = {0.865957f, 0.813760f, 0.769951f, 0.728217f, 0.685347f, 0.638103f, 0.581201f, 0.500118f};
+constant float kOpsKvPolarL5S[8] = {0.500118f, 0.581201f, 0.638103f, 0.685347f, 0.728217f, 0.769951f, 0.813760f, 0.865957f};
+constant float kOpsKvPolarRB[7]  = {0.788951f, 0.870552f, 0.936694f, 0.998349f, 1.061287f, 1.131765f, 1.223197f};
+constant float kOpsKvPolarRC[8]  = {0.742344f, 0.835558f, 0.905545f, 0.967842f, 1.028857f, 1.093717f, 1.169813f, 1.276581f};
+
+inline float ops_kv_rademacher(uint idx, uint seed) {
+    uint h = idx * 0x9e3779b1u ^ seed;
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+inline float ops_kv_wht32_lane(float v, uint lane) {
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 32u; s <<= 1) {
+        float p = simd_shuffle_xor(v, s);
+        v = ((lane & s) != 0u) ? (p - v) : (v + p);
+    }
+    return v * 0.176776695f;
+}
+
+inline float4 ops_kv_wht32_f4(float4 v, uint lane) {
+    float4 a = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 8u; s <<= 1) {
+        float4 p = simd_shuffle_xor(v, s);
+        v = ((lane & s) != 0u) ? (p - v) : (v + p);
+    }
+    return v * 0.176776695f;
+}
+
+inline uint ops_kv_qbin7(float v, constant const float *b) {
+    uint q = 0u;
+    q += uint(v >= b[0]);
+    q += uint(v >= b[1]);
+    q += uint(v >= b[2]);
+    q += uint(v >= b[3]);
+    q += uint(v >= b[4]);
+    q += uint(v >= b[5]);
+    q += uint(v >= b[6]);
+    return q;
+}
+
+inline uint ops_kv_u3_get(uint b0, uint b1, uint b2, uint bit) {
+    return ((b0 >> bit) & 1u) | (((b1 >> bit) & 1u) << 1) | (((b2 >> bit) & 1u) << 2);
+}
+
+inline uint ops_kv_ballot_u32(bool pred) {
+    return uint(simd_vote::vote_t(simd_ballot(pred)));
+}
+
+inline void ops_kv_store_polar3_blk(device uint *dst, float y, float r5_exp, uint lane) {
+    float r1 = 0.0f, th1 = 0.0f;
+    float p_l1 = simd_shuffle_xor(y, 1u);
+    if ((lane & 1u) == 0u) {
+        r1 = sqrt(y * y + p_l1 * p_l1);
+        th1 = atan2(p_l1, y);
+    }
+    float r2 = 0.0f, th2 = 0.0f;
+    float p_l2 = simd_shuffle_down(r1, 2u);
+    if ((lane & 3u) == 0u) {
+        r2 = sqrt(r1 * r1 + p_l2 * p_l2);
+        th2 = atan2(p_l2, r1);
+    }
+    float r3 = 0.0f, th3 = 0.0f;
+    float p_l3 = simd_shuffle_down(r2, 4u);
+    if ((lane & 7u) == 0u) {
+        r3 = sqrt(r2 * r2 + p_l3 * p_l3);
+        th3 = atan2(p_l3, r2);
+    }
+    float r4 = 0.0f, th4 = 0.0f;
+    float p_l4 = simd_shuffle_down(r3, 8u);
+    if ((lane & 15u) == 0u) {
+        r4 = sqrt(r3 * r3 + p_l4 * p_l4);
+        th4 = atan2(p_l4, r3);
+    }
+    float r5 = 0.0f, th5 = 0.0f;
+    float p_l5 = simd_shuffle_down(r4, 16u);
+    if (lane == 0u) {
+        r5 = sqrt(r4 * r4 + p_l5 * p_l5);
+        th5 = atan2(p_l5, r4);
+    }
+    // Execute ALL simd_shuffle reads uniformly across all 32 lanes (never inside divergent branches!).
+    float t1 = simd_shuffle(th1, (lane & 15u) * 2u);
+    float t2 = simd_shuffle(th2, (lane & 7u) * 4u);
+    float t3 = simd_shuffle(th3, (lane & 3u) * 8u);
+    float t4 = simd_shuffle(th4, (lane & 1u) * 16u);
+    float t5 = simd_shuffle(th5, 0u);
+    float r5_all = simd_shuffle(r5, 0u);
+    uint q = 0u;
+    if (lane < 16u) {
+        q = uint(clamp(floor((t1 + 3.14159265f) * (4.0f / 3.14159265f)), 0.0f, 7.0f));
+    } else if (lane < 24u) {
+        q = ops_kv_qbin7(t2, kOpsKvPolarL2B);
+    } else if (lane < 28u) {
+        q = ops_kv_qbin7(t3, kOpsKvPolarL3B);
+    } else if (lane < 30u) {
+        q = ops_kv_qbin7(t4, kOpsKvPolarL4B);
+    } else if (lane == 30u) {
+        q = ops_kv_qbin7(t5, kOpsKvPolarL5B);
+    } else {
+        float rr = r5_all / max(r5_exp, 1e-8f);
+        q = ops_kv_qbin7(rr, kOpsKvPolarRB);
+    }
+    dst[0] = ops_kv_ballot_u32((q & 1u) != 0u);
+    dst[1] = ops_kv_ballot_u32((q & 2u) != 0u);
+    dst[2] = ops_kv_ballot_u32((q & 4u) != 0u);
+}
+
+inline void ops_kv_store_sub4_vec(uint kv_mode,
+                                  bool is_key,
+                                  device uchar *cache,
+                                  device half *scales,
+                                  ulong sh,
+                                  uint head_dim,
+                                  uint elems,
+                                  thread const float vals[8],
+                                  float mult,
+                                  uint lane) {
+    uint ng = head_dim >> 5;
+    uint words_per_blk = (kv_mode == 5u && !is_key) ? 2u : 3u;
+    device uint *dst = reinterpret_cast<device uint *>(cache) + sh * ulong(ng * words_per_blk);
+    float sum_sq = 0.0f;
+    for (uint e = 0u; e < elems; ++e) {
+        float v = vals[e] * mult;
+        sum_sq += v * v;
+    }
+    float total_sq = simd_sum(sum_sq);
+    float rms = sqrt(total_sq / float(head_dim));
+    float inv_rms = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
+    if (kv_mode == 3u) {
+        if (lane == 0u) scales[sh] = half(rms);
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            float y = ops_kv_wht32_lane(vals[e] * mult * ops_kv_rademacher(d, 0x13579bdfu), lane);
+            uint q = ops_kv_qbin7(y * inv_rms, kOpsKvGauss3B);
+            dst[e * 3u + 0u] = ops_kv_ballot_u32((q & 1u) != 0u);
+            dst[e * 3u + 1u] = ops_kv_ballot_u32((q & 2u) != 0u);
+            dst[e * 3u + 2u] = ops_kv_ballot_u32((q & 4u) != 0u);
+        }
+    } else if (kv_mode == 4u) {
+        float r5_exp = sqrt(total_sq / float(ng));
+        if (lane == 0u) scales[sh] = half(r5_exp);
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            float y = ops_kv_wht32_lane(vals[e] * mult * ops_kv_rademacher(d, 0x13579bdfu), lane);
+            ops_kv_store_polar3_blk(dst + e * 3u, y, r5_exp, lane);
+        }
+    } else {
+        float e_sq = 0.0f;
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            float y = ops_kv_wht32_lane(vals[e] * mult * ops_kv_rademacher(d, 0x13579bdfu), lane);
+            float yn = y * inv_rms;
+            uint q = uint(yn >= kOpsKvGauss2B[0]) + uint(yn >= kOpsKvGauss2B[1]) + uint(yn >= kOpsKvGauss2B[2]);
+            dst[e * words_per_blk + 0u] = ops_kv_ballot_u32((q & 1u) != 0u);
+            dst[e * words_per_blk + 1u] = ops_kv_ballot_u32((q & 2u) != 0u);
+            if (is_key) {
+                float res = y - rms * kOpsKvGauss2C[q];
+                e_sq += res * res;
+                float se = ops_kv_wht32_lane(res * ops_kv_rademacher(d, 0x2468ace1u), lane);
+                dst[e * words_per_blk + 2u] = ops_kv_ballot_u32(se >= 0.0f);
+            }
+        }
+        if (is_key) {
+            float e_norm = sqrt(simd_sum(e_sq));
+            float gamma = e_norm * 1.253314137f * rsqrt(float(head_dim));
+            if (lane == 0u) reinterpret_cast<device half2 *>(scales)[sh] = half2(half(rms), half(gamma));
+        } else {
+            if (lane == 0u) scales[sh] = half(rms);
+        }
+    }
+}
+
+inline float4 ops_kv_sub4_load4_f32(uint kv_mode,
+                                    bool is_key,
+                                    device const uchar *cache,
+                                    device const half *scales,
+                                    ulong sh,
+                                    uint hd4,
+                                    uint d4,
+                                    uint lane) {
+    uint ng = hd4 >> 3;
+    uint g = d4 >> 3;
+    uint sub = d4 & 7u;
+    uint words_per_blk = (kv_mode == 5u && !is_key) ? 2u : 3u;
+    device const uint *src = reinterpret_cast<device const uint *>(cache) + sh * ulong(ng * words_per_blk) + g * words_per_blk;
+    uint b0 = src[0];
+    uint b1 = src[1];
+    uint b2 = (words_per_blk == 3u) ? src[2] : 0u;
+    uint bit0 = sub * 4u;
+    float4 y;
+    if (kv_mode == 3u) {
+        float s = float(scales[sh]);
+        y = float4(
+            kOpsKvGauss3C[ops_kv_u3_get(b0, b1, b2, bit0 + 0u)],
+            kOpsKvGauss3C[ops_kv_u3_get(b0, b1, b2, bit0 + 1u)],
+            kOpsKvGauss3C[ops_kv_u3_get(b0, b1, b2, bit0 + 2u)],
+            kOpsKvGauss3C[ops_kv_u3_get(b0, b1, b2, bit0 + 3u)]) * s;
+    } else if (kv_mode == 4u) {
+        float r = float(scales[sh]) * kOpsKvPolarRC[ops_kv_u3_get(b0, b1, b2, 31u)];
+        uint q5 = ops_kv_u3_get(b0, b1, b2, 30u);
+        r *= ((sub >> 2) & 1u) ? kOpsKvPolarL5S[q5] : kOpsKvPolarL5C[q5];
+        uint q4 = ops_kv_u3_get(b0, b1, b2, 28u + (sub >> 2));
+        r *= ((sub >> 1) & 1u) ? kOpsKvPolarL4S[q4] : kOpsKvPolarL4C[q4];
+        uint q3 = ops_kv_u3_get(b0, b1, b2, 24u + (sub >> 1));
+        r *= (sub & 1u) ? kOpsKvPolarL3S[q3] : kOpsKvPolarL3C[q3];
+        uint q2 = ops_kv_u3_get(b0, b1, b2, 16u + sub);
+        float r_lo = r * kOpsKvPolarL2C[q2];
+        float r_hi = r * kOpsKvPolarL2S[q2];
+        uint q1a = ops_kv_u3_get(b0, b1, b2, sub * 2u);
+        uint q1b = ops_kv_u3_get(b0, b1, b2, sub * 2u + 1u);
+        y = float4(r_lo * kOpsKvPolarL1C[q1a], r_lo * kOpsKvPolarL1S[q1a],
+                   r_hi * kOpsKvPolarL1C[q1b], r_hi * kOpsKvPolarL1S[q1b]);
+    } else {
+        float s, gamma = 0.0f;
+        if (is_key) {
+            half2 sg = reinterpret_cast<device const half2 *>(scales)[sh];
+            s = float(sg.x); gamma = float(sg.y);
+        } else {
+            s = float(scales[sh]);
+        }
+        uint c0 = ((b0 >> (bit0 + 0u)) & 1u) | (((b1 >> (bit0 + 0u)) & 1u) << 1);
+        uint c1 = ((b0 >> (bit0 + 1u)) & 1u) | (((b1 >> (bit0 + 1u)) & 1u) << 1);
+        uint c2 = ((b0 >> (bit0 + 2u)) & 1u) | (((b1 >> (bit0 + 2u)) & 1u) << 1);
+        uint c3 = ((b0 >> (bit0 + 3u)) & 1u) | (((b1 >> (bit0 + 3u)) & 1u) << 1);
+        y = float4(kOpsKvGauss2C[c0], kOpsKvGauss2C[c1], kOpsKvGauss2C[c2], kOpsKvGauss2C[c3]) * s;
+        if (is_key) {
+            float4 z = float4(
+                ((b2 >> (bit0 + 0u)) & 1u) ? 1.0f : -1.0f,
+                ((b2 >> (bit0 + 1u)) & 1u) ? 1.0f : -1.0f,
+                ((b2 >> (bit0 + 2u)) & 1u) ? 1.0f : -1.0f,
+                ((b2 >> (bit0 + 3u)) & 1u) ? 1.0f : -1.0f);
+            float4 sz = ops_kv_wht32_f4(z, lane);
+            uint base = d4 * 4u;
+            sz *= float4(
+                ops_kv_rademacher(base + 0u, 0x2468ace1u),
+                ops_kv_rademacher(base + 1u, 0x2468ace1u),
+                ops_kv_rademacher(base + 2u, 0x2468ace1u),
+                ops_kv_rademacher(base + 3u, 0x2468ace1u));
+            y += gamma * sz;
+        }
+    }
+    float4 x = ops_kv_wht32_f4(y, lane);
+    uint base = d4 * 4u;
+    return x * float4(
+        ops_kv_rademacher(base + 0u, 0x13579bdfu),
+        ops_kv_rademacher(base + 1u, 0x13579bdfu),
+        ops_kv_rademacher(base + 2u, 0x13579bdfu),
+        ops_kv_rademacher(base + 3u, 0x13579bdfu));
+}
+
+inline half4 ops_kv_sub4_load4_f16(uint kv_mode,
+                                   bool is_key,
+                                   device const uchar *cache,
+                                   device const half *scales,
+                                   ulong sh,
+                                   uint hd4,
+                                   uint d4,
+                                   uint lane) {
+    return half4(ops_kv_sub4_load4_f32(kv_mode, is_key, cache, scales, sh, hd4, d4, lane));
+}
+
+inline float ops_kv_sub4_load1_f32(uint kv_mode,
+                                   bool is_key,
+                                   device const uchar *cache,
+                                   device const half *scales,
+                                   ulong sh,
+                                   uint head_dim,
+                                   uint g,
+                                   uint lane) {
+    uint ng = head_dim >> 5;
+    uint words_per_blk = (kv_mode == 5u && !is_key) ? 2u : 3u;
+    device const uint *src = reinterpret_cast<device const uint *>(cache) + sh * ulong(ng * words_per_blk) + g * words_per_blk;
+    uint b0 = src[0];
+    uint b1 = src[1];
+    uint b2 = (words_per_blk == 3u) ? src[2] : 0u;
+    uint d = g * 32u + lane;
+    float y;
+    if (kv_mode == 3u) {
+        y = kOpsKvGauss3C[ops_kv_u3_get(b0, b1, b2, lane)] * float(scales[sh]);
+    } else if (kv_mode == 4u) {
+        uint sub = lane >> 2;
+        uint elem = lane & 3u;
+        float r = float(scales[sh]) * kOpsKvPolarRC[ops_kv_u3_get(b0, b1, b2, 31u)];
+        uint q5 = ops_kv_u3_get(b0, b1, b2, 30u);
+        r *= ((sub >> 2) & 1u) ? kOpsKvPolarL5S[q5] : kOpsKvPolarL5C[q5];
+        uint q4 = ops_kv_u3_get(b0, b1, b2, 28u + (sub >> 2));
+        r *= ((sub >> 1) & 1u) ? kOpsKvPolarL4S[q4] : kOpsKvPolarL4C[q4];
+        uint q3 = ops_kv_u3_get(b0, b1, b2, 24u + (sub >> 1));
+        r *= (sub & 1u) ? kOpsKvPolarL3S[q3] : kOpsKvPolarL3C[q3];
+        uint q2 = ops_kv_u3_get(b0, b1, b2, 16u + sub);
+        r *= (elem >= 2u) ? kOpsKvPolarL2S[q2] : kOpsKvPolarL2C[q2];
+        uint q1 = ops_kv_u3_get(b0, b1, b2, sub * 2u + (elem >> 1));
+        y = r * ((elem & 1u) ? kOpsKvPolarL1S[q1] : kOpsKvPolarL1C[q1]);
+    } else {
+        float s, gamma = 0.0f;
+        if (is_key) {
+            half2 sg = reinterpret_cast<device const half2 *>(scales)[sh];
+            s = float(sg.x); gamma = float(sg.y);
+        } else {
+            s = float(scales[sh]);
+        }
+        uint c = ((b0 >> lane) & 1u) | (((b1 >> lane) & 1u) << 1);
+        y = kOpsKvGauss2C[c] * s;
+        if (is_key) {
+            float z = ((b2 >> lane) & 1u) ? 1.0f : -1.0f;
+            y += gamma * ops_kv_wht32_lane(z, lane) * ops_kv_rademacher(d, 0x2468ace1u);
+        }
+    }
+    return ops_kv_wht32_lane(y, lane) * ops_kv_rademacher(d, 0x13579bdfu);
 }
 
 // Write K and V for `count` tokens into FP16 or INT8 KV cache (linear or sliding ring),
@@ -3162,6 +3510,10 @@ kernel void ops_kv_write(device const float *k_in [[buffer(0)]],
                     vd[d] = half(clamp(vv[e] * v_mult, -65504.0f, 65504.0f));
                 }
             }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            ops_kv_store_sub4_vec(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, elems, kv, k_mult, lane);
+            ops_kv_store_sub4_vec(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, elems, vv, v_mult, lane);
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
             device uchar *kd = k_cache + sh * ulong(p.head_dim >> 1);
@@ -3224,6 +3576,19 @@ kernel void ops_kv_write(device const float *k_in [[buffer(0)]],
         for (uint d = lane; d < p.head_dim; d += 32u) {
             kd[d] = half(clamp(k_in[src_off + d] * k_mult, -65504.0f, 65504.0f));
             vd[d] = half(clamp(v_in[src_off + d] * v_mult, -65504.0f, 65504.0f));
+        }
+    } else if (p.kv_int8 >= 3u) {
+        ulong sh = ulong(slot) * p.nk + kh;
+        uint n_grp = p.head_dim >> 5;
+        float kbuf[8] = {}, vbuf[8] = {};
+        if (n_grp <= 8u) {
+            for (uint g = 0u; g < n_grp; ++g) {
+                uint d = g * 32u + lane;
+                kbuf[g] = k_in[src_off + d];
+                vbuf[g] = v_in[src_off + d];
+            }
+            ops_kv_store_sub4_vec(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, n_grp, kbuf, k_mult, lane);
+            ops_kv_store_sub4_vec(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, n_grp, vbuf, v_mult, lane);
         }
     } else if (p.kv_int8 == 2u) {
         ulong sh = ulong(slot) * p.nk + kh;
@@ -3375,6 +3740,10 @@ kernel void ops_kv_conv_write_par(device const float *k_in [[buffer(0)]],
                 vd[d] = half(clamp(vv[e] * v_mult, -65504.0f, 65504.0f));
             }
         }
+    } else if (p.kv_int8 >= 3u) {
+        ulong sh = ulong(slot) * p.nk + kh;
+        ops_kv_store_sub4_vec(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, elems, kv, k_mult, lane);
+        ops_kv_store_sub4_vec(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, elems, vv, v_mult, lane);
     } else if (p.kv_int8 == 2u) {
         ulong sh = ulong(slot) * p.nk + kh;
         device uchar *kd = k_cache + sh * ulong(p.head_dim >> 1);
@@ -3554,6 +3923,10 @@ kernel void ops_kv_conv_write(device const float *k_in [[buffer(0)]],
                     vd[d] = half(clamp(vv[e] * v_mult, -65504.0f, 65504.0f));
                 }
             }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            ops_kv_store_sub4_vec(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, elems, kv, k_mult, lane);
+            ops_kv_store_sub4_vec(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, elems, vv, v_mult, lane);
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
             device uchar *kd = k_cache + sh * ulong(p.head_dim >> 1);
@@ -3665,6 +4038,8 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             float vs_val = 1.0f;
             if (p.kv_int8 == 0u) {
                 if (lane < hd4) dot_qk = dot(qv, float4(kh4[koff4 + lane]));
+            } else if (p.kv_int8 >= 3u) {
+                if (lane < hd4) dot_qk = dot(qv, ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane, lane));
             } else if (p.kv_int8 == 2u) {
                 if (lane < hd4) dot_qk = dot(qv, ops_kv_q4_load4_f32(k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane));
             } else {
@@ -3688,6 +4063,7 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             float wv = beta * vs_val;
             if (lane < hd4) {
                 float4 vv = (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
+                          : (p.kv_int8 >= 3u) ? ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane, lane)
                           : (p.kv_int8 == 2u) ? ops_kv_q4_load4_f32(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane)
                                               : float4(vi4[koff4 + lane]);
                 acc = acc * alpha + vv * wv;
@@ -3728,6 +4104,12 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             for (uint e = 0u; e < elems; ++e) {
                 uint d = e * 32u + lane;
                 if (d < p.head_dim) dot_qk += qv[e] * float(kh_base[koff + d]);
+            }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = e * 32u + lane;
+                if (d < p.head_dim) dot_qk += qv[e] * ops_kv_sub4_load1_f32(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, e, lane);
             }
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
@@ -3771,6 +4153,12 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             for (uint e = 0u; e < elems; ++e) {
                 uint d = e * 32u + lane;
                 if (d < p.head_dim) acc[e] = acc[e] * alpha + wv * float(vh_base[koff + d]);
+            }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = e * 32u + lane;
+                if (d < p.head_dim) acc[e] = acc[e] * alpha + wv * ops_kv_sub4_load1_f32(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, e, lane);
             }
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
@@ -3895,6 +4283,10 @@ kernel void ops_attn_flash_tiled(device const float *q_buf [[buffer(0)]],
             if (p.kv_int8 == 0u) {
                 shK4[j * hd4 + d4] = kh4[koff4];
                 shV4[j * hd4 + d4] = vh4[koff4];
+            } else if (p.kv_int8 >= 3u) {
+                ulong sh = ulong(slot) * p.nk + kh;
+                shK4[j * hd4 + d4] = ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, sh, hd4, d4, lane);
+                shV4[j * hd4 + d4] = ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, sh, hd4, d4, lane);
             } else if (p.kv_int8 == 2u) {
                 ulong sh = ulong(slot) * p.nk + kh;
                 shK4[j * hd4 + d4] = ops_kv_q4_load4_f16(k_cache, k_scales, sh, hd4, d4);
@@ -4036,6 +4428,8 @@ kernel void ops_attn_flash_1pass(device const float *q_buf [[buffer(0)]],
             float vs_val = 1.0f;
             if (p.kv_int8 == 0u) {
                 if (lane < hd4) dot_qk = dot(qv, float4(kh4[koff4 + lane]));
+            } else if (p.kv_int8 >= 3u) {
+                if (lane < hd4) dot_qk = dot(qv, ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane, lane));
             } else if (p.kv_int8 == 2u) {
                 if (lane < hd4) dot_qk = dot(qv, ops_kv_q4_load4_f32(k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane));
             } else {
@@ -4059,6 +4453,7 @@ kernel void ops_attn_flash_1pass(device const float *q_buf [[buffer(0)]],
             float wv = beta * vs_val;
             if (lane < hd4) {
                 float4 vv = (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
+                          : (p.kv_int8 >= 3u) ? ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane, lane)
                           : (p.kv_int8 == 2u) ? ops_kv_q4_load4_f32(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane)
                                               : float4(vi4[koff4 + lane]);
                 acc = acc * alpha + vv * wv;
@@ -4168,6 +4563,8 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
             float vs_val = 1.0f;
             if (p.kv_int8 == 0u) {
                 if (lane < hd4) dot_qk = dot(qv, float4(kh4[koff4 + lane]));
+            } else if (p.kv_int8 >= 3u) {
+                if (lane < hd4) dot_qk = dot(qv, ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane, lane));
             } else if (p.kv_int8 == 2u) {
                 if (lane < hd4) dot_qk = dot(qv, ops_kv_q4_load4_f32(k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane));
             } else {
@@ -4191,6 +4588,7 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
             float wv = beta * vs_val;
             if (lane < hd4) {
                 float4 vv = (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
+                          : (p.kv_int8 >= 3u) ? ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane, lane)
                           : (p.kv_int8 == 2u) ? ops_kv_q4_load4_f32(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane)
                                               : float4(vi4[koff4 + lane]);
                 acc = acc * alpha + vv * wv;
@@ -4229,6 +4627,12 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
                     uint d4 = e * 32u + lane;
                     if (d4 < hd4) dot_qk += dot(qv[e], float4(kh4[koff4 + d4]));
                 }
+            } else if (p.kv_int8 >= 3u) {
+                ulong sh = ulong(slot) * p.nk + kh;
+                for (uint e = 0u; e < elems4; ++e) {
+                    uint d4 = e * 32u + lane;
+                    if (d4 < hd4) dot_qk += dot(qv[e], ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, sh, hd4, d4, lane));
+                }
             } else if (p.kv_int8 == 2u) {
                 ulong sh = ulong(slot) * p.nk + kh;
                 for (uint e = 0u; e < elems4; ++e) {
@@ -4262,6 +4666,12 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
                 for (uint e = 0u; e < elems4; ++e) {
                     uint d4 = e * 32u + lane;
                     if (d4 < hd4) acc[e] = acc[e] * alpha + float4(vh4[koff4 + d4]) * wv;
+                }
+            } else if (p.kv_int8 >= 3u) {
+                ulong sh = ulong(slot) * p.nk + kh;
+                for (uint e = 0u; e < elems4; ++e) {
+                    uint d4 = e * 32u + lane;
+                    if (d4 < hd4) acc[e] = acc[e] * alpha + ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, sh, hd4, d4, lane) * wv;
                 }
             } else if (p.kv_int8 == 2u) {
                 ulong sh = ulong(slot) * p.nk + kh;
@@ -4312,6 +4722,12 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
                 uint d = e * 32u + lane;
                 if (d < p.head_dim) dot_qk += qv[e] * float(kh_base[koff + d]);
             }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = e * 32u + lane;
+                if (d < p.head_dim) dot_qk += qv[e] * ops_kv_sub4_load1_f32(p.kv_int8, true, k_cache, k_scales, sh, p.head_dim, e, lane);
+            }
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
             device const uchar *kp = k_cache + sh * ulong(p.head_dim >> 1);
@@ -4352,6 +4768,12 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
             for (uint e = 0u; e < elems; ++e) {
                 uint d = e * 32u + lane;
                 if (d < p.head_dim) acc[e] = acc[e] * alpha + wv * float(vh_base[koff + d]);
+            }
+        } else if (p.kv_int8 >= 3u) {
+            ulong sh = ulong(slot) * p.nk + kh;
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = e * 32u + lane;
+                if (d < p.head_dim) acc[e] = acc[e] * alpha + wv * ops_kv_sub4_load1_f32(p.kv_int8, false, v_cache, v_scales, sh, p.head_dim, e, lane);
             }
         } else if (p.kv_int8 == 2u) {
             ulong sh = ulong(slot) * p.nk + kh;
@@ -4509,7 +4931,7 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
     device const char4 *vi4 = reinterpret_cast<device const char4 *>(v_cache);
 
     uint pref_end = min(b_hi, p.base_pos);
-    if (p.head_dim == 128u && (p.kv_int8 == 0u || p.kv_int8 == 2u)) {
+    if (p.head_dim == 128u && (p.kv_int8 == 0u || p.kv_int8 >= 2u)) {
         // Uniform TG-wide 16-key coalesced uint4 SRAM tile loop (all SIMDs participate in barriers!).
         // For Q4_G32 (kv_int8 == 2u), dequantize into the same 4 KB half4 SRAM buffers and reuse the exact unrolled FP16 inner loop!
         uint base_klo = (p.sliding > 0u && p.base_pos + 1u > p.sliding) ? (p.base_pos + 1u - p.sliding) : 0u;
@@ -4563,8 +4985,13 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
                     uint kp = tk + j;
                     uint slot = (p.sliding > 0u) ? (pow2_cap ? (kp & cap_mask) : (kp % p.kv_cap)) : kp;
                     ulong sh = ulong(slot) * p.nk + kh;
-                    tk_h4w[idx] = ops_kv_q4_load4_f16(k_cache, k_scales, sh, 32u, c4);
-                    tv_h4w[idx] = ops_kv_q4_load4_f16(v_cache, v_scales, sh, 32u, c4);
+                    if (p.kv_int8 == 2u) {
+                        tk_h4w[idx] = ops_kv_q4_load4_f16(k_cache, k_scales, sh, 32u, c4);
+                        tv_h4w[idx] = ops_kv_q4_load4_f16(v_cache, v_scales, sh, 32u, c4);
+                    } else {
+                        tk_h4w[idx] = ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, sh, 32u, c4, lane);
+                        tv_h4w[idx] = ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, sh, 32u, c4, lane);
+                    }
                 }
             }
             uint d_lo = (p.base_pos >= tk + n_tile - 1u) ? (p.base_pos - (tk + n_tile - 1u)) : 0u;
@@ -5035,6 +5462,12 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
                     kv = float4(kh4[koff4 + lane]);
                     vv = float4(vh4[koff4 + lane]);
                 }
+            } else if (p.kv_int8 >= 3u) {
+                ulong sh = ulong(slot) * p.nk + kh;
+                if (lane < hd4) {
+                    kv = float4(ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, sh, hd4, lane, lane));
+                    vv = float4(ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, sh, hd4, lane, lane));
+                }
             } else if (p.kv_int8 == 2u) {
                 ulong sh = ulong(slot) * p.nk + kh;
                 if (lane < hd4) {
@@ -5093,6 +5526,12 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
                 if (lane < hd4) {
                     kv = float4(kh4[koff4 + lane]);
                     vv = float4(vh4[koff4 + lane]);
+                }
+            } else if (p.kv_int8 >= 3u) {
+                ulong sh = ulong(slot) * p.nk + kh;
+                if (lane < hd4) {
+                    kv = float4(ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, sh, hd4, lane, lane));
+                    vv = float4(ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, sh, hd4, lane, lane));
                 }
             } else if (p.kv_int8 == 2u) {
                 ulong sh = ulong(slot) * p.nk + kh;
@@ -5313,6 +5752,19 @@ kernel void ops_tree_accept_kv(device uchar *k_cache [[buffer(0)]],
             if (p.kv_int8 == 0u) {
                 kh4[doff4 + d] = kh4[soff4 + d];
                 vh4[doff4 + d] = vh4[soff4 + d];
+            } else if (p.kv_int8 >= 3u) {
+                uint hdu_k = (p.head_dim >> 5) * 3u;
+                uint hdu_v = (p.kv_int8 == 5u) ? ((p.head_dim >> 5) * 2u) : hdu_k;
+                if (d < hdu_k) {
+                    ulong suk = (ulong(s_slot) * p.nk + kh) * hdu_k + d;
+                    ulong duk = (ulong(d_slot) * p.nk + kh) * hdu_k + d;
+                    reinterpret_cast<device uint *>(k_cache)[duk] = reinterpret_cast<device uint *>(k_cache)[suk];
+                }
+                if (d < hdu_v) {
+                    ulong suv = (ulong(s_slot) * p.nk + kh) * hdu_v + d;
+                    ulong duv = (ulong(d_slot) * p.nk + kh) * hdu_v + d;
+                    reinterpret_cast<device uint *>(v_cache)[duv] = reinterpret_cast<device uint *>(v_cache)[suv];
+                }
             } else if (p.kv_int8 == 2u) {
                 uint hdu = p.head_dim >> 3;
                 if (d < hdu) {
@@ -5328,6 +5780,13 @@ kernel void ops_tree_accept_kv(device uchar *k_cache [[buffer(0)]],
         }
         if (p.kv_int8 == 1u && lane == 0u) {
             k_scales[ulong(d_slot) * p.nk + kh] = k_scales[ulong(s_slot) * p.nk + kh];
+            v_scales[ulong(d_slot) * p.nk + kh] = v_scales[ulong(s_slot) * p.nk + kh];
+        } else if (p.kv_int8 >= 3u && lane == 0u) {
+            if (p.kv_int8 == 5u) {
+                reinterpret_cast<device half2 *>(k_scales)[ulong(d_slot) * p.nk + kh] = reinterpret_cast<device half2 *>(k_scales)[ulong(s_slot) * p.nk + kh];
+            } else {
+                k_scales[ulong(d_slot) * p.nk + kh] = k_scales[ulong(s_slot) * p.nk + kh];
+            }
             v_scales[ulong(d_slot) * p.nk + kh] = v_scales[ulong(s_slot) * p.nk + kh];
         } else if (p.kv_int8 == 2u) {
             uint hdg = p.head_dim >> 5;
@@ -5386,6 +5845,19 @@ kernel void ops_tree_accept_kv_batch(device const OpsTreeKvLayerItem *items [[bu
             if (p.kv_int8 == 0u) {
                 kh4[doff4 + d] = kh4[soff4 + d];
                 vh4[doff4 + d] = vh4[soff4 + d];
+            } else if (p.kv_int8 >= 3u) {
+                uint hdu_k = (it.head_dim >> 5) * 3u;
+                uint hdu_v = (p.kv_int8 == 5u) ? ((it.head_dim >> 5) * 2u) : hdu_k;
+                if (d < hdu_k) {
+                    ulong suk = (ulong(s_slot) * it.nk + kh) * hdu_k + d;
+                    ulong duk = (ulong(d_slot) * it.nk + kh) * hdu_k + d;
+                    reinterpret_cast<device uint *>(it.k_addr)[duk] = reinterpret_cast<device uint *>(it.k_addr)[suk];
+                }
+                if (d < hdu_v) {
+                    ulong suv = (ulong(s_slot) * it.nk + kh) * hdu_v + d;
+                    ulong duv = (ulong(d_slot) * it.nk + kh) * hdu_v + d;
+                    reinterpret_cast<device uint *>(it.v_addr)[duv] = reinterpret_cast<device uint *>(it.v_addr)[suv];
+                }
             } else if (p.kv_int8 == 2u) {
                 uint hdu = it.head_dim >> 3;
                 if (d < hdu) {
@@ -5401,6 +5873,13 @@ kernel void ops_tree_accept_kv_batch(device const OpsTreeKvLayerItem *items [[bu
         }
         if (p.kv_int8 == 1u && lane == 0u) {
             k_scales[ulong(d_slot) * it.nk + kh] = k_scales[ulong(s_slot) * it.nk + kh];
+            v_scales[ulong(d_slot) * it.nk + kh] = v_scales[ulong(s_slot) * it.nk + kh];
+        } else if (p.kv_int8 >= 3u && lane == 0u) {
+            if (p.kv_int8 == 5u) {
+                reinterpret_cast<device half2 *>(it.ks_addr)[ulong(d_slot) * it.nk + kh] = reinterpret_cast<device half2 *>(it.ks_addr)[ulong(s_slot) * it.nk + kh];
+            } else {
+                k_scales[ulong(d_slot) * it.nk + kh] = k_scales[ulong(s_slot) * it.nk + kh];
+            }
             v_scales[ulong(d_slot) * it.nk + kh] = v_scales[ulong(s_slot) * it.nk + kh];
         } else if (p.kv_int8 == 2u) {
             uint hdg = it.head_dim >> 5;
@@ -11070,6 +11549,8 @@ kernel void ops_attn_flash_nax(device const float *q_buf [[buffer(0)]],
                     ulong koff4 = (ulong(slot) * p.nk + kh) * hd4 + d4_off + c4;
                     if (p.kv_int8 == 0u) {
                         kv_tg4[vi] = kh4[koff4];
+                    } else if (p.kv_int8 >= 3u) {
+                        kv_tg4[vi] = ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, d4_off + c4, lane);
                     } else if (p.kv_int8 == 2u) {
                         kv_tg4[vi] = ops_kv_q4_load4_f16(k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, d4_off + c4);
                     } else {
@@ -11206,6 +11687,8 @@ kernel void ops_attn_flash_nax(device const float *q_buf [[buffer(0)]],
                     ulong voff4 = (ulong(slot) * p.nk + kh) * hd4 + d4_off + c4;
                     if (p.kv_int8 == 0u) {
                         kv_tg4[vi] = vh4[voff4];
+                    } else if (p.kv_int8 >= 3u) {
+                        kv_tg4[vi] = ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, d4_off + c4, lane);
                     } else if (p.kv_int8 == 2u) {
                         kv_tg4[vi] = ops_kv_q4_load4_f16(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, d4_off + c4);
                     } else {
@@ -11402,6 +11885,7 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
                     uint slot = (p.sliding > 0u) ? (pow2_cap ? (kp & cap_mask) : (kp % p.kv_cap)) : kp;
                     ulong koff4 = (ulong(slot) * p.nk + kh) * 32ul + c4;
                     if (p.kv_int8 == 0u) kv_tg4[vi] = kh4[koff4];
+                    else if (p.kv_int8 >= 3u) kv_tg4[vi] = ops_kv_sub4_load4_f16(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, 32u, c4, lane);
                     else if (p.kv_int8 == 2u) kv_tg4[vi] = ops_kv_q4_load4_f16(k_cache, k_scales, ulong(slot) * p.nk + kh, 32u, c4);
                     else                 kv_tg4[vi] = half4(ki4[koff4]) * k_scales[ulong(slot) * p.nk + kh];
                 } else {
@@ -11526,6 +12010,7 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
                     uint slot = (p.sliding > 0u) ? (pow2_cap ? (kp & cap_mask) : (kp % p.kv_cap)) : kp;
                     ulong voff4 = (ulong(slot) * p.nk + kh) * 32ul + c4;
                     if (p.kv_int8 == 0u) kv_tg4[vi] = vh4[voff4];
+                    else if (p.kv_int8 >= 3u) kv_tg4[vi] = ops_kv_sub4_load4_f16(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, 32u, c4, lane);
                     else if (p.kv_int8 == 2u) kv_tg4[vi] = ops_kv_q4_load4_f16(v_cache, v_scales, ulong(slot) * p.nk + kh, 32u, c4);
                     else                 kv_tg4[vi] = half4(vi4[voff4]) * v_scales[ulong(slot) * p.nk + kh];
                 } else {

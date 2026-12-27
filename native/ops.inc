@@ -2744,7 +2744,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBuffer:ob offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(ap.nq, ap.count, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    } else if (ap.count >= 16u && (ap.head_dim == 64u || ap.head_dim == 128u) &&
+                    } else if (ap.count >= 16u && (ap.head_dim == 128u || (ap.head_dim == 64u && ap.kv_int8 <= 2u)) &&
                                ap.d_rel <= 16u && st->attn_flash_nax) {
                         uint32_t gqa = ap.nq / ap.nk;
                         bool use_hd128_fp16 = (ap.head_dim == 128u && ap.kv_int8 == 0u && st->attn_flash_nax_hd128_fp16 != nil);
