@@ -7,7 +7,7 @@
 
 use crate::checkpoint::{Checkpoint, KvCacheMode, LoopConfig as InferLoopConfig, LoopMode};
 use crate::linear::{Linear, Packed};
-use crate::ops::{OpsAttnParams, OpsBuf, OpsBuffer, OpsRouteParams, OpsTape};
+use crate::ops::{OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsRouteParams, OpsTape};
 use half::f16;
 use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
@@ -1204,6 +1204,9 @@ pub(crate) struct Neutrino2 {
     loop_bufs: Option<N2LoopScratch>,
     kv_mode: u32,
     limit: usize,
+    has_mtp: bool,
+    draft_min_prob: f32,
+    moe_top_p: f32,
     embed_norm: OpsBuffer,
     final_res_q: OpsBuffer,
     final_norm: OpsBuffer,
@@ -1230,6 +1233,7 @@ pub(crate) struct Neutrino2 {
     embed: EmbedTable,
     emb_scratch: Vec<f32>,
     draft: Option<Neutrino2Draft>,
+    conv_restore_tbl: Option<OpsBuffer>,
     tape: OpsTape,
     // Declared BEFORE `_file` so every zero-copy MTLBuffer drops before munmap!
     _packed: Vec<Packed>,
@@ -1424,19 +1428,22 @@ impl Neutrino2 {
 
         Ok(Self {
             cfg, infer_loop, loop_bufs, kv_mode, limit,
+            has_mtp: c.has_neutrino2_mtp(),
+            draft_min_prob: c.draft_min_prob(),
+            moe_top_p: c.moe_top_p(),
             embed_norm, final_res_q, final_norm,
             exp_lut, vocab_lut, head_sg, head_q,
             head_t1_pay, head_t1_sc, head_t2_pay, head_t2_sc,
             head_t3_pay, head_t3_al, head_t0_w, head_inv_perm,
             head_n4, head_n3, head_nt, head_n0,
             message_queries, layers, visits, scratch,
-            embed, emb_scratch: Vec::new(), draft: None, tape: OpsTape::default(),
+            embed, emb_scratch: Vec::new(), draft: None, conv_restore_tbl: None, tape: OpsTape::default(),
             _packed: packed, _file: file,
         })
     }
 
     pub(crate) fn has_mtp(&self) -> bool {
-        self.draft.is_some()
+        self.has_mtp
     }
 
     pub(crate) fn enable_mtp(&mut self, c: &Checkpoint) -> Result<(), String> {
@@ -1450,6 +1457,46 @@ impl Neutrino2 {
         let d = Neutrino2Draft::open(path, gpu, &self.cfg, self.head_n4, self.head_n3, self.head_nt, self.head_n0)?;
         for vc in &mut self.visits {
             vc.ensure_conv_hists(gpu, self.cfg.hidden)?;
+        }
+        if self.conv_restore_tbl.is_none() {
+            let h4 = (self.cfg.hidden >> 2) as u32;
+            let mut tbl = OpsBuffer::new(
+                gpu,
+                (self.visits.len() * 4).max(1) * std::mem::size_of::<OpsConvRestoreItem>(),
+                true,
+            )?;
+            {
+                let items = tbl.as_mut_slice::<OpsConvRestoreItem>(self.visits.len() * 4);
+                for (i, vc) in self.visits.iter().enumerate() {
+                    let ch = vc.conv_hists.as_ref().unwrap();
+                    let kv4 = ((vc.nk * vc.hd) >> 2) as u32;
+                    items[i * 4 + 0] = OpsConvRestoreItem {
+                        state_addr: vc.convs[0].gpu_address(),
+                        hist_addr: ch[0].gpu_address(),
+                        ch4: kv4,
+                        pad: 0,
+                    };
+                    items[i * 4 + 1] = OpsConvRestoreItem {
+                        state_addr: vc.convs[1].gpu_address(),
+                        hist_addr: ch[1].gpu_address(),
+                        ch4: kv4,
+                        pad: 0,
+                    };
+                    items[i * 4 + 2] = OpsConvRestoreItem {
+                        state_addr: vc.convs[2].gpu_address(),
+                        hist_addr: ch[2].gpu_address(),
+                        ch4: h4,
+                        pad: 0,
+                    };
+                    items[i * 4 + 3] = OpsConvRestoreItem {
+                        state_addr: vc.convs[3].gpu_address(),
+                        hist_addr: ch[3].gpu_address(),
+                        ch4: h4,
+                        pad: 0,
+                    };
+                }
+            }
+            self.conv_restore_tbl = Some(tbl);
         }
         self.draft = Some(d);
         Ok(())
@@ -1532,12 +1579,24 @@ impl Neutrino2 {
             tape.n2_dense_f16_gemv(draft.x_norm.as_buf(), self.head_t0_w.as_buf(), draft.logits.at(self.head_n4 * 4), 1, self.head_n0, h, false);
             tape.execute(gpu, &[])?;
 
-            let best_idx = crate::decoder::greedy_token(draft.logits.as_slice::<f32>(n_draft_vocab))? as usize;
+            let logits_sl = draft.logits.as_slice::<f32>(n_draft_vocab);
+            let best_idx = crate::decoder::greedy_token(logits_sl)? as usize;
             let next_tok = draft.vocab_ids[best_idx];
             out.push(next_tok);
             cur_tok = next_tok;
             if c.is_eos(next_tok) {
                 break;
+            }
+            if self.draft_min_prob > 0.0 && step + 1 < max_drafts {
+                let max_l = logits_sl[best_idx];
+                let mut sum_e = 0.0f32;
+                for &lv in logits_sl {
+                    sum_e += (lv - max_l).exp();
+                }
+                let top_p = 1.0 / sum_e.max(1e-30);
+                if top_p < self.draft_min_prob {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1556,14 +1615,36 @@ impl Neutrino2 {
         emitted.truncate(keep);
         let mut post_tape = OpsTape::default();
         if keep < count {
-            let h = self.cfg.hidden;
-            let kv_dim = self.cfg.nk * self.cfg.hd;
-            for vc in &self.visits {
-                if let Some(hists) = &vc.conv_hists {
-                    post_tape.conv_hist(vc.convs[0].as_buf(), None, hists[0].as_buf(), keep, kv_dim, true);
-                    post_tape.conv_hist(vc.convs[1].as_buf(), None, hists[1].as_buf(), keep, kv_dim, true);
-                    post_tape.conv_hist(vc.convs[2].as_buf(), None, hists[2].as_buf(), keep, h, true);
-                    post_tape.conv_hist(vc.convs[3].as_buf(), None, hists[3].as_buf(), keep, h, true);
+            if let Some(tbl) = &self.conv_restore_tbl {
+                let mut max_ch = self.cfg.hidden;
+                let mut res: Vec<OpsBuf> = Vec::with_capacity(self.visits.len() * 8);
+                for vc in &self.visits {
+                    if let Some(ch) = &vc.conv_hists {
+                        max_ch = max_ch.max(vc.nk * vc.hd);
+                        for k in 0..4 {
+                            res.push(vc.convs[k].as_buf());
+                            res.push(ch[k].as_buf());
+                        }
+                    }
+                }
+                let rows = [keep as u8, (keep + 1) as u8, (keep + 2) as u8];
+                post_tape.conv_hist_restore_batch(
+                    tbl.as_buf(),
+                    self.visits.len() * 4,
+                    max_ch,
+                    rows,
+                    &res,
+                );
+            } else {
+                let h = self.cfg.hidden;
+                let kv_dim = self.cfg.nk * self.cfg.hd;
+                for vc in &self.visits {
+                    if let Some(hists) = &vc.conv_hists {
+                        post_tape.conv_hist(vc.convs[0].as_buf(), None, hists[0].as_buf(), keep, kv_dim, true);
+                        post_tape.conv_hist(vc.convs[1].as_buf(), None, hists[1].as_buf(), keep, kv_dim, true);
+                        post_tape.conv_hist(vc.convs[2].as_buf(), None, hists[2].as_buf(), keep, h, true);
+                        post_tape.conv_hist(vc.convs[3].as_buf(), None, hists[3].as_buf(), keep, h, true);
+                    }
                 }
             }
         }
@@ -1944,7 +2025,7 @@ impl Neutrino2 {
                 self.scratch.top_ids.as_buf(), self.scratch.top_wts.as_buf(),
                 OpsRouteParams {
                     count: count as u32, n_experts: self.cfg.n_experts as u32, top_k: self.cfg.top_k as u32,
-                    use_sigmoid: 1, has_bias: 1, route_scale: self.cfg.route_scale,
+                    use_sigmoid: 1, has_bias: 1, route_scale: self.cfg.route_scale, top_p: self.moe_top_p,
                 },
             );
 
@@ -2022,32 +2103,56 @@ impl Neutrino2 {
                                 let lb = self.loop_bufs.as_mut().unwrap();
                                 let x0 = lb.x_pass2.as_slice::<f32>(h);
                                 let y1 = self.scratch.x_cur.as_slice::<f32>(h);
-                                let xm = lb.x_mid.as_mut_slice::<f32>(h);
-                                for j in 0..h {
-                                    let f1 = y1[j] - x0[j];
-                                    lb.f1_cpu[j] = f1;
-                                    let m = x0[j] + a * f1;
-                                    lb.x_mid_cpu[j] = m;
-                                    xm[j] = m;
+                                let ent_thresh = self.infer_loop.entropy_thresh;
+                                let mut skip_stage1 = false;
+                                if ent_thresh > 0.0 {
+                                    let mut norm_x0_sq = 0.0f64;
+                                    let mut norm_f1_sq = 0.0f64;
+                                    for j in 0..h {
+                                        let xv = x0[j] as f64;
+                                        let f1 = (y1[j] - x0[j]) as f64;
+                                        norm_x0_sq += xv * xv;
+                                        norm_f1_sq += f1 * f1;
+                                    }
+                                    let rel_dv = (norm_f1_sq.sqrt() / (norm_x0_sq.sqrt() + 1e-6)) as f32;
+                                    if rel_dv < ent_thresh {
+                                        skip_stage1 = true;
+                                    }
                                 }
-                                if n_blocks_snap > 0 {
-                                    self.tape.copy_buf(lb.blocks_snap.as_buf(), self.scratch.blocks.as_buf(), n_blocks_snap * block_bytes);
+                                if skip_stage1 {
+                                    let x0_ro = lb.x_pass2.as_slice::<f32>(h);
+                                    let y1_mut = self.scratch.x_cur.as_mut_slice::<f32>(h);
+                                    for j in 0..h {
+                                        y1_mut[j] = x0_ro[j] + a * (y1_mut[j] - x0_ro[j]);
+                                    }
+                                } else {
+                                    let xm = lb.x_mid.as_mut_slice::<f32>(h);
+                                    for j in 0..h {
+                                        let f1 = y1[j] - x0[j];
+                                        lb.f1_cpu[j] = f1;
+                                        let m = x0[j] + a * f1;
+                                        lb.x_mid_cpu[j] = m;
+                                        xm[j] = m;
+                                    }
+                                    if n_blocks_snap > 0 {
+                                        self.tape.copy_buf(lb.blocks_snap.as_buf(), self.scratch.blocks.as_buf(), n_blocks_snap * block_bytes);
+                                    }
+                                    for sv in p3_start..=p3_end {
+                                        let svc = &self.visits[sv];
+                                        let kv_b = 3 * svc.nk * svc.hd * 4;
+                                        let h_b = 3 * h * 4;
+                                        for k in 0..2 { self.tape.copy_buf(lb.convs_snap[sv][k].as_buf(), svc.convs[k].as_buf(), kv_b); }
+                                        for k in 2..4 { self.tape.copy_buf(lb.convs_snap[sv][k].as_buf(), svc.convs[k].as_buf(), h_b); }
+                                    }
+                                    if bank_len > 0 {
+                                        self.tape.rms_norm(lb.x_mid.as_buf(), None, None, self.scratch.bank.at((bank_len - 1) * block_bytes), 1, h, 1e-6, 0.0);
+                                    }
+                                    n_blocks = n_blocks_snap;
+                                    rk2_stage = 1;
+                                    rk2_reenter_bank = true;
+                                    visit = p3_start;
+                                    continue;
                                 }
-                                for sv in p3_start..=p3_end {
-                                    let svc = &self.visits[sv];
-                                    let kv_b = 3 * svc.nk * svc.hd * 4;
-                                    let h_b = 3 * h * 4;
-                                    for k in 0..2 { self.tape.copy_buf(lb.convs_snap[sv][k].as_buf(), svc.convs[k].as_buf(), kv_b); }
-                                    for k in 2..4 { self.tape.copy_buf(lb.convs_snap[sv][k].as_buf(), svc.convs[k].as_buf(), h_b); }
-                                }
-                                if bank_len > 0 {
-                                    self.tape.rms_norm(lb.x_mid.as_buf(), None, None, self.scratch.bank.at((bank_len - 1) * block_bytes), 1, h, 1e-6, 0.0);
-                                }
-                                n_blocks = n_blocks_snap;
-                                rk2_stage = 1;
-                                rk2_reenter_bank = true;
-                                visit = p3_start;
-                                continue;
                             } else {
                                 let lb = self.loop_bufs.as_ref().unwrap();
                                 let x0 = lb.x_pass2.as_slice::<f32>(h);
@@ -2081,18 +2186,21 @@ impl Neutrino2 {
                     self.tape.n2_nf_gemv(3, xr, self.head_t2_pay.as_buf(), self.head_t2_sc.as_buf(), d.head_t2_out.as_buf(), count, self.head_n3, h, false);
                     self.tape.n2_trellis_gemv(xr, self.head_t3_pay.as_buf(), self.head_t3_al.as_buf(), self.vocab_lut.as_buf(), d.head_t3_out.as_buf(), count, self.head_nt, h, 8, false);
                     self.tape.n2_dense_f16_gemv(d.taps[3].as_buf(), self.head_t0_w.as_buf(), d.head_t0_out.as_buf(), count, self.head_n0, h, false);
-                    for tok_i in 0..count {
-                        let ls = self.scratch.logits_sorted.as_buf();
-                        self.tape.copy_buf(d.head_t1_out.at(tok_i * self.head_n4 * 4), ls, self.head_n4 * 4);
-                        self.tape.copy_buf(d.head_t2_out.at(tok_i * self.head_n3 * 4), self.scratch.logits_sorted.at(self.head_n4 * 4), self.head_n3 * 4);
-                        self.tape.copy_buf(d.head_t3_out.at(tok_i * self.head_nt * 4), self.scratch.logits_sorted.at((self.head_n4 + self.head_n3) * 4), self.head_nt * 4);
-                        self.tape.copy_buf(d.head_t0_out.at(tok_i * self.head_n0 * 4), self.scratch.logits_sorted.at((self.head_n4 + self.head_n3 + self.head_nt) * 4), self.head_n0 * 4);
-                        self.tape.n2_head_scatter_greedy(
-                            ls, self.head_inv_perm.as_buf(), self.scratch.logits.as_buf(),
-                            d.verify_win_ids.at(tok_i * n_tiles * 4), d.verify_win_vals.at(tok_i * n_tiles * 4),
-                            self.cfg.unpadded_vocab, self.cfg.final_logit_softcap,
-                        );
-                    }
+                    self.tape.n2_head_scatter_greedy_multi(
+                        d.head_t1_out.as_buf(),
+                        d.head_t2_out.as_buf(),
+                        d.head_t3_out.as_buf(),
+                        d.head_t0_out.as_buf(),
+                        self.head_inv_perm.as_buf(),
+                        d.verify_win_ids.as_buf(),
+                        d.verify_win_vals.as_buf(),
+                        count,
+                        self.head_n4,
+                        self.head_n3,
+                        self.head_nt,
+                        self.cfg.unpadded_vocab,
+                        self.cfg.final_logit_softcap,
+                    );
                 } else if emit {
                     let last_off = (count - 1) * h * 4;
                     self.encode_head(d.taps[3].at(last_off), self.scratch.logits.as_buf(), self.scratch.win_ids.as_buf(), self.scratch.win_vals.as_buf());
@@ -2132,12 +2240,38 @@ impl Neutrino2 {
             let alpha = self.infer_loop.alpha;
             let mid = self.loop_bufs.as_ref().unwrap().logits_mid.as_slice::<f32>(self.cfg.unpadded_vocab);
             let fin = self.scratch.logits.as_mut_slice::<f32>(self.cfg.unpadded_vocab);
+            let vlen = self.cfg.unpadded_vocab;
+            let ent_thresh = self.infer_loop.entropy_thresh;
+            let apply_cd = if ent_thresh > 0.0 && vlen > 1 {
+                let mut max_m = f32::NEG_INFINITY;
+                for i in 0..vlen {
+                    if mid[i] > max_m { max_m = mid[i]; }
+                }
+                let mut z = 0.0f64;
+                let mut z_num = 0.0f64;
+                for i in 0..vlen {
+                    let dz = (mid[i] - max_m) as f64;
+                    let e = dz.exp();
+                    z += e;
+                    z_num += dz * e;
+                }
+                let h_norm = ((z.ln() - z_num / z.max(1e-30)) / (vlen as f64).ln()) as f32;
+                h_norm >= ent_thresh
+            } else {
+                true
+            };
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = 0u32;
-            for i in 0..self.cfg.unpadded_vocab {
-                let bl = (1.0 + alpha) * fin[i] - alpha * mid[i];
-                fin[i] = bl;
-                if bl > best_v { best_v = bl; best_i = i as u32; }
+            if apply_cd {
+                for i in 0..vlen {
+                    let bl = (1.0 + alpha) * fin[i] - alpha * mid[i];
+                    fin[i] = bl;
+                    if bl > best_v { best_v = bl; best_i = i as u32; }
+                }
+            } else {
+                for i in 0..vlen {
+                    if fin[i] > best_v { best_v = fin[i]; best_i = i as u32; }
+                }
             }
             best_i
         } else {

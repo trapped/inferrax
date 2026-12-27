@@ -131,6 +131,8 @@ pub struct LoopConfig {
     pub core_end: usize,
     /// Relative hidden-state delta threshold for Inkling-2-Mini `EarlyExit`.
     pub exit_thresh: f32,
+    /// Confidence/entropy gating threshold for `Rk2` (rel_dv) and `LoopCd` (norm entropy). `0.0` disables.
+    pub entropy_thresh: f32,
 }
 
 impl Default for LoopConfig {
@@ -141,6 +143,7 @@ impl Default for LoopConfig {
             core_start: 12,
             core_end: 24,
             exit_thresh: 0.10,
+            entropy_thresh: 0.0,
         }
     }
 }
@@ -167,6 +170,8 @@ pub struct Checkpoint {
     act_quant: ActQuantMode,
     wsp_adapter: Option<std::sync::Arc<crate::wsp::WspAdapter>>,
     loop_cfg: LoopConfig,
+    draft_min_prob: f32,
+    moe_top_p: f32,
     entries: Vec<Entry>,
     entry_index: HashMap<String, usize>,
     entry_names: Vec<String>,
@@ -290,6 +295,7 @@ impl Checkpoint {
                 shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
                 kv_cache: KvCacheMode::Int8, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
                 wsp_adapter: None, loop_cfg: LoopConfig::default(),
+                draft_min_prob: 0.0, moe_top_p: 1.0,
                 is_rax: false, is_standalone_file: dir.is_file(), rax_default_quant: None, rax_assets: HashMap::new(),
                 neutrino2_file: Some(nf),
             });
@@ -391,6 +397,7 @@ impl Checkpoint {
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
             wsp_adapter: None, loop_cfg: LoopConfig::default(),
+            draft_min_prob: 0.0, moe_top_p: 1.0,
             is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new(),
             neutrino2_file: None })
     }
@@ -486,6 +493,8 @@ impl Checkpoint {
             act_quant: ActQuantMode::Auto,
             wsp_adapter: None,
             loop_cfg: LoopConfig::default(),
+            draft_min_prob: 0.0,
+            moe_top_p: 1.0,
             is_rax: true,
             is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
@@ -538,6 +547,22 @@ impl Checkpoint {
 
     pub fn loop_config(&self) -> LoopConfig {
         self.loop_cfg
+    }
+
+    pub fn set_draft_min_prob(&mut self, p: f32) {
+        self.draft_min_prob = p.clamp(0.0, 1.0);
+    }
+
+    pub fn draft_min_prob(&self) -> f32 {
+        self.draft_min_prob
+    }
+
+    pub fn set_moe_top_p(&mut self, p: f32) {
+        self.moe_top_p = p.clamp(0.0, 1.0);
+    }
+
+    pub fn moe_top_p(&self) -> f32 {
+        self.moe_top_p
     }
 
     /// Quantize eligible target-model shared/dense projections at load time into `fmt`

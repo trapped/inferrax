@@ -169,6 +169,8 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     let mut wsp_path: Option<String> = None;
     let mut wsp_scale: f32 = 1.0;
     let mut loop_cfg = LoopConfig::default();
+    let mut draft_min_prob: f32 = 0.0;
+    let mut moe_top_p: f32 = 1.0;
     let mut max_model_len: Option<usize> = None;
     let mut revision: Option<String> = None;
     let mut offline = false;
@@ -273,6 +275,30 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                     .parse::<f32>()
                     .ok()
                     .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
+            }
+            "--loop-entropy-thresh" => {
+                let s = next_val(&mut i)?;
+                loop_cfg.entropy_thresh = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
+            }
+            "--draft-min-prob" => {
+                let s = next_val(&mut i)?;
+                draft_min_prob = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
+            }
+            "--moe-top-p" => {
+                let s = next_val(&mut i)?;
+                moe_top_p = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
             }
             "--max-model-len" => {
@@ -396,6 +422,8 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         model.set_wsp_adapter(Some(std::sync::Arc::new(ad)));
     }
     model.set_loop_config(loop_cfg);
+    model.set_draft_min_prob(draft_min_prob);
+    model.set_moe_top_p(moe_top_p);
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
     if matches!(cmd, "bench-decode" | "bench-batch") {

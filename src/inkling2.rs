@@ -650,6 +650,7 @@ pub(crate) struct Inkling2 {
     loop_bufs: Option<LoopScratch>,
     kv_mode: u32,
     limit: usize,
+    moe_top_p: f32,
     has_mtp: bool,
     mtp_active: bool,
     embed_name: String,
@@ -1090,6 +1091,7 @@ impl Inkling2 {
             loop_bufs,
             kv_mode,
             limit,
+            moe_top_p: c.moe_top_p(),
             has_mtp: c.has_inkling2_mtp(),
             mtp_active: false,
             embed_name,
@@ -2865,6 +2867,7 @@ impl Inkling2 {
             }
 
             let fuse_route_into_moe = all_resident
+                && self.moe_top_p >= 1.0
                 && count <= 16
                 && self.cfg.top_k <= 16
                 && self.cfg.n_experts <= 128
@@ -2883,6 +2886,7 @@ impl Inkling2 {
                         use_sigmoid: 1,
                         has_bias: u32::from(layer.router_bias.is_some()),
                         route_scale: self.cfg.route_scale,
+                        top_p: self.moe_top_p,
                     },
                 );
             }
@@ -3259,47 +3263,78 @@ impl Inkling2 {
                                     self.tape.clear();
                                     let x0 = lb.x_pass2.as_slice::<f32>(h);
                                     let y1 = self.scratch.x_cur.as_slice::<f32>(h);
-                                    let xm = lb.x_mid.as_mut_slice::<f32>(h);
-                                    for j in 0..h {
-                                        let f1 = y1[j] - x0[j];
-                                        lb.f1_cpu[j] = f1;
-                                        let m = x0[j] + alpha * f1;
-                                        lb.x_mid_cpu[j] = m;
-                                        xm[j] = m;
+                                    let ent_thresh = self.infer_loop.entropy_thresh;
+                                    let mut skip_stage1 = false;
+                                    if ent_thresh > 0.0 {
+                                        let mut norm_x0_sq = 0.0f64;
+                                        let mut norm_f1_sq = 0.0f64;
+                                        for j in 0..h {
+                                            let xv = x0[j] as f64;
+                                            let f1 = (y1[j] - x0[j]) as f64;
+                                            norm_x0_sq += xv * xv;
+                                            norm_f1_sq += f1 * f1;
+                                        }
+                                        let rel_dv = (norm_f1_sq.sqrt() / (norm_x0_sq.sqrt() + 1e-6)) as f32;
+                                        if rel_dv < ent_thresh {
+                                            skip_stage1 = true;
+                                        }
                                     }
-                                    if n_blocks_snap > 0 {
-                                        self.tape.copy_buf(
-                                            lb.blocks_snap.as_buf(),
-                                            self.scratch.blocks.as_buf(),
-                                            n_blocks_snap * block_bytes,
-                                        );
+                                    if skip_stage1 {
+                                        let y1_mut = self.scratch.x_cur.as_mut_slice::<f32>(h);
+                                        let x0_ro = lb.x_pass2.as_slice::<f32>(h);
+                                        for j in 0..h {
+                                            y1_mut[j] = x0_ro[j] + alpha * (y1_mut[j] - x0_ro[j]);
+                                        }
+                                        if self.layers[li].is_block_boundary && n_blocks > 0 {
+                                            self.tape.copy_buf(
+                                                self.scratch.x_cur.as_buf(),
+                                                self.scratch.blocks.at((n_blocks - 1) * block_bytes),
+                                                block_bytes,
+                                            );
+                                        }
+                                    } else {
+                                        let xm = lb.x_mid.as_mut_slice::<f32>(h);
+                                        for j in 0..h {
+                                            let f1 = y1[j] - x0[j];
+                                            lb.f1_cpu[j] = f1;
+                                            let m = x0[j] + alpha * f1;
+                                            lb.x_mid_cpu[j] = m;
+                                            xm[j] = m;
+                                        }
+                                        if n_blocks_snap > 0 {
+                                            self.tape.copy_buf(
+                                                lb.blocks_snap.as_buf(),
+                                                self.scratch.blocks.as_buf(),
+                                                n_blocks_snap * block_bytes,
+                                            );
+                                        }
+                                        for sv in p3_start..=p3_end {
+                                            let svc = &self.visits[sv];
+                                            let kv_b = 3 * svc.nk * svc.hd * 4;
+                                            let h_b = 3 * h * 4;
+                                            self.tape.copy_buf(lb.convs_snap[sv][0].as_buf(), svc.convs[0].as_buf(), kv_b);
+                                            self.tape.copy_buf(lb.convs_snap[sv][1].as_buf(), svc.convs[1].as_buf(), kv_b);
+                                            self.tape.copy_buf(lb.convs_snap[sv][2].as_buf(), svc.convs[2].as_buf(), h_b);
+                                            self.tape.copy_buf(lb.convs_snap[sv][3].as_buf(), svc.convs[3].as_buf(), h_b);
+                                        }
+                                        if bank_len > 0 {
+                                            self.tape.rms_norm(
+                                                lb.x_mid.as_buf(),
+                                                None,
+                                                None,
+                                                self.scratch.bank.at((bank_len - 1) * block_bytes),
+                                                1,
+                                                h,
+                                                1e-6,
+                                                0.0,
+                                            );
+                                        }
+                                        n_blocks = n_blocks_snap;
+                                        rk2_stage = 1;
+                                        rk2_reenter_bank = true;
+                                        visit = p3_start;
+                                        continue;
                                     }
-                                    for sv in p3_start..=p3_end {
-                                        let svc = &self.visits[sv];
-                                        let kv_b = 3 * svc.nk * svc.hd * 4;
-                                        let h_b = 3 * h * 4;
-                                        self.tape.copy_buf(lb.convs_snap[sv][0].as_buf(), svc.convs[0].as_buf(), kv_b);
-                                        self.tape.copy_buf(lb.convs_snap[sv][1].as_buf(), svc.convs[1].as_buf(), kv_b);
-                                        self.tape.copy_buf(lb.convs_snap[sv][2].as_buf(), svc.convs[2].as_buf(), h_b);
-                                        self.tape.copy_buf(lb.convs_snap[sv][3].as_buf(), svc.convs[3].as_buf(), h_b);
-                                    }
-                                    if bank_len > 0 {
-                                        self.tape.rms_norm(
-                                            lb.x_mid.as_buf(),
-                                            None,
-                                            None,
-                                            self.scratch.bank.at((bank_len - 1) * block_bytes),
-                                            1,
-                                            h,
-                                            1e-6,
-                                            0.0,
-                                        );
-                                    }
-                                    n_blocks = n_blocks_snap;
-                                    rk2_stage = 1;
-                                    rk2_reenter_bank = true;
-                                    visit = p3_start;
-                                    continue;
                                 }
                             } else if let Some(lb) = &self.loop_bufs {
                                 self.tape.execute(gpu, slabs)?;
@@ -3655,16 +3690,47 @@ impl Inkling2 {
             let mid = lb.logits_mid.as_slice::<f32>(self.cfg.unpadded_vocab);
             let fin = self.scratch.logits.as_mut_slice::<f32>(self.cfg.unpadded_vocab);
             let vlen = self.cfg.vocab.min(self.cfg.unpadded_vocab);
+            let ent_thresh = self.infer_loop.entropy_thresh;
+            let apply_cd = if ent_thresh > 0.0 && vlen > 1 {
+                let mut max_m = f32::NEG_INFINITY;
+                for i in 0..vlen {
+                    let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                    if lm > max_m { max_m = lm; }
+                }
+                let mut z = 0.0f64;
+                let mut z_num = 0.0f64;
+                for i in 0..vlen {
+                    let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                    let dz = (lm - max_m) as f64;
+                    let e = dz.exp();
+                    z += e;
+                    z_num += dz * e;
+                }
+                let h_norm = ((z.ln() - z_num / z.max(1e-30)) / (vlen as f64).ln()) as f32;
+                h_norm >= ent_thresh
+            } else {
+                true
+            };
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = 0u32;
-            for i in 0..vlen {
-                let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
-                let lf = fin[i];
-                let bl = (1.0 + alpha) * lf - alpha * lm;
-                fin[i] = bl;
-                if bl > best_v {
-                    best_v = bl;
-                    best_i = i as u32;
+            if apply_cd {
+                for i in 0..vlen {
+                    let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                    let lf = fin[i];
+                    let bl = (1.0 + alpha) * lf - alpha * lm;
+                    fin[i] = bl;
+                    if bl > best_v {
+                        best_v = bl;
+                        best_i = i as u32;
+                    }
+                }
+            } else {
+                for i in 0..vlen {
+                    let lf = fin[i];
+                    if lf > best_v {
+                        best_v = lf;
+                        best_i = i as u32;
+                    }
                 }
             }
             winners.push(best_i);

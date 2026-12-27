@@ -280,6 +280,22 @@ bool emlx_metal_has_native_nax(void) {
     return native_nax;
 }
 
+uint32_t emlx_metal_gpu_family(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return 0u;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple10]) return 10u;
+        }
+#endif
+        if ([device supportsFamily:MTLGPUFamilyApple9]) return 9u;
+        if ([device supportsFamily:MTLGPUFamilyApple8]) return 8u;
+        if ([device supportsFamily:MTLGPUFamilyApple7]) return 7u;
+        return 0u;
+    }
+}
+
 void *emlx_linear_create(const char *shader_source, char *error, size_t capacity) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

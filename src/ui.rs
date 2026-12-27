@@ -768,6 +768,15 @@ pub fn render_hbar_chart(
 // Cyberpunk Banner & Animated Neural Pulse Spinner
 // ============================================================================
 
+/// Apple Silicon GPU family (10 = M5/NAX, 9 = M4/M3, 8 = M2, 7 = M1, 0 = unknown).
+pub fn metal_gpu_family() -> u32 {
+    unsafe extern "C" {
+        fn emlx_metal_gpu_family() -> u32;
+    }
+    // SAFETY: pure C query of the active MTLDevice GPU family.
+    unsafe { emlx_metal_gpu_family() }
+}
+
 /// Cyberpunk neon-gradient header banner for help, serve, chat, and inspect.
 fn metal_version_badge() -> &'static str {
     unsafe extern "C" {
@@ -776,11 +785,24 @@ fn metal_version_badge() -> &'static str {
     }
     // SAFETY: pure C functions querying macOS Metal availability and Apple10 NAX support.
     let nax = unsafe { emlx_metal_has_native_nax() };
-    match (unsafe { emlx_metal_runtime_version() }, nax) {
-        (410, true) => "METAL 4.1 NAX",
-        (410, false) => "METAL 4.1",
-        (400, true) => "METAL 4.0 NAX",
-        (400, false) => "METAL 4.0",
+    let fam = metal_gpu_family();
+    match (unsafe { emlx_metal_runtime_version() }, nax, fam) {
+        (410, true, 10) => "METAL 4.1 NAX A10",
+        (410, true, _) => "METAL 4.1 NAX",
+        (410, false, 9) => "METAL 4.1 A9",
+        (410, false, 8) => "METAL 4.1 A8",
+        (410, false, 7) => "METAL 4.1 A7",
+        (410, false, _) => "METAL 4.1",
+        (400, true, 10) => "METAL 4.0 NAX A10",
+        (400, true, _) => "METAL 4.0 NAX",
+        (400, false, 9) => "METAL 4.0 A9",
+        (400, false, 8) => "METAL 4.0 A8",
+        (400, false, 7) => "METAL 4.0 A7",
+        (400, false, _) => "METAL 4.0",
+        (_, _, 10) => "METAL 3 A10",
+        (_, _, 9) => "METAL 3 A9",
+        (_, _, 8) => "METAL 3 A8",
+        (_, _, 7) => "METAL 3 A7",
         _ => "METAL 3",
     }
 }

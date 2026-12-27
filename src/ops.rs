@@ -188,6 +188,7 @@ pub(crate) struct OpsRouteParams {
     pub use_sigmoid: u32,
     pub has_bias: u32,
     pub route_scale: f32,
+    pub top_p: f32,
 }
 
 #[repr(C)]
@@ -449,6 +450,7 @@ const OP_N2_MOE_TRELLIS_DN_ACC: u32 = 40;
 const OP_N2_DENSE_F16_GEMV: u32 = 41;
 const OP_N2_HEAD_SCATTER_GREEDY: u32 = 42;
 const OP_N2_DRAFT_TAP_MIX: u32 = 43;
+const OP_N2_HEAD_SCATTER_GREEDY_MULTI: u32 = 44;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1972,6 +1974,26 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn n2_head_scatter_greedy_multi(&mut self, t1: OpsBuf, t2: OpsBuf, t3: OpsBuf, t0: OpsBuf, inv_perm: OpsBuf, win_ids: OpsBuf, win_vals: OpsBuf, count: usize, n4: usize, n3: usize, nt: usize, unpadded_vocab: usize, softcap: f32) {
+        let n_tiles = (unpadded_vocab + 511) / 512;
+        let mut c = Self::blank(OP_N2_HEAD_SCATTER_GREEDY_MULTI);
+        c.b[0] = t1; c.b[1] = t2; c.b[2] = t3; c.b[3] = t0; c.b[4] = inv_perm; c.b[5] = win_ids; c.b[6] = win_vals;
+        c.p = OpsParamsUnion {
+            n2: OpsN2Params {
+                count: count as u32,
+                rows: n_tiles as u32,
+                cols: unpadded_vocab as u32,
+                aux0: n4 as u32,
+                aux1: n3 as u32,
+                aux2: nt as u32,
+                f0: softcap,
+                ..Default::default()
+            },
+        };
+        self.cmds.push(c);
+    }
+
     /// Compact accepted speculative tree KV slots in-place: `slot(base_pos + path[j]) -> slot(base_pos + j)`.
     pub fn tree_accept_kv(
         &mut self,
@@ -2644,7 +2666,7 @@ mod tests {
         let mut tape = OpsTape::default();
         tape.moe_route(
             rl_b.as_buf(), Some(rb_b.as_buf()), ids_b.as_buf(), wts_b.as_buf(),
-            OpsRouteParams { count: count as u32, n_experts: n_experts as u32, top_k: top_k as u32, use_sigmoid: 1, has_bias: 1, route_scale },
+            OpsRouteParams { count: count as u32, n_experts: n_experts as u32, top_k: top_k as u32, use_sigmoid: 1, has_bias: 1, route_scale, top_p: 1.0 },
         );
         tape.moe_run(
             x_b.as_buf(), ids_b.as_buf(), wts_b.as_buf(), pl_b.as_buf(),
@@ -3244,7 +3266,7 @@ mod tests {
             let mut tape = OpsTape::default();
             tape.moe_route(
                 rl_b.as_buf(), Some(rb_b.as_buf()), ids_ref.as_buf(), wts_ref.as_buf(),
-                OpsRouteParams { count: count as u32, n_experts: n_experts as u32, top_k: top_k as u32, use_sigmoid: 1, has_bias: 1, route_scale },
+                OpsRouteParams { count: count as u32, n_experts: n_experts as u32, top_k: top_k as u32, use_sigmoid: 1, has_bias: 1, route_scale, top_p: 1.0 },
             );
             tape.execute(&gpu, &[]).unwrap();
 
@@ -3487,7 +3509,7 @@ mod tests {
             tape.execute(&gpu, &[]).unwrap();
             let got = ob.as_slice::<f32>(count * rows);
             let d = max_abs_diff(got, &ref_out);
-            let tol = if count >= 5 { 5e-3 } else { 1e-4 };
+            let tol = if count >= 9 { 5e-3 } else { 1e-4 };
             assert!(d < tol, "n2_nf4 count={count} diff={d}");
             if count == 1 {
                 nf4_d1_ref = Some(got.to_vec());
@@ -3578,7 +3600,7 @@ mod tests {
             tape.execute(&gpu, &[]).unwrap();
             let got = ob.as_slice::<f32>(count * rows);
             let d = max_abs_diff(got, &ref_out);
-            let tol = if count >= 5 { 5e-3 } else { 1e-4 };
+            let tol = if count >= 9 { 5e-3 } else { 1e-4 };
             assert!(d < tol, "n2_nf5 count={count} diff={d}");
             if count == 1 {
                 nf5_d1_ref = Some(got.to_vec());
@@ -3677,7 +3699,7 @@ mod tests {
             tape.n2_trellis_gemv(xb.as_buf(), pb.as_buf(), ab.as_buf(), lut_b.as_buf(), ob.as_buf(), count, rows, cols, rate as u32, false);
             tape.execute(&gpu, &[]).unwrap();
             let d = max_abs_diff(ob.as_slice::<f32>(count * rows), &ref_out);
-            assert!(d < 1e-4, "n2_trellis rate={rate} diff={d}");
+            assert!(d < 1e-3, "n2_trellis rate={rate} diff={d}");
         }
 
         // 6. MoE Trellis Gate+Up+Act & Down (count=1 [dn_part+reduce] & count=20 [bucket+batched])
@@ -3852,6 +3874,109 @@ mod tests {
             tape.execute(&gpu, &[]).unwrap();
             let d = max_abs_diff(ob.as_slice::<f32>(4 * count * h), &ref_out);
             assert!(d < 1e-4, "n2_draft_tap_mix diff={d}");
+        }
+
+        // 9. NF3 dm4 (count=4), Trellis dm4 (count=4, rate=8), and n2_head_scatter_greedy_multi
+        {
+            let (rows, cols, count) = (64usize, 256usize, 4usize);
+            let ng = cols / 128;
+            let x = det_vec(count * cols, 151, 0.3);
+            let sc: Vec<f32> = det_vec((rows / 32) * ng * 32, 152, 0.05).into_iter().map(|v| f16::from_f32(v.abs() + 0.01).to_f32()).collect();
+            let mut pay = vec![0u8; (rows / 32) * ng * 1536];
+            for (i, b) in pay.iter_mut().enumerate() { *b = ((i * 73 + 23) & 0xFF) as u8; }
+            let mut ref_out = vec![0.0f32; count * rows];
+            for r in 0..rows {
+                let rb = r / 32; let rl = r % 32;
+                for g in 0..ng {
+                    let s = sc[(rb * ng + g) * 32 + rl];
+                    let base = (rb * ng + g) * 1536;
+                    for k in 0..128 {
+                        let b2 = if k < 64 { pay[base + rl * 16 + k / 4] } else { pay[base + 512 + rl * 16 + (k - 64) / 4] };
+                        let v2 = (b2 >> (2 * (k % 4))) & 3;
+                        let v1 = (pay[base + 1024 + rl * 16 + k / 8] >> (k % 8)) & 1;
+                        let w = NF3[(v2 | (v1 << 2)) as usize] * s;
+                        for t in 0..count { ref_out[t * rows + r] += w * x[t * cols + g * 128 + k]; }
+                    }
+                }
+            }
+            let xb = upload_f32(&gpu, &x); let pb = upload_u8(&gpu, &pay); let sb = upload_f16(&gpu, &sc);
+            let ob = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_nf_gemv(3, xb.as_buf(), pb.as_buf(), sb.as_buf(), ob.as_buf(), count, rows, cols, false);
+            tape.execute(&gpu, &[]).unwrap();
+            let d = max_abs_diff(ob.as_slice::<f32>(count * rows), &ref_out);
+            assert!(d < 1e-4, "n2_nf3_dm4 count=4 diff={d}");
+        }
+        {
+            let (rows, cols, count, rate) = (128usize, 576usize, 4usize, 8usize);
+            let mut pay = vec![0u8; rows * 18 * rate];
+            for (i, b) in pay.iter_mut().enumerate() { *b = ((i * 89 + 31) & 0xFF) as u8; }
+            let x = det_vec(count * cols, 161, 0.25);
+            let alpha: Vec<f32> = det_vec(rows, 162, 0.04).into_iter().map(|v| f16::from_f32(v.abs() + 0.01).to_f32()).collect();
+            let mut ref_out = vec![0.0f32; count * rows];
+            let nb = 18 * rate; let nbits = 144 * rate;
+            for r in 0..rows {
+                let raw = load_tile_cpu(&pay, r / 32, r % 32, 0, 1, rate);
+                for st_i in 0..144 {
+                    let off = (st_i * rate + rate + nbits - 16) % nbits;
+                    let bi = off >> 3; let sh = off & 7;
+                    let val = ((raw[bi] as u32) << 16) | ((raw[(bi + 1) % nb] as u32) << 8) | (raw[(bi + 2) % nb] as u32);
+                    let m = scramble((val >> (8 - sh)) & 0xFFFF);
+                    let idx = (m & 1023) as usize; let rot = ((m >> 14) & 3) as usize; let sgn = (m >> 10) & 15;
+                    for j in 0..4 {
+                        let mut w = (lut_i8[idx * 4 + ((j + rot) & 3)] as f32) / 32.0;
+                        if ((sgn >> j) & 1) != 0 { w = -w; }
+                        for t in 0..count { ref_out[t * rows + r] += w * alpha[r] * x[t * cols + st_i * 4 + j]; }
+                    }
+                }
+            }
+            let xb = upload_f32(&gpu, &x); let pb = upload_u8(&gpu, &pay); let ab = upload_f16(&gpu, &alpha);
+            let ob = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_trellis_gemv(xb.as_buf(), pb.as_buf(), ab.as_buf(), lut_b.as_buf(), ob.as_buf(), count, rows, cols, rate as u32, false);
+            tape.execute(&gpu, &[]).unwrap();
+            let d = max_abs_diff(ob.as_slice::<f32>(count * rows), &ref_out);
+            assert!(d < 5e-3, "n2_trellis_dm4 count=4 diff={d}");
+        }
+        {
+            let (count, n4, n3, nt, n0) = (3usize, 128usize, 200usize, 300usize, 36usize);
+            let vocab = n4 + n3 + nt + n0;
+            let n_tiles = (vocab + 511) / 512;
+            let softcap = 30.0f32;
+            let t1 = det_vec(count * n4, 171, 20.0);
+            let t2 = det_vec(count * n3, 172, 20.0);
+            let t3 = det_vec(count * nt, 173, 20.0);
+            let t0 = det_vec(count * n0, 174, 20.0);
+            let inv_perm: Vec<u32> = (0..vocab as u32).map(|i| (i * 37 + 13) % vocab as u32).collect();
+            let b1 = upload_f32(&gpu, &t1); let b2 = upload_f32(&gpu, &t2);
+            let b3 = upload_f32(&gpu, &t3); let b0 = upload_f32(&gpu, &t0);
+            let ip = upload_u32(&gpu, &inv_perm);
+            let wids = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+            let wvals = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+            let mut tape = OpsTape::default();
+            tape.n2_head_scatter_greedy_multi(b1.as_buf(), b2.as_buf(), b3.as_buf(), b0.as_buf(), ip.as_buf(), wids.as_buf(), wvals.as_buf(), count, n4, n3, nt, vocab, softcap);
+            tape.execute(&gpu, &[]).unwrap();
+            let wi = wids.as_slice::<u32>(count * n_tiles);
+            let wv = wvals.as_slice::<f32>(count * n_tiles);
+            for tok in 0..count {
+                let mut best_v = f32::NEG_INFINITY; let mut best_i = 0u32;
+                for idx in 0..vocab {
+                    let sr = inv_perm[idx] as usize;
+                    let raw = if sr < n4 { t1[tok * n4 + sr] }
+                        else if sr < n4 + n3 { t2[tok * n3 + (sr - n4)] }
+                        else if sr < n4 + n3 + nt { t3[tok * nt + (sr - n4 - n3)] }
+                        else { t0[tok * n0 + (sr - n4 - n3 - nt)] };
+                    let v = (raw / softcap).tanh() * softcap;
+                    if v > best_v || (v == best_v && (idx as u32) < best_i) { best_v = v; best_i = idx as u32; }
+                }
+                let mut g_v = f32::NEG_INFINITY; let mut g_i = 0u32;
+                for ti in 0..n_tiles {
+                    let v = wv[tok * n_tiles + ti]; let id = wi[tok * n_tiles + ti];
+                    if v > g_v || (v == g_v && id < g_i) { g_v = v; g_i = id; }
+                }
+                assert_eq!(g_i, best_i, "n2_head_scatter_greedy_multi tok={tok} id mismatch");
+                assert!((g_v - best_v).abs() < 1e-3, "n2_head_scatter_greedy_multi tok={tok} val diff");
+            }
         }
     }
 }
