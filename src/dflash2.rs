@@ -3707,4 +3707,134 @@ mod tests {
         let low5 = [0.05f32, 0.05, 0.05, 0.05, 0.05];
         assert_eq!(choose_optimal_depth(&low5, 1, 1.0, 1.0, &model), 1);
     }
+
+    #[test]
+    fn dflash2_int4_block16_sgm_parity() {
+        let root = std::env::temp_dir().join(format!("inferrax-df2-sgm16-{}", std::process::id()));
+        let target_dir = root.join("target");
+        let draft_dir = root.join("draft");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let (d, inter, nq, nk, hd, vocab, ks, gs, rank, top_k) = (256usize, 256usize, 4usize, 2usize, 64usize, 1024usize, 2usize, 16usize, 64usize, 8usize);
+        let (mask_id, eps, theta) = (100u32, 1e-5f32, 10000.0f32);
+        let vals = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
+            (0..n).map(|i| (((i as u32).wrapping_mul(2654435761) ^ seed) % 2001) as f32 / 1000.0 * amp - amp).collect()
+        };
+        let pos_vals = |n: usize, seed: u32| -> Vec<f32> {
+            (0..n).map(|i| 0.7 + (((i as u32).wrapping_mul(40503) ^ seed) % 100) as f32 * 0.005).collect()
+        };
+
+        let embed_w = vals(vocab * d, 1, 0.2);
+        let head_f32 = vals(vocab * d, 2, 0.15);
+        fs::write(
+            target_dir.join("config.json"),
+            json!({
+                "model_type": "qwen3", "hidden_size": d, "intermediate_size": inter,
+                "num_hidden_layers": 4, "num_attention_heads": nq, "num_key_value_heads": nk,
+                "head_dim": hd, "vocab_size": vocab, "rms_norm_eps": eps
+            }).to_string(),
+        ).unwrap();
+        write_safetensors(
+            &target_dir.join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", &[vocab, d], embed_w.clone()),
+                ("lm_head.weight", &[vocab, d], head_f32),
+            ],
+        );
+
+        let st_d: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("candidate_selector.predecessor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 11, 0.1)),
+            ("candidate_selector.successor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 12, 0.1)),
+            ("candidate_selector.hidden_projection.weight".into(), vec![rank, d], vals(rank * d, 13, 0.1)),
+            ("fc.weight".into(), vec![d, d], vals(d * d, 14, 0.08)),
+            ("hidden_norm.weight".into(), vec![d], pos_vals(d, 15)),
+            ("norm.weight".into(), vec![d], pos_vals(d, 16)),
+            ("layers.0.input_layernorm.weight".into(), vec![d], pos_vals(d, 20)),
+            ("layers.0.post_attention_layernorm.weight".into(), vec![d], pos_vals(d, 21)),
+            ("layers.0.attention_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 22, 0.15)),
+            ("layers.0.attention_conv.kernel_projection.weight".into(), vec![2 * ks * (d / gs), d], vals(2 * ks * (d / gs) * d, 23, 0.05)),
+            ("layers.0.mlp_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 24, 0.15)),
+            ("layers.0.mlp_conv.kernel_projection.weight".into(), vec![2 * ks * (d / gs), d], vals(2 * ks * (d / gs) * d, 25, 0.05)),
+            ("layers.0.self_attn.q_proj.weight".into(), vec![nq * hd, d], vals(nq * hd * d, 26, 0.1)),
+            ("layers.0.self_attn.k_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 27, 0.1)),
+            ("layers.0.self_attn.v_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 28, 0.1)),
+            ("layers.0.self_attn.o_proj.weight".into(), vec![d, nq * hd], vals(d * nq * hd, 29, 0.1)),
+            ("layers.0.self_attn.q_norm.weight".into(), vec![hd], pos_vals(hd, 30)),
+            ("layers.0.self_attn.k_norm.weight".into(), vec![hd], pos_vals(hd, 31)),
+            ("layers.0.mlp.gate_proj.weight".into(), vec![inter, d], vals(inter * d, 32, 0.1)),
+            ("layers.0.mlp.up_proj.weight".into(), vec![inter, d], vals(inter * d, 33, 0.1)),
+            ("layers.0.mlp.down_proj.weight".into(), vec![d, inter], vals(d * inter, 34, 0.1)),
+        ];
+        fs::write(
+            draft_dir.join("config.json"),
+            json!({
+                "hidden_size": d, "intermediate_size": inter, "num_hidden_layers": 1,
+                "num_attention_heads": nq, "num_key_value_heads": nk, "head_dim": hd,
+                "vocab_size": vocab, "block_size": 16, "sliding_window": 128,
+                "is_causal": false, "rms_norm_eps": eps, "rope_theta": theta,
+                "dflash_config": {
+                    "block_size": 16, "target_layer_ids": [2], "mask_token_id": mask_id,
+                    "conv_kernel_size": ks, "conv_group_size": gs,
+                    "selector_rank": rank, "selector_top_k": top_k
+                }
+            }).to_string(),
+        ).unwrap();
+        let refs: Vec<(&str, &[usize], Vec<f32>)> = st_d.iter().map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone())).collect();
+        write_safetensors(&draft_dir.join("model.safetensors"), &refs);
+
+        let mut target = unsafe { Checkpoint::open(&target_dir) }.unwrap();
+        target.set_shared_cache_bytes(32 << 20);
+        let d_bf = unsafe { DFlash2::open_with_format(&draft_dir, &target, QuantFormat::Bf16) }.unwrap();
+        let d_q4 = unsafe { DFlash2::open_with_format(&draft_dir, &target, QuantFormat::Int4Affine) }.unwrap();
+        for &blen in &[8usize, 16usize] {
+            let mut s_bf = d_bf.session().unwrap();
+            let mut s_q4 = d_q4.session().unwrap();
+            let ctx = vec![vals(d, 77, 0.3), vals(d, 78, 0.3)];
+            s_bf.push_context(&ctx).unwrap();
+            s_q4.push_context(&ctx).unwrap();
+            let mut blk = Vec::with_capacity(blen * d);
+            blk.extend_from_slice(&embed_w[5 * d..6 * d]);
+            for _ in 1..blen { blk.extend_from_slice(&embed_w[mask_id as usize * d..(mask_id as usize + 1) * d]); }
+            let drafts = blen - 1;
+            let (mut hb, mut pb) = (vec![0.0f32; drafts * d], vec![0.0f32; drafts * rank]);
+            let (mut hq, mut pq) = (vec![0.0f32; drafts * d], vec![0.0f32; drafts * rank]);
+            let (mut ib, mut vb) = (vec![0u32; drafts * top_k], vec![0.0f32; drafts * top_k]);
+            let (mut iq, mut vq) = (vec![0u32; drafts * top_k], vec![0.0f32; drafts * top_k]);
+            let (mut u0, mut u1) = (false, false);
+            let mut err = [0u8; 4096];
+            let ok0 = unsafe {
+                emlx_dflash2_step(
+                    d_bf.linear_ptr, d_bf.handle.as_ptr(), s_bf.state.as_ptr(),
+                    s_bf.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), blen as u32,
+                    ptr::null(), 0, 0, hb.as_mut_ptr(), pb.as_mut_ptr(),
+                    ib.as_mut_ptr(), vb.as_mut_ptr(), &mut u0, err.as_mut_ptr().cast(), err.len(),
+                )
+            };
+            let ok1 = unsafe {
+                emlx_dflash2_step(
+                    d_q4.linear_ptr, d_q4.handle.as_ptr(), s_q4.state.as_ptr(),
+                    s_q4.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), blen as u32,
+                    ptr::null(), 0, 0, hq.as_mut_ptr(), pq.as_mut_ptr(),
+                    iq.as_mut_ptr(), vq.as_mut_ptr(), &mut u1, err.as_mut_ptr().cast(), err.len(),
+                )
+            };
+            assert!(ok0 && ok1 && !u0 && !u1);
+            let cos = |a: &[f32], b: &[f32]| -> f64 {
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&x, &y) in a.iter().zip(b) {
+                    dot += (x as f64) * (y as f64);
+                    na += (x as f64) * (x as f64);
+                    nb += (y as f64) * (y as f64);
+                }
+                dot / (na.sqrt() * nb.sqrt() + 1e-30)
+            };
+            let hc = cos(&hq, &hb);
+            let pc = cos(&pq, &pb);
+            assert!(hc > 0.99 && pc > 0.99, "blen={blen} Q4 SGM vs BF16 mismatch: h_cos={hc:.5} p_cos={pc:.5}");
+        }
+        drop((d_bf, d_q4, target));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

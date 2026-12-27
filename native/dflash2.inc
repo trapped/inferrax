@@ -427,6 +427,36 @@ static void encode_dflash_gemm_ex(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLCom
         return;
     }
     uint32_t weight_bits = c.weight_bits;
+    if (weight_bits == 4 && inputs >= 5u && inputs <= 16u && (cols % 64u) == 0u &&
+        !linear->has_native_nax && linear->library != nil) {
+        NSString *sgm_name = (inputs <= 8u) ? @"dflash_q4_sgm_8x32" : @"dflash_q4_sgm_16x32";
+        id<MTLComputePipelineState> sgm_pso = nil;
+        @synchronized(linear->quant_psos) {
+            sgm_pso = linear->quant_psos[sgm_name];
+            if (!sgm_pso) {
+                id<MTLFunction> fn = [linear->library newFunctionWithName:sgm_name];
+                if (fn) {
+                    sgm_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+                    if (sgm_pso) linear->quant_psos[sgm_name] = sgm_pso;
+                }
+            }
+        }
+        if (sgm_pso) {
+            size_t sc_off = 0, bi_off = 0;
+            quant_matrix_offsets(weight_bits, w_off, rows, cols, &sc_off, &bi_off);
+            DFlashGemmShape s = {cols, rows, inputs, x_f16};
+            [encoder setComputePipelineState:sgm_pso];
+            [encoder setBuffer:x_buf offset:x_off atIndex:0];
+            [encoder setBuffer:w_buf offset:w_off atIndex:1];
+            [encoder setBuffer:w_buf offset:sc_off atIndex:2];
+            [encoder setBuffer:w_buf offset:bi_off atIndex:3];
+            [encoder setBuffer:y_buf offset:y_off atIndex:4];
+            [encoder setBytes:&s length:sizeof(s) atIndex:5];
+            [encoder dispatchThreadgroups:MTLSizeMake((rows + 31u) / 32u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+    }
     if (inputs > 8u) {
         size_t x_elem = x_f16 ? sizeof(uint16_t) : sizeof(float);
         for (uint32_t done = 0u; done < inputs; done += 8u) {
@@ -544,6 +574,7 @@ static bool encode_dflash_multi(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLCompu
                                   w_offs, y_offs, rows_arr, tscales, n_targets);
     }
     uint32_t weight_bits = df->cfg.weight_bits;
+    if (weight_bits == 4 && inputs >= 5u && !linear->has_native_nax) return false;
     if (n_targets < 2 || n_targets > 12 || !inputs || inputs > 8) return false;
     uint32_t align = (weight_bits == 4) ? 256u : (weight_bits == 8) ? 128u : 4u;
     if (cols % align != 0) return false;
@@ -745,6 +776,40 @@ static void encode_dflash_swiglu(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLComp
         return;
     }
     uint32_t weight_bits = c.weight_bits;
+    if (weight_bits == 4 && inputs >= 5u && inputs <= 16u && (cols % 64u) == 0u &&
+        !linear->has_native_nax && linear->library != nil) {
+        NSString *sgm_name = (inputs <= 8u) ? @"dflash_q4_swiglu_sgm_8x32" : @"dflash_q4_swiglu_sgm_16x32";
+        id<MTLComputePipelineState> sgm_pso = nil;
+        @synchronized(linear->quant_psos) {
+            sgm_pso = linear->quant_psos[sgm_name];
+            if (!sgm_pso) {
+                id<MTLFunction> fn = [linear->library newFunctionWithName:sgm_name];
+                if (fn) {
+                    sgm_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+                    if (sgm_pso) linear->quant_psos[sgm_name] = sgm_pso;
+                }
+            }
+        }
+        if (sgm_pso) {
+            size_t gs_off = 0, gb_off = 0, us_off = 0, ub_off = 0;
+            quant_matrix_offsets(weight_bits, wg_off, rows, cols, &gs_off, &gb_off);
+            quant_matrix_offsets(weight_bits, wu_off, rows, cols, &us_off, &ub_off);
+            DFlashGemmShape s = {cols, rows, inputs, 1u};
+            [encoder setComputePipelineState:sgm_pso];
+            [encoder setBuffer:x_buf offset:x_off atIndex:0];
+            [encoder setBuffer:w_buf offset:wg_off atIndex:1];
+            [encoder setBuffer:w_buf offset:gs_off atIndex:2];
+            [encoder setBuffer:w_buf offset:gb_off atIndex:3];
+            [encoder setBuffer:w_buf offset:wu_off atIndex:4];
+            [encoder setBuffer:w_buf offset:us_off atIndex:5];
+            [encoder setBuffer:w_buf offset:ub_off atIndex:6];
+            [encoder setBuffer:y_buf offset:y_off atIndex:7];
+            [encoder setBytes:&s length:sizeof(s) atIndex:8];
+            [encoder dispatchThreadgroups:MTLSizeMake((rows + 31u) / 32u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+    }
     if (inputs > 8u) {
         size_t elem = (weight_bits == 4 || weight_bits == 8) ? sizeof(uint16_t) : sizeof(float);
         for (uint32_t done = 0u; done < inputs; done += 8u) {
