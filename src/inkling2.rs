@@ -7,7 +7,7 @@
 //! query-dependent sinks, static/dynamic k=4 short convolutions, Block AttentionResidual,
 //! loop message controllers, and prefix-cache snapshots / live cloning.
 
-use crate::checkpoint::{Checkpoint, KvCacheMode};
+use crate::checkpoint::{Checkpoint, KvCacheMode, LoopConfig as InferLoopConfig, LoopMode};
 use crate::dspark::DsparkSession;
 use crate::linear::{Linear, NativeProjection};
 use crate::ops::{
@@ -254,6 +254,7 @@ struct LayerWeights {
     fast_decode_o_proj: bool,
     fast_decode_ctrl: bool,
     fast_decode_router: bool,
+    wsp_o: Option<(OpsBuffer, OpsBuffer, usize, f32)>,
 }
 
 fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize) {
@@ -576,8 +577,77 @@ pub(crate) struct Inkling2PromptSnap {
     bufs: crate::linear::BufferSnapshot,
 }
 
+struct LoopScratch {
+    x_pass1: OpsBuffer,
+    x_pass2: OpsBuffer,
+    x_mid: OpsBuffer,
+    logits_mid: OpsBuffer,
+    blocks_snap: OpsBuffer,
+    convs_snap: Vec<[OpsBuffer; 4]>,
+    f1_cpu: Vec<f32>,
+    x_mid_cpu: Vec<f32>,
+    early_exits: usize,
+    decode_steps: usize,
+}
+
+impl LoopScratch {
+    fn new(
+        gpu: &Linear,
+        cfg: &Inkling2Config,
+        visits: &[VisitCache],
+        mode: LoopMode,
+    ) -> Result<Self, String> {
+        let h = cfg.hidden;
+        let max_blocks = (cfg.num_layers / cfg.layers_per_block + 4).max(8);
+        let convs_snap = if matches!(mode, LoopMode::Rk2) {
+            let mut v = Vec::with_capacity(visits.len());
+            for vc in visits {
+                let kv_b = 3 * vc.nk * vc.hd * 4;
+                let h_b = 3 * h * 4;
+                v.push([
+                    OpsBuffer::new(gpu, kv_b, false)?,
+                    OpsBuffer::new(gpu, kv_b, false)?,
+                    OpsBuffer::new(gpu, h_b, false)?,
+                    OpsBuffer::new(gpu, h_b, false)?,
+                ]);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            x_pass1: OpsBuffer::new(gpu, h * 4, true)?,
+            x_pass2: OpsBuffer::new(gpu, h * 4, true)?,
+            x_mid: OpsBuffer::new(gpu, h * 4, true)?,
+            logits_mid: OpsBuffer::new(gpu, cfg.vocab.max(cfg.unpadded_vocab).max(1) * 4, true)?,
+            blocks_snap: OpsBuffer::new(gpu, max_blocks * h * 4, false)?,
+            convs_snap,
+            f1_cpu: vec![0.0f32; h],
+            x_mid_cpu: vec![0.0f32; h],
+            early_exits: 0,
+            decode_steps: 0,
+        })
+    }
+}
+
+impl Drop for Inkling2 {
+    fn drop(&mut self) {
+        if let Some(lb) = &self.loop_bufs {
+            if self.infer_loop.mode == LoopMode::EarlyExit && lb.decode_steps > 0 {
+                let pct = 100.0 * (lb.early_exits as f64) / (lb.decode_steps as f64);
+                eprintln!(
+                    "inkling2 early-exit stats: {}/{} decode tokens exited before pass-3 FFN ({pct:.1}%)",
+                    lb.early_exits, lb.decode_steps
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct Inkling2 {
     cfg: Inkling2Config,
+    infer_loop: InferLoopConfig,
+    loop_bufs: Option<LoopScratch>,
     kv_mode: u32,
     limit: usize,
     has_mtp: bool,
@@ -921,6 +991,30 @@ impl Inkling2 {
                 Some((_, _, rr, rc)) if rr <= 512 && rc >= 512 && (rc & 15) == 0
             );
 
+            let wsp_o = if let Some(ad) = c.wsp_adapter() {
+                if let Some(la) = ad.for_layer(i, &["attn.wo_ud", "self_attn.o_proj", "o_proj"]) {
+                    let q_dim = nq * hd;
+                    if la.in_dim == q_dim && la.out_dim == cfg.hidden {
+                        Some((
+                            upload_f32_slice(gpu, &la.a)?,
+                            upload_f32_slice(gpu, &la.b)?,
+                            la.rank,
+                            ad.scale,
+                        ))
+                    } else {
+                        eprintln!(
+                            "warning: wsp layer {i} {} shape ({}, {}) != expected ({q_dim}, {}) — skipping",
+                            la.module, la.in_dim, la.out_dim, cfg.hidden
+                        );
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             layers.push(LayerWeights {
                 is_sliding,
                 is_block_boundary,
@@ -961,6 +1055,7 @@ impl Inkling2 {
                 fast_decode_o_proj,
                 fast_decode_ctrl,
                 fast_decode_router,
+                wsp_o,
             });
         }
 
@@ -982,8 +1077,17 @@ impl Inkling2 {
         )?;
         let limit = cfg.max_pos.min(131_072);
 
+        let infer_loop = c.loop_config();
+        let loop_bufs = if infer_loop.mode != LoopMode::Off && cfg.loop_cfg.is_some() {
+            Some(LoopScratch::new(gpu, &cfg, &visits, infer_loop.mode)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg,
+            infer_loop,
+            loop_bufs,
             kv_mode,
             limit,
             has_mtp: c.has_inkling2_mtp(),
@@ -1779,7 +1883,35 @@ impl Inkling2 {
         let mut bank_len = 0usize;
 
         let n_visits = self.cfg.layer_indices.len();
-        for visit in 0..n_visits {
+        let loop_active = count == 1
+            && !verify_mode
+            && !dspark_taps
+            && external_taps.is_none()
+            && self.infer_loop.mode != LoopMode::Off
+            && self.loop_bufs.is_some()
+            && self.cfg.loop_cfg.as_ref().is_some_and(|lc| {
+                lc.num_passes >= 3
+                    && lc.core_end > lc.core_start
+                    && lc.core_start + lc.num_passes * (lc.core_end - lc.core_start) <= n_visits
+            });
+        let (p1_end, p2_end, p3_start, p3_end) = if let Some(lc) = &self.cfg.loop_cfg {
+            let core_len = lc.core_end.saturating_sub(lc.core_start);
+            let p1 = lc.core_start + core_len.saturating_sub(1);
+            let p2 = lc.core_start + (2 * core_len).saturating_sub(1);
+            let p3s = p2 + 1;
+            let p3e = lc.core_start + (lc.num_passes * core_len).saturating_sub(1);
+            (p1, p2, p3s, p3e)
+        } else {
+            (usize::MAX, usize::MAX, usize::MAX, usize::MAX)
+        };
+        let mut skip_pass3_ffn = false;
+        let mut rk2_stage = 0u8;
+        let mut n_blocks_snap = 0usize;
+        let mut loopcd_ready = false;
+        let mut rk2_reenter_bank = false;
+
+        let mut visit = 0usize;
+        while visit < n_visits {
             let li = self.cfg.layer_indices[visit];
             // 1) Looped-core pass transition (`core_start`)
             if let Some(lc) = &self.cfg.loop_cfg {
@@ -1791,6 +1923,15 @@ impl Inkling2 {
                             block_bytes,
                         );
                         prelude_blocks = n_blocks;
+                    } else if rk2_reenter_bank {
+                        // On RK2 corrector pass, `bank[bank_len - 1]` already holds rms_norm(x_mid).
+                        rk2_reenter_bank = false;
+                        self.tape.copy_buf(
+                            self.scratch.prelude_x.as_buf(),
+                            self.scratch.x_cur.as_buf(),
+                            block_bytes,
+                        );
+                        n_blocks = prelude_blocks;
                     } else {
                         // bank = unweighted_rms_norm([blocks[prelude_blocks + 1 .. n_blocks], x_cur])
                         let mut bi = 0usize;
@@ -2580,6 +2721,19 @@ impl Inkling2 {
                     use_nax,
                     fused_attn_xh,
                 );
+                if let Some((a, b, rank, scale)) = &layer.wsp_o {
+                    self.tape.lora_add(
+                        self.scratch.attn_out.as_buf(),
+                        a.as_buf(),
+                        b.as_buf(),
+                        self.scratch.attn_proj_out.as_buf(),
+                        count,
+                        q_dim,
+                        h,
+                        *rank,
+                        *scale,
+                    );
+                }
                 self.tape.short_conv_tree(
                     self.scratch.attn_proj_out.as_buf(),
                     layer.attn_sconv_w.as_buf(),
@@ -2604,6 +2758,20 @@ impl Inkling2 {
                     );
                     n_blocks += 1;
                 }
+            }
+
+            // Optional EarlyExit: skip pass-3 MoE/MLP FFN while keeping KV/attention intact.
+            if skip_pass3_ffn && visit >= p3_start && visit <= p3_end {
+                self.tape.copy_buf(
+                    self.scratch.resid.as_buf(),
+                    self.scratch.x_cur.as_buf(),
+                    block_bytes,
+                );
+                if loop_active && visit == p3_end {
+                    // Nothing extra needed after pass-3 ends on early exit.
+                }
+                visit += 1;
+                continue;
             }
 
             // 8) MLP input Block AttentionResidual + optional mlp MessageController + post_attention_layernorm
@@ -2977,8 +3145,185 @@ impl Inkling2 {
                 }
                 self.tape.execute(gpu, &slabs)?;
                 self.tape.clear();
-                continue;
             }
+
+            // Training-free looping hooks (arXiv:2605.23872) — decode count == 1 only.
+            if loop_active {
+                let slabs = if all_resident { self.cached_resident_slabs.as_slice() } else { &[] };
+                match self.infer_loop.mode {
+                    LoopMode::EarlyExit => {
+                        if visit == p1_end {
+                            if let Some(lb) = &self.loop_bufs {
+                                self.tape.copy_buf(self.scratch.x_cur.as_buf(), lb.x_pass1.as_buf(), block_bytes);
+                            }
+                        } else if visit == p2_end {
+                            if let Some(lb) = &mut self.loop_bufs {
+                                self.tape.copy_buf(self.scratch.x_cur.as_buf(), lb.x_pass2.as_buf(), block_bytes);
+                                self.tape.execute(gpu, slabs)?;
+                                self.tape.clear();
+                                let p1 = lb.x_pass1.as_slice::<f32>(h);
+                                let p2 = lb.x_pass2.as_slice::<f32>(h);
+                                let mut diff_sq = 0.0f64;
+                                let mut p2_sq = 0.0f64;
+                                for j in 0..h {
+                                    let d = (p2[j] - p1[j]) as f64;
+                                    diff_sq += d * d;
+                                    p2_sq += (p2[j] as f64) * (p2[j] as f64);
+                                }
+                                let rel = (diff_sq.sqrt() / p2_sq.sqrt().max(1e-6)) as f32;
+                                lb.decode_steps += 1;
+                                if rel < self.infer_loop.exit_thresh {
+                                    skip_pass3_ffn = true;
+                                    lb.early_exits += 1;
+                                }
+                            }
+                        }
+                    }
+                    LoopMode::LoopCd => {
+                        if visit == p2_end && matches!(mode, ChunkMode::EmitLast { .. }) {
+                            if let Some(lb) = &self.loop_bufs {
+                                self.tape.attn_residual_norm(
+                                    self.scratch.blocks.as_buf(),
+                                    Some(self.scratch.x_cur.as_buf()),
+                                    self.final_res_q.as_buf(),
+                                    &[self.scratch.x_norm[0].as_buf()],
+                                    Some(&[self.final_norm.as_buf()]),
+                                    1, h, n_blocks,
+                                    self.cfg.attn_res_norm_values, false, 1e-6, eps,
+                                );
+                                self.tape.project(
+                                    self.lm_head,
+                                    self.scratch.x_norm[0].as_buf(),
+                                    OpsBuf::NULL,
+                                    OpsBuf::NULL,
+                                    lb.logits_mid.as_buf(),
+                                    1,
+                                    false,
+                                );
+                                loopcd_ready = true;
+                            }
+                        }
+                    }
+                    LoopMode::Euler => {
+                        if visit == p2_end {
+                            if let Some(lb) = &self.loop_bufs {
+                                self.tape.copy_buf(self.scratch.x_cur.as_buf(), lb.x_pass2.as_buf(), block_bytes);
+                            }
+                        } else if visit == p3_end {
+                            if let Some(lb) = &self.loop_bufs {
+                                let alpha = self.infer_loop.alpha;
+                                self.tape.execute(gpu, slabs)?;
+                                self.tape.clear();
+                                let x0 = lb.x_pass2.as_slice::<f32>(h);
+                                let y1 = self.scratch.x_cur.as_mut_slice::<f32>(h);
+                                for j in 0..h {
+                                    y1[j] = x0[j] + alpha * (y1[j] - x0[j]);
+                                }
+                                if self.layers[li].is_block_boundary && n_blocks > 0 {
+                                    self.tape.copy_buf(
+                                        self.scratch.x_cur.as_buf(),
+                                        self.scratch.blocks.at((n_blocks - 1) * block_bytes),
+                                        block_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    LoopMode::Rk2 => {
+                        if visit == p2_end {
+                            if let Some(lb) = &self.loop_bufs {
+                                self.tape.copy_buf(self.scratch.x_cur.as_buf(), lb.x_pass2.as_buf(), block_bytes);
+                                n_blocks_snap = n_blocks;
+                                if n_blocks > 0 {
+                                    self.tape.copy_buf(
+                                        self.scratch.blocks.as_buf(),
+                                        lb.blocks_snap.as_buf(),
+                                        n_blocks * block_bytes,
+                                    );
+                                }
+                                for sv in p3_start..=p3_end {
+                                    let svc = &self.visits[sv];
+                                    let kv_b = 3 * svc.nk * svc.hd * 4;
+                                    let h_b = 3 * h * 4;
+                                    self.tape.copy_buf(svc.convs[0].as_buf(), lb.convs_snap[sv][0].as_buf(), kv_b);
+                                    self.tape.copy_buf(svc.convs[1].as_buf(), lb.convs_snap[sv][1].as_buf(), kv_b);
+                                    self.tape.copy_buf(svc.convs[2].as_buf(), lb.convs_snap[sv][2].as_buf(), h_b);
+                                    self.tape.copy_buf(svc.convs[3].as_buf(), lb.convs_snap[sv][3].as_buf(), h_b);
+                                }
+                            }
+                        } else if visit == p3_end {
+                            let alpha = self.infer_loop.alpha;
+                            if rk2_stage == 0 {
+                                if let Some(lb) = &mut self.loop_bufs {
+                                    self.tape.execute(gpu, slabs)?;
+                                    self.tape.clear();
+                                    let x0 = lb.x_pass2.as_slice::<f32>(h);
+                                    let y1 = self.scratch.x_cur.as_slice::<f32>(h);
+                                    let xm = lb.x_mid.as_mut_slice::<f32>(h);
+                                    for j in 0..h {
+                                        let f1 = y1[j] - x0[j];
+                                        lb.f1_cpu[j] = f1;
+                                        let m = x0[j] + alpha * f1;
+                                        lb.x_mid_cpu[j] = m;
+                                        xm[j] = m;
+                                    }
+                                    if n_blocks_snap > 0 {
+                                        self.tape.copy_buf(
+                                            lb.blocks_snap.as_buf(),
+                                            self.scratch.blocks.as_buf(),
+                                            n_blocks_snap * block_bytes,
+                                        );
+                                    }
+                                    for sv in p3_start..=p3_end {
+                                        let svc = &self.visits[sv];
+                                        let kv_b = 3 * svc.nk * svc.hd * 4;
+                                        let h_b = 3 * h * 4;
+                                        self.tape.copy_buf(lb.convs_snap[sv][0].as_buf(), svc.convs[0].as_buf(), kv_b);
+                                        self.tape.copy_buf(lb.convs_snap[sv][1].as_buf(), svc.convs[1].as_buf(), kv_b);
+                                        self.tape.copy_buf(lb.convs_snap[sv][2].as_buf(), svc.convs[2].as_buf(), h_b);
+                                        self.tape.copy_buf(lb.convs_snap[sv][3].as_buf(), svc.convs[3].as_buf(), h_b);
+                                    }
+                                    if bank_len > 0 {
+                                        self.tape.rms_norm(
+                                            lb.x_mid.as_buf(),
+                                            None,
+                                            None,
+                                            self.scratch.bank.at((bank_len - 1) * block_bytes),
+                                            1,
+                                            h,
+                                            1e-6,
+                                            0.0,
+                                        );
+                                    }
+                                    n_blocks = n_blocks_snap;
+                                    rk2_stage = 1;
+                                    rk2_reenter_bank = true;
+                                    visit = p3_start;
+                                    continue;
+                                }
+                            } else if let Some(lb) = &self.loop_bufs {
+                                self.tape.execute(gpu, slabs)?;
+                                self.tape.clear();
+                                let x0 = lb.x_pass2.as_slice::<f32>(h);
+                                let y2 = self.scratch.x_cur.as_mut_slice::<f32>(h);
+                                for j in 0..h {
+                                    let f2 = y2[j] - lb.x_mid_cpu[j];
+                                    y2[j] = x0[j] + 0.5 * alpha * (lb.f1_cpu[j] + f2);
+                                }
+                                if self.layers[li].is_block_boundary && n_blocks > 0 {
+                                    self.tape.copy_buf(
+                                        self.scratch.x_cur.as_buf(),
+                                        self.scratch.blocks.at((n_blocks - 1) * block_bytes),
+                                        block_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    LoopMode::Off => {}
+                }
+            }
+            visit += 1;
         }
 
         let n_tiles = (self.cfg.unpadded_vocab + 511) / 512;
@@ -3051,7 +3396,7 @@ impl Inkling2 {
                 }
                 ChunkMode::EmitLast { need_logits } => {
                     let last_normed = final_all.at((count - 1) * h * 4);
-                    if need_logits {
+                    if need_logits || loopcd_ready {
                         self.tape.project(
                             self.lm_head,
                             last_normed,
@@ -3197,7 +3542,7 @@ impl Inkling2 {
                             1, h, eps, 0.0,
                         );
                     }
-                    if need_logits {
+                    if need_logits || loopcd_ready {
                         self.tape.project(
                             self.lm_head,
                             self.scratch.x_norm[0].as_buf(),
@@ -3303,20 +3648,42 @@ impl Inkling2 {
         let wids = self.scratch.win_ids.as_slice::<u32>(n_rows * n_tiles);
         let wvals = self.scratch.win_vals.as_slice::<f32>(n_rows * n_tiles);
         let mut winners = Vec::with_capacity(n_rows);
-        for row in 0..n_rows {
+        if loopcd_ready {
+            let alpha = self.infer_loop.alpha;
+            let cap = self.cfg.final_logit_softcap;
+            let lb = self.loop_bufs.as_ref().unwrap();
+            let mid = lb.logits_mid.as_slice::<f32>(self.cfg.unpadded_vocab);
+            let fin = self.scratch.logits.as_mut_slice::<f32>(self.cfg.unpadded_vocab);
+            let vlen = self.cfg.vocab.min(self.cfg.unpadded_vocab);
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = 0u32;
-            let r_off = row * n_tiles;
-            for (&id, &v) in wids[r_off..r_off + n_tiles]
-                .iter()
-                .zip(wvals[r_off..r_off + n_tiles].iter())
-            {
-                if v > best_v || (v == best_v && id < best_i) {
-                    best_v = v;
-                    best_i = id;
+            for i in 0..vlen {
+                let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                let lf = fin[i];
+                let bl = (1.0 + alpha) * lf - alpha * lm;
+                fin[i] = bl;
+                if bl > best_v {
+                    best_v = bl;
+                    best_i = i as u32;
                 }
             }
             winners.push(best_i);
+        } else {
+            for row in 0..n_rows {
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = 0u32;
+                let r_off = row * n_tiles;
+                for (&id, &v) in wids[r_off..r_off + n_tiles]
+                    .iter()
+                    .zip(wvals[r_off..r_off + n_tiles].iter())
+                {
+                    if v > best_v || (v == best_v && id < best_i) {
+                        best_v = v;
+                        best_i = id;
+                    }
+                }
+                winners.push(best_i);
+            }
         }
         let logits = if matches!(mode, ChunkMode::EmitLast { need_logits: true }) {
             self.scratch.logits.as_slice::<f32>(self.cfg.unpadded_vocab).to_vec()

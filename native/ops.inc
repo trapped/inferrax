@@ -243,6 +243,7 @@ enum {
     OpsOpTreeAcceptKv     = 30,
     OpsOpConvHistRestoreBatch = 31,
     OpsOpTreeAcceptKvBatch    = 32,
+    OpsOpLoraAdd              = 33,
 };
 
 typedef struct {
@@ -417,6 +418,7 @@ typedef struct {
     id<MTLComputePipelineState> attn_split_batch_q3;
     id<MTLComputePipelineState> attn_split_reduce;
     id<MTLComputePipelineState> tree_accept_kv;
+    id<MTLComputePipelineState> lora_add;
     id<MTLComputePipelineState> moe_route;
     id<MTLComputePipelineState> moe_route_128;
     id<MTLComputePipelineState> moe_gate_up_act;
@@ -536,7 +538,8 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_conv_hist", @"ops_conv_hist_restore_batch", @"ops_tree_accept_kv_batch", @"ops_affine4_batch_head", @"ops_f32_to_f16",
         @"ops_dspark_rnn_step", @"ops_dspark_fold_argmax", @"ops_argmax_reduce_to_tok",
         @"ops_f32_to_half_sum",
-        @"prefill_f32_to_half_sum", @"prefill_dense_gemm"
+        @"prefill_f32_to_half_sum", @"prefill_dense_gemm",
+        @"ops_lora_add"
     };
     id<MTLComputePipelineState> __strong *dsts[] = {
         &st->copy_f32, &st->copy_u8,
@@ -564,7 +567,8 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->conv_hist, &st->conv_hist_restore_batch, &st->tree_accept_kv_batch, &st->affine4_batch_head, &st->f32_to_f16,
         &st->dspark_rnn_step, &st->dspark_fold_argmax, &st->argmax_reduce_to_tok,
         &st->ops_f32_to_half_sum,
-        &st->f32_to_half_sum, &st->prefill_dense_gemm
+        &st->f32_to_half_sum, &st->prefill_dense_gemm,
+        &st->lora_add
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -1362,6 +1366,9 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpAddResid:
             HZ_IN(0); HZ_OUT(0); HZ_IN(1);
+            break;
+        case OpsOpLoraAdd:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_OUT(3);
             break;
         case OpsOpConvHist:
             if (c->p.conv_hist.mode == 0u) {
@@ -3483,6 +3490,21 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     [enc dispatchThreadgroups:MTLSizeMake(max_nk, n_layers, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    break;
+                }
+                case OpsOpLoraAdd: {
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> ab = ops_buf(c->b[1]);
+                    id<MTLBuffer> bb = ops_buf(c->b[2]);
+                    id<MTLBuffer> ob = ops_buf(c->b[3]);
+                    [enc setComputePipelineState:st->lora_add];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ab offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:bb offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:ob offset:c->b[3].off atIndex:3];
+                    [enc setBytes:&c->p.norm length:sizeof(c->p.norm) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, c->p.norm.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     break;
                 }
                 default:

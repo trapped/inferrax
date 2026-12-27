@@ -2,7 +2,8 @@
 //! Model execution stays in the library.
 
 use inferrax::{
-    ActQuantMode, Checkpoint, DFlash2, KvCacheMode, QuantFormat, Server, greedy_token,
+    ActQuantMode, Checkpoint, DFlash2, KvCacheMode, LoopConfig, LoopMode, QuantFormat, Server,
+    greedy_token, wsp::WspAdapter,
     cli::{ChatArgs, ServeArgs, parse_byte_size, parse_token_count},
     harness::{
         HarnessLaunchContext, forward_signal_to_active_child, preflight_executable,
@@ -165,6 +166,9 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
     let mut kv_cache: Option<KvCacheMode> = None;
+    let mut wsp_path: Option<String> = None;
+    let mut wsp_scale: f32 = 1.0;
+    let mut loop_cfg = LoopConfig::default();
     let mut max_model_len: Option<usize> = None;
     let mut revision: Option<String> = None;
     let mut offline = false;
@@ -227,6 +231,49 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                     return Err(format!("duplicate {flag}"));
                 }
                 kv_cache = Some(KvCacheMode::parse(next_val(&mut i)?)?);
+            }
+            "--wsp-adapter" => {
+                wsp_path = Some(next_val(&mut i)?.to_owned());
+            }
+            "--wsp-scale" => {
+                let s = next_val(&mut i)?;
+                wsp_scale = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
+            }
+            "--loop-mode" => {
+                loop_cfg.mode = LoopMode::parse(next_val(&mut i)?)?;
+            }
+            "--loop-alpha" => {
+                let s = next_val(&mut i)?;
+                loop_cfg.alpha = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
+            }
+            "--loop-layers" => {
+                let s = next_val(&mut i)?;
+                let (a, b) = s
+                    .split_once("..")
+                    .ok_or_else(|| format!("invalid {flag} value: {s} (expected START..END)"))?;
+                let start_l = a.parse::<usize>().map_err(|_| format!("invalid {flag} start: {a}"))?;
+                let end_l = b.parse::<usize>().map_err(|_| format!("invalid {flag} end: {b}"))?;
+                if end_l <= start_l {
+                    return Err(format!("{flag} requires END > START (got {s})"));
+                }
+                loop_cfg.core_start = start_l;
+                loop_cfg.core_end = end_l;
+            }
+            "--loop-exit-thresh" => {
+                let s = next_val(&mut i)?;
+                loop_cfg.exit_thresh = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("invalid {flag} value: {s}"))?;
             }
             "--max-model-len" => {
                 if max_model_len.is_some() {
@@ -338,6 +385,17 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     if let Some(kv) = kv_cache {
         model.set_kv_cache(kv);
     }
+    if let Some(wp) = wsp_path.as_deref() {
+        let ad = WspAdapter::load(Path::new(wp), wsp_scale)?;
+        eprintln!(
+            "[wsp] loaded {} ({} active layer adapters, scale={})",
+            ad.path.display(),
+            ad.layers.len(),
+            ad.scale
+        );
+        model.set_wsp_adapter(Some(std::sync::Arc::new(ad)));
+    }
+    model.set_loop_config(loop_cfg);
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
     if matches!(cmd, "bench-decode" | "bench-batch") {

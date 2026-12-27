@@ -85,6 +85,66 @@ impl KvCacheMode {
     }
 }
 
+/// Training-free inference-time looping strategy (arXiv:2605.23872).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LoopMode {
+    #[default]
+    Off,
+    Euler,
+    Rk2,
+    LoopCd,
+    EarlyExit,
+}
+
+impl LoopMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Euler => "euler",
+            Self::Rk2 => "rk2",
+            Self::LoopCd => "loopcd",
+            Self::EarlyExit => "early-exit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "euler" => Ok(Self::Euler),
+            "rk2" | "heun" => Ok(Self::Rk2),
+            "loopcd" | "loop-cd" | "cd" => Ok(Self::LoopCd),
+            "early-exit" | "early_exit" | "exit" => Ok(Self::EarlyExit),
+            _ => Err(format!(
+                "invalid --loop-mode value: {s} (expected off, euler, rk2, loopcd, or early-exit)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LoopConfig {
+    pub mode: LoopMode,
+    /// ODE step/damping for `Euler`/`Rk2`, or contrastive beta for `LoopCd`.
+    pub alpha: f32,
+    /// Contiguous mid-stack layer range `[core_start..core_end)` for non-looped models (Qwen4).
+    pub core_start: usize,
+    pub core_end: usize,
+    /// Relative hidden-state delta threshold for Inkling-2-Mini `EarlyExit`.
+    pub exit_thresh: f32,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            mode: LoopMode::Off,
+            alpha: 0.5,
+            core_start: 12,
+            core_end: 24,
+            exit_thresh: 0.10,
+        }
+    }
+}
+
 /// The files in a checkpoint directory must remain unchanged while it is open.
 pub struct Checkpoint {
     dir: PathBuf,
@@ -105,6 +165,8 @@ pub struct Checkpoint {
     target_quant: Option<QuantFormat>,
     quant_lm_head: bool,
     act_quant: ActQuantMode,
+    wsp_adapter: Option<std::sync::Arc<crate::wsp::WspAdapter>>,
+    loop_cfg: LoopConfig,
     entries: Vec<Entry>,
     entry_index: HashMap<String, usize>,
     entry_names: Vec<String>,
@@ -302,6 +364,7 @@ impl Checkpoint {
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
+            wsp_adapter: None, loop_cfg: LoopConfig::default(),
             is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new() })
     }
 
@@ -394,6 +457,8 @@ impl Checkpoint {
             target_quant: None,
             quant_lm_head: false,
             act_quant: ActQuantMode::Auto,
+            wsp_adapter: None,
+            loop_cfg: LoopConfig::default(),
             is_rax: true,
             is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
@@ -422,6 +487,22 @@ impl Checkpoint {
     }
 
     pub fn kv_fp16(&self) -> bool { self.kv_cache != KvCacheMode::Fp32 }
+
+    pub fn set_wsp_adapter(&mut self, adapter: Option<std::sync::Arc<crate::wsp::WspAdapter>>) {
+        self.wsp_adapter = adapter;
+    }
+
+    pub fn wsp_adapter(&self) -> Option<&crate::wsp::WspAdapter> {
+        self.wsp_adapter.as_deref()
+    }
+
+    pub fn set_loop_config(&mut self, cfg: LoopConfig) {
+        self.loop_cfg = cfg;
+    }
+
+    pub fn loop_config(&self) -> LoopConfig {
+        self.loop_cfg
+    }
 
     /// Quantize eligible target-model shared/dense projections at load time into `fmt`
     /// (e.g. `QuantFormat::NvFp4`, `MxFp4`, `Int8Row`, `Int4Row`). `None` uses on-disk format.

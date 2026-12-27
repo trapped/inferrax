@@ -5,14 +5,293 @@ mod math;
 mod mtp;
 mod prefill;
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, LoopConfig, LoopMode};
 use crate::linear::NativeProjection;
 use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
 use crate::qwen::{self, dim};
 use crate::vision::PromptMultimodal;
 use math::{NGrams, STREAMS, ShortConv, gate, inject, mix, norm};
 use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
+
+fn dump_wsp_path() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var("INFERRAX_DUMP_WSP_ACTS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+fn dump_wsp_layers() -> &'static [usize] {
+    static LAYERS: OnceLock<Vec<usize>> = OnceLock::new();
+    LAYERS.get_or_init(|| {
+        if let Ok(csv) = std::env::var("INFERRAX_DUMP_WSP_LAYERS") {
+            let parsed: Vec<usize> = csv
+                .split(',')
+                .filter_map(|s| s.trim().parse::<usize>().ok())
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        vec![16, 20, 24, 28, 32]
+    })
+}
+
+fn load_wsp_resid(c: &Checkpoint, count: usize) -> (Vec<Option<crate::wsp::WspLayerAdapter>>, f32) {
+    let mut out = vec![None; count];
+    let Some(ad) = c.wsp_adapter() else {
+        return (out, 1.0);
+    };
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(la) = ad.for_layer(i, &["resid", "self_attn.o_proj", "o_proj", "attn.wo_ud"]) {
+            *slot = Some(la.clone());
+        }
+    }
+    (out, ad.scale)
+}
+
+fn mean_streams(s: &[f32], width: usize) -> Vec<f32> {
+    let mut m = vec![0.0f32; width];
+    let inv = 1.0 / (STREAMS as f32);
+    for st in 0..STREAMS {
+        let base = st * width;
+        for j in 0..width {
+            m[j] += s[base + j] * inv;
+        }
+    }
+    m
+}
+
+fn apply_wsp_resid(la: &crate::wsp::WspLayerAdapter, scale: f32, width: usize, stream: &mut [f32]) {
+    if la.in_dim == width && la.out_dim == width {
+        let xm = mean_streams(stream, width);
+        let mut hr = [0.0f32; 16];
+        for r in 0..la.rank {
+            let ar = &la.a[r * width..(r + 1) * width];
+            let mut acc = 0.0f32;
+            for k in 0..width {
+                acc += ar[k] * xm[k];
+            }
+            hr[r] = acc * scale;
+        }
+        for o in 0..width {
+            let bo = &la.b[o * la.rank..(o + 1) * la.rank];
+            let mut d = 0.0f32;
+            for r in 0..la.rank {
+                d += bo[r] * hr[r];
+            }
+            for st in 0..STREAMS {
+                stream[st * width + o] += d;
+            }
+        }
+    } else if la.in_dim == STREAMS * width && la.out_dim == STREAMS * width {
+        let dim_full = STREAMS * width;
+        let mut hr = [0.0f32; 16];
+        for r in 0..la.rank {
+            let ar = &la.a[r * dim_full..(r + 1) * dim_full];
+            let mut acc = 0.0f32;
+            for k in 0..dim_full {
+                acc += ar[k] * stream[k];
+            }
+            hr[r] = acc * scale;
+        }
+        for o in 0..dim_full {
+            let bo = &la.b[o * la.rank..(o + 1) * la.rank];
+            let mut d = 0.0f32;
+            for r in 0..la.rank {
+                d += bo[r] * hr[r];
+            }
+            stream[o] += d;
+        }
+    }
+}
+
+fn append_wsp_dump(path: &Path, pos: usize, layer_idx: usize, x_in: &[f32], x_out: &[f32]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let width = x_in.len();
+    let mut buf = Vec::with_capacity(12 + width * 8);
+    buf.extend_from_slice(&(pos as u32).to_le_bytes());
+    buf.extend_from_slice(&(layer_idx as u32).to_le_bytes());
+    buf.extend_from_slice(&(width as u32).to_le_bytes());
+    for &v in x_in {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for (&o, &i) in x_out.iter().zip(x_in.iter()) {
+        buf.extend_from_slice(&(o - i).to_le_bytes());
+    }
+    let _ = f.write_all(&buf);
+}
+
+struct RangeSnap {
+    pos: usize,
+    rope_delta: i32,
+    delta_bufs: Option<crate::linear::BufferSnapshot>,
+    qk_slots: Vec<u32>,
+    ple_bufs: Option<crate::linear::BufferSnapshot>,
+    ple_meta: Vec<(NGrams, ShortConv, u32)>,
+}
+
+fn snapshot_range(gpu: &crate::linear::Linear, layers: &mut [Layer], pos: usize, rope_delta: i32) -> Option<RangeSnap> {
+    let mut delta_ptrs = Vec::new();
+    let mut qk_slots = Vec::with_capacity(layers.len());
+    for l in layers.iter_mut() {
+        let st = l.block.resident_state()?;
+        qk_slots.push(st.qk_slot());
+        if st.shape_val().conv != 0 {
+            let p = st.memory_ptr();
+            if p.is_null() {
+                return None;
+            }
+            delta_ptrs.push(p);
+        }
+    }
+    let delta_bufs = if delta_ptrs.is_empty() {
+        None
+    } else {
+        Some(gpu.clone_buffers(&delta_ptrs)?)
+    };
+    let mut ple_ptrs = Vec::new();
+    let mut ple_meta = Vec::new();
+    for l in layers.iter() {
+        if let Some(p) = &l.ple {
+            ple_meta.push((p.ngrams.clone(), p.conv.clone(), p.gpu_pos));
+            let rp = p.gpu_state.ring_ptr();
+            if !rp.is_null() {
+                ple_ptrs.push(rp);
+            }
+        }
+    }
+    let ple_bufs = if ple_ptrs.is_empty() {
+        None
+    } else {
+        Some(gpu.clone_buffers(&ple_ptrs)?)
+    };
+    Some(RangeSnap { pos, rope_delta, delta_bufs, qk_slots, ple_bufs, ple_meta })
+}
+
+fn restore_range(gpu: &crate::linear::Linear, layers: &mut [Layer], snap: &RangeSnap) -> bool {
+    if snap.qk_slots.len() != layers.len() {
+        return false;
+    }
+    if let Some(db) = &snap.delta_bufs {
+        let mut delta_ptrs = Vec::new();
+        for l in layers.iter_mut() {
+            let Some(st) = l.block.resident_state() else { return false };
+            if st.shape_val().conv != 0 {
+                delta_ptrs.push(st.memory_ptr());
+            }
+        }
+        if !gpu.restore_buffers(db, &delta_ptrs) {
+            return false;
+        }
+    }
+    if let Some(pb) = &snap.ple_bufs {
+        let mut ple_ptrs = Vec::new();
+        for l in layers.iter() {
+            if let Some(p) = &l.ple {
+                let rp = p.gpu_state.ring_ptr();
+                if !rp.is_null() {
+                    ple_ptrs.push(rp);
+                }
+            }
+        }
+        if !gpu.restore_buffers(pb, &ple_ptrs) {
+            return false;
+        }
+    }
+    for (l, &qk) in layers.iter_mut().zip(&snap.qk_slots) {
+        let Some(st) = l.block.resident_state() else { return false };
+        st.restore_prompt_meta(snap.pos, qk);
+        st.set_rope_delta(snap.rope_delta);
+    }
+    let mut ple_i = 0;
+    for l in layers.iter_mut() {
+        if let Some(p) = &mut l.ple {
+            if let Some((ng, cv, gp)) = snap.ple_meta.get(ple_i) {
+                p.ngrams = ng.clone();
+                p.conv = cv.clone();
+                p.gpu_pos = *gp;
+            }
+            ple_i += 1;
+        }
+    }
+    true
+}
+
+fn run_single_layer_range(
+    c: &Checkpoint,
+    state: &mut Qwen4,
+    cs: usize,
+    ce: usize,
+    token: u32,
+    start: usize,
+    x_in: Vec<f32>,
+    eps: f32,
+) -> Result<Vec<f32>, String> {
+    let mut x = x_in;
+    let mut i = cs;
+    let tok_slice = std::slice::from_ref(&token);
+    while i < ce {
+        let end = ce.min(i + State::MAX_DEPTH);
+        let can_routed = c.supports_resident_projections() && state.layers[i].block.mlp.is_routed();
+        if can_routed {
+            let mut seq = [(&mut state.layers[i..end], tok_slice)];
+            let xs = [x.as_slice()];
+            match routed_span(c, &mut seq, &xs, start, eps, i, &[], None, None, None)? {
+                (0, _, _, _) => {}
+                (advanced, mut batch, _, _) => {
+                    let mut row = batch.pop().ok_or("rk2 corrector: missing routed output")?;
+                    if let Some(err) = row.failure {
+                        return Err(format!("rk2 corrector at layer {i}: {err}"));
+                    }
+                    x = if row.complete {
+                        row.residual
+                    } else {
+                        let mlp = &state.layers[i + advanced - 1].block.mlp;
+                        let out = mlp.selected(c, &[&row])?.pop().ok_or("rk2 corrector: missing expert")?;
+                        if row.selection.is_some() {
+                            math::inject_scaled(&mut row.residual, &out, &row.inject)?;
+                        } else {
+                            inject(&mut row.residual, &out, &row.inject)?;
+                        }
+                        row.residual
+                    };
+                    i += advanced;
+                    continue;
+                }
+            }
+        }
+        // Fallback single-layer path
+        let base = state.layers[i].block.base.clone();
+        if let Some(ple) = &mut state.layers[i].ple {
+            let ple_base = format!("{base}.ple");
+            let emb = ple.embedding(c, token)?;
+            let [k, v] = c.linears([format!("{ple_base}.key_proj"), format!("{ple_base}.value_proj")], &emb)?;
+            ple.inject(c, &ple_base, &mut x, &k, &v, eps)?;
+        }
+        let (attn_x, attn_logits) = mixer(c, &format!("{base}.attn_hyper_connection"), &x, eps, true)?;
+        let y = state.layers[i].block.attend_span(c, &[attn_x.as_slice()], start, 1.0)?
+            .pop().ok_or("rk2 corrector: missing attn output")?;
+        inject(&mut x, &y, attn_logits.as_deref().ok_or("rk2 corrector: missing attn logits")?)?;
+        let (mlp_x, mlp_logits) = mixer(c, &format!("{base}.mlp_hyper_connection"), &x, eps, true)?;
+        let my = state.layers[i].block.mlp.forward(c, &mlp_x)?;
+        inject(&mut x, &my, mlp_logits.as_deref().ok_or("rk2 corrector: missing mlp logits")?)?;
+        i += 1;
+    }
+    Ok(x)
+}
 
 pub(crate) struct BatchOut {
     pub hidden: Vec<Vec<f32>>,
@@ -52,6 +331,10 @@ pub(crate) struct Qwen4 {
     eps: f32,
     limit: usize,
     rope_delta: i32,
+    wsp_resid: Vec<Option<crate::wsp::WspLayerAdapter>>,
+    wsp_scale: f32,
+    infer_loop: LoopConfig,
+    pub(crate) loopcd_mid_hidden: Option<Vec<f32>>,
 }
 
 struct LayerMeta {
@@ -170,6 +453,8 @@ impl Qwen4 {
                     },
                     None => None,
                 };
+                let (wsp_resid, wsp_scale) = load_wsp_resid(c, layers.len());
+                let infer_loop = c.loop_config();
                 return Ok(Self {
                     layers,
                     mtp,
@@ -186,6 +471,10 @@ impl Qwen4 {
                     eps: tpl.eps,
                     limit: tpl.limit,
                     rope_delta: 0,
+                    wsp_resid,
+                    wsp_scale,
+                    infer_loop,
+                    loopcd_mid_hidden: None,
                 });
             }
         }
@@ -293,7 +582,15 @@ impl Qwen4 {
                 }));
             }
         }
-        Ok(Self { layers, mtp, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit, rope_delta: 0 })
+        let (wsp_resid, wsp_scale) = load_wsp_resid(c, layers.len());
+        let infer_loop = c.loop_config();
+        Ok(Self { layers, mtp, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit, rope_delta: 0, wsp_resid, wsp_scale, infer_loop, loopcd_mid_hidden: None })
+    }
+
+    fn has_custom_hooks(&self) -> bool {
+        self.wsp_resid.iter().any(Option::is_some)
+            || self.infer_loop.mode != LoopMode::Off
+            || dump_wsp_path().is_some()
     }
 
     pub(crate) fn has_mtp(&self) -> bool {
@@ -521,6 +818,10 @@ impl Qwen4 {
             }
         }
         cloned.rope_delta = self.rope_delta;
+        cloned.wsp_resid = self.wsp_resid.clone();
+        cloned.wsp_scale = self.wsp_scale;
+        cloned.infer_loop = self.infer_loop;
+        cloned.loopcd_mid_hidden = None;
         if let Some(m) = &mut self.mtp {
             cloned.mtp = Some(m.clone_live(c)?);
         }
@@ -836,6 +1137,7 @@ impl Qwen4 {
         // complete in one GPU submission; preserves exact cold-miss fallback.
         let mut pre_advanced: Option<(usize, RoutedInput, Vec<(usize, Vec<f32>)>)> = None;
         if rows.len() == 1 && rows[0].1.len() == 1 && count <= State::MAX_DEPTH
+            && !rows[0].0.has_custom_hooks()
             && c.supports_resident_projections() && rows[0].0.layers[0].block.mlp.is_routed()
         {
             let (state, tokens, start, mm) = &mut rows[0];
@@ -951,12 +1253,54 @@ impl Qwen4 {
         let mut fused_hidden: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
         let mut fused_greedy: Vec<Option<Vec<u32>>> = vec![None; rows.len()];
         let mut fused_pre_mixer: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
+        let dump_path = dump_wsp_path();
+        let dump_layers = if dump_path.is_some() { dump_wsp_layers() } else { &[] };
+        let decode1_single = rows.len() == 1 && rows[0].1.len() == 1;
+        let loop_cfg = rows[0].0.infer_loop;
+        let cs = loop_cfg.core_start.min(count);
+        let ce = loop_cfg.core_end.min(count);
+        let loop_decode1 = decode1_single && loop_cfg.mode != LoopMode::Off && cs < ce;
+        let mut loop_x0: Option<Vec<f32>> = None;
+        let mut loop_snap: Option<RangeSnap> = None;
+        let mut loop_post_done = false;
+        let mut loopcd_h_mid: Option<Vec<f32>> = None;
+        let wsp_mask: Vec<bool> = rows[0].0.wsp_resid.iter().map(Option::is_some).collect();
+        let has_any_wsp = wsp_mask.iter().any(|&b| b);
+        let need_layer_break = |li: usize| -> bool {
+            (has_any_wsp && wsp_mask[li])
+                || (decode1_single && dump_layers.contains(&li))
+        };
+        if !rows.is_empty() {
+            rows[0].0.loopcd_mid_hidden = None;
+        }
         for i in 0..count {
             if crate::interrupted() {
                 return rows.iter().map(|_| Err("interrupted".into())).collect();
             }
             if next.iter().all(|&n| n > i) { continue; }
+            let mut dump_x_in: Option<Vec<f32>> = None;
+            if decode1_single && next[0] == i {
+                if let Ok(x_cur) = streams[0][0].as_ref() {
+                    if loop_decode1 && i == cs {
+                        loop_x0 = Some(x_cur.clone());
+                        if loop_cfg.mode == LoopMode::Rk2 {
+                            if let Ok(gpu) = c.gpu() {
+                                loop_snap = snapshot_range(
+                                    gpu,
+                                    &mut rows[0].0.layers[cs..ce],
+                                    rows[0].2,
+                                    rows[0].0.rope_delta,
+                                );
+                            }
+                        }
+                    }
+                    if dump_path.is_some() && dump_layers.contains(&i) {
+                        dump_x_in = Some(mean_streams(x_cur, width));
+                    }
+                }
+            }
             let mut handled: Vec<_> = next.iter().map(|&n| n > i).collect();
+            let mut ran_fallback_i = vec![false; rows.len()];
             let eps = rows[0].0.eps;
             let has_ple = rows[0].0.layers[i].ple.is_some();
             let can_routed = c.supports_resident_projections() && rows[0].0.layers[i].block.mlp.is_routed();
@@ -980,7 +1324,24 @@ impl Qwen4 {
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
                     let cached_final = rows[0].0.cached_final.clone();
-                    let end = count.min(i + group.iter().map(|&(r, _, _, _, _)| depth[r]).min().unwrap_or(1));
+                    let mut end = count.min(i + group.iter().map(|&(r, _, _, _, _)| depth[r]).min().unwrap_or(1));
+                    if need_layer_break(i) {
+                        end = i + 1;
+                    } else if has_any_wsp || (decode1_single && !dump_layers.is_empty()) {
+                        for j in (i + 1)..end {
+                            if need_layer_break(j) {
+                                end = j;
+                                break;
+                            }
+                        }
+                    }
+                    if loop_decode1 {
+                        if i < cs {
+                            end = end.min(cs);
+                        } else if i < ce {
+                            end = end.min(ce);
+                        }
+                    }
                     let mrope_buf = if needs_mrope {
                         rows[r0].3.map(|m| (m.chunk_mrope_flat(start, len), m.axis_bits))
                     } else {
@@ -1011,7 +1372,7 @@ impl Qwen4 {
                         .filter(|(r, _)| group.iter().any(|g| g.0 == *r))
                         .map(|(_, (state, tokens, _, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
                     let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
-                    let final_spec = if end == count {
+                    let final_spec = if end == count && !(loop_decode1 && loop_cfg.mode == LoopMode::LoopCd) {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
                     match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope, None) {
@@ -1102,53 +1463,186 @@ impl Qwen4 {
                         });
                     }
                 }
-                if handled.iter().all(|&b| b) { continue; }
-            }
-            if defer_ple {
-                let ple_base = format!("{}.ple", rows[0].0.layers[i].block.base);
-                Ple::apply_batch(c, &ple_base, i, rows, &mut streams, eps, &handled);
-            }
-            let base = rows[0].0.layers[i].block.base.clone();
-            let attn_mix = format!("{base}.attn_hyper_connection");
-            let mlp_mix = format!("{base}.mlp_hyper_connection");
-            let attention = mix_active(c, &attn_mix, &mut streams, eps, &handled);
-            if let Some(slot) = (i > 0).then(|| cap_ids.iter().position(|&id| id + 1 == i)).flatten() {
-                for (r, t, x, _) in &attention {
-                    captures[*r][*t][slot * width..(slot + 1) * width].copy_from_slice(x);
-                }
-            }
-            for span in attention.chunk_by(|a, b| a.0 == b.0) {
-                let r = span[0].0;
-                let (state, _, start, _) = &mut rows[r];
-                let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
-                match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
-                    Err(error) => {
-                        // The failed submission may cover several positions.
-                        // Discard the whole span without blaming its first token.
-                        streams[r].clear();
-                        span_errors[r] = Some(error);
+                if !handled.iter().all(|&b| b) {
+                    if defer_ple {
+                        let ple_base = format!("{}.ple", rows[0].0.layers[i].block.base);
+                        Ple::apply_batch(c, &ple_base, i, rows, &mut streams, eps, &handled);
                     }
-                    Ok(outputs) => for ((_, t, _, logits), y) in span.iter().zip(outputs) {
-                        let row = &mut streams[r][*t];
-                        if let Ok(residual) = row {
-                            if let Err(error) = inject(residual, &y, logits) { *row = Err(error); }
+                    let base = rows[0].0.layers[i].block.base.clone();
+                    let attn_mix = format!("{base}.attn_hyper_connection");
+                    let mlp_mix = format!("{base}.mlp_hyper_connection");
+                    let attention = mix_active(c, &attn_mix, &mut streams, eps, &handled);
+                    if let Some(slot) = (i > 0).then(|| cap_ids.iter().position(|&id| id + 1 == i)).flatten() {
+                        for (r, t, x, _) in &attention {
+                            captures[*r][*t][slot * width..(slot + 1) * width].copy_from_slice(x);
                         }
-                    },
+                    }
+                    for span in attention.chunk_by(|a, b| a.0 == b.0) {
+                        let r = span[0].0;
+                        let (state, _, start, _) = &mut rows[r];
+                        let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
+                        match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
+                            Err(error) => {
+                                streams[r].clear();
+                                span_errors[r] = Some(error);
+                            }
+                            Ok(outputs) => for ((_, t, _, logits), y) in span.iter().zip(outputs) {
+                                let row = &mut streams[r][*t];
+                                if let Ok(residual) = row {
+                                    if let Err(error) = inject(residual, &y, logits) { *row = Err(error); }
+                                }
+                            },
+                        }
+                    }
+                    let mixed = mix_active(c, &mlp_mix, &mut streams, eps, &handled);
+                    if !mixed.is_empty() {
+                        let mlp = &rows[0].0.layers[i].block.mlp;
+                        let inputs: Vec<_> = mixed.iter().map(|(_, _, x, _)| x.as_slice()).collect();
+                        let outputs: Vec<_> = match mlp.forward_batch(c, &inputs) {
+                            Ok(values) if values.len() == inputs.len() => values.into_iter().map(Ok).collect(),
+                            _ => inputs.iter().map(|x| mlp.forward(c, x)).collect(),
+                        };
+                        for ((r, t, _, logits), output) in mixed.into_iter().zip(outputs) {
+                            let row = &mut streams[r][t];
+                            let Ok(residual) = row else { continue };
+                            if let Err(error) = output.and_then(|x| inject(residual, &x, &logits)) {
+                                *row = Err(error);
+                            } else {
+                                ran_fallback_i[r] = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if defer_ple {
+                    let ple_base = format!("{}.ple", rows[0].0.layers[i].block.base);
+                    Ple::apply_batch(c, &ple_base, i, rows, &mut streams, eps, &handled);
+                }
+                let base = rows[0].0.layers[i].block.base.clone();
+                let attn_mix = format!("{base}.attn_hyper_connection");
+                let mlp_mix = format!("{base}.mlp_hyper_connection");
+                let attention = mix_active(c, &attn_mix, &mut streams, eps, &handled);
+                if let Some(slot) = (i > 0).then(|| cap_ids.iter().position(|&id| id + 1 == i)).flatten() {
+                    for (r, t, x, _) in &attention {
+                        captures[*r][*t][slot * width..(slot + 1) * width].copy_from_slice(x);
+                    }
+                }
+                for span in attention.chunk_by(|a, b| a.0 == b.0) {
+                    let r = span[0].0;
+                    let (state, _, start, _) = &mut rows[r];
+                    let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
+                    match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
+                        Err(error) => {
+                            streams[r].clear();
+                            span_errors[r] = Some(error);
+                        }
+                        Ok(outputs) => for ((_, t, _, logits), y) in span.iter().zip(outputs) {
+                            let row = &mut streams[r][*t];
+                            if let Ok(residual) = row {
+                                if let Err(error) = inject(residual, &y, logits) { *row = Err(error); }
+                            }
+                        },
+                    }
+                }
+                let mixed = mix_active(c, &mlp_mix, &mut streams, eps, &handled);
+                if !mixed.is_empty() {
+                    let mlp = &rows[0].0.layers[i].block.mlp;
+                    let inputs: Vec<_> = mixed.iter().map(|(_, _, x, _)| x.as_slice()).collect();
+                    let outputs: Vec<_> = match mlp.forward_batch(c, &inputs) {
+                        Ok(values) if values.len() == inputs.len() => values.into_iter().map(Ok).collect(),
+                        _ => inputs.iter().map(|x| mlp.forward(c, x)).collect(),
+                    };
+                    for ((r, t, _, logits), output) in mixed.into_iter().zip(outputs) {
+                        let row = &mut streams[r][t];
+                        let Ok(residual) = row else { continue };
+                        if let Err(error) = output.and_then(|x| inject(residual, &x, &logits)) {
+                            *row = Err(error);
+                        } else {
+                            ran_fallback_i[r] = true;
+                        }
+                    }
                 }
             }
-            let mixed = mix_active(c, &mlp_mix, &mut streams, eps, &handled);
-            if mixed.is_empty() { continue; }
-            let mlp = &rows[0].0.layers[i].block.mlp;
-            let inputs: Vec<_> = mixed.iter().map(|(_, _, x, _)| x.as_slice()).collect();
-            let outputs: Vec<_> = match mlp.forward_batch(c, &inputs) {
-                Ok(values) if values.len() == inputs.len() => values.into_iter().map(Ok).collect(),
-                _ => inputs.iter().map(|x| mlp.forward(c, x)).collect(),
-            };
-            for ((r, t, _, logits), output) in mixed.into_iter().zip(outputs) {
-                let row = &mut streams[r][t];
-                let Ok(residual) = row else { continue };
-                if let Err(error) = output.and_then(|x| inject(residual, &x, &logits)) {
-                    *row = Err(error);
+            // Post-layer WSP steering update
+            if let Some(la) = rows[0].0.wsp_resid[i].clone() {
+                let scale = rows[0].0.wsp_scale;
+                for r in 0..rows.len() {
+                    if span_errors[r].is_some() { continue; }
+                    if next[r] == i + 1 || ran_fallback_i[r] {
+                        for slot in &mut streams[r] {
+                            if let Ok(s) = slot {
+                                apply_wsp_resid(&la, scale, width, s);
+                            }
+                        }
+                    }
+                }
+            }
+            // Post-layer activation dump for closed-form WSP fitting
+            if let (Some(path), Some(x_in)) = (dump_path, dump_x_in) {
+                if span_errors[0].is_none() && (next[0] == i + 1 || ran_fallback_i[0]) {
+                    if let Some(Ok(s)) = streams[0].first() {
+                        let x_out = mean_streams(s, width);
+                        append_wsp_dump(path, rows[0].2, i, &x_in, &x_out);
+                    }
+                }
+            }
+            // Post-range training-free looping (Euler / RK2 / LoopCD) on single-token decode
+            if loop_decode1
+                && !loop_post_done
+                && span_errors[0].is_none()
+                && (next[0] == ce || (i == ce - 1 && ran_fallback_i[0]))
+            {
+                loop_post_done = true;
+                match loop_cfg.mode {
+                    LoopMode::Euler => {
+                        if let (Some(x0), Some(Ok(y1))) = (loop_x0.take(), streams[0].first_mut()) {
+                            let a = loop_cfg.alpha;
+                            for j in 0..y1.len() {
+                                y1[j] = x0[j] + a * (y1[j] - x0[j]);
+                            }
+                        }
+                    }
+                    LoopMode::Rk2 => {
+                        if let (Some(x0), Some(snap), Some(Ok(y1))) =
+                            (loop_x0.take(), loop_snap.take(), streams[0].first().cloned())
+                        {
+                            let a = loop_cfg.alpha;
+                            let f1: Vec<f32> = y1.iter().zip(&x0).map(|(b, s)| b - s).collect();
+                            let x_mid: Vec<f32> = x0.iter().zip(&f1).map(|(s, f)| s + a * f).collect();
+                            let tok0 = rows[0].1[0];
+                            let pos0 = rows[0].2;
+                            let eps0 = rows[0].0.eps;
+                            let res = c.gpu().and_then(|gpu| {
+                                if !restore_range(gpu, &mut rows[0].0.layers[cs..ce], &snap) {
+                                    return Err("rk2: failed to restore mid-stack DeltaNet/PLE state".into());
+                                }
+                                run_single_layer_range(c, rows[0].0, cs, ce, tok0, pos0, x_mid.clone(), eps0)
+                            });
+                            match res {
+                                Ok(y2) => {
+                                    let x_out: Vec<f32> = x0
+                                        .iter()
+                                        .zip(&f1)
+                                        .zip(y2.iter().zip(&x_mid))
+                                        .map(|((s, f), (b2, m))| s + 0.5 * a * (f + (b2 - m)))
+                                        .collect();
+                                    streams[0][0] = Ok(x_out);
+                                }
+                                Err(e) => {
+                                    streams[0].clear();
+                                    span_errors[0] = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    LoopMode::LoopCd => {
+                        if let Some(Ok(s)) = streams[0].first() {
+                            if let Ok((h_mid, _)) = mixer(c, final_base, s, rows[0].0.eps, false) {
+                                loopcd_h_mid = Some(h_mid);
+                            }
+                        }
+                    }
+                    LoopMode::Off | LoopMode::EarlyExit => {}
                 }
             }
         }
@@ -1172,6 +1666,7 @@ impl Qwen4 {
                 })).collect();
         }
         let base = final_base;
+        let mut final_results: Vec<Result<BatchOut, String>> =
         if span_errors.iter().all(Option::is_none) && streams.iter().flatten().all(Result::is_ok)
             && fused_hidden.iter().all(Option::is_none)
         {
@@ -1179,7 +1674,7 @@ impl Qwen4 {
             if let Ok(outputs) = mixers(c, base, &xs, rows[0].0.eps, false) {
                 let mut outputs = outputs.into_iter().map(|(x, _)| x);
                 let mtp_flags: Vec<bool> = rows.iter().map(|(s, _, _, _)| s.mtp_active()).collect();
-                return streams.into_iter().zip(captures).zip(mtp_flags).map(|((span, mut cap), want_pm)| {
+                streams.into_iter().zip(captures).zip(mtp_flags).map(|((span, mut cap), want_pm)| {
                     let out: Vec<Vec<f32>> = outputs.by_ref().take(span.len()).collect();
                     if let Some(slot) = final_cap_slot {
                         for (t, h) in out.iter().enumerate() {
@@ -1192,32 +1687,80 @@ impl Qwen4 {
                         Vec::new()
                     };
                     Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
-                }).collect();
+                }).collect()
+            } else {
+                rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy).zip(fused_pre_mixer)
+                    .map(|(((((((state, _, start, _), span), error), mut cap), fh), fg), fpm)| {
+                        if let Some(error) = error { return Err(error); }
+                        if let Some(hidden) = fh {
+                            return Ok(BatchOut { hidden, captured: cap, greedy: fg, pre_mixer: fpm.unwrap_or_default() });
+                        }
+                        let want_pm = state.mtp_active();
+                        let mut pre_mixer = if want_pm { Vec::with_capacity(span.len()) } else { Vec::new() };
+                        let out = (*start..).zip(span).enumerate().map(|(t, (pos, row))| {
+                            let residual = row.map_err(|e| format!("position {pos}: {e}"))?;
+                            let (h, _) = mixer(c, base, &residual, state.eps, false)
+                                .map_err(|e| format!("position {pos}: {e}"))?;
+                            if want_pm { pre_mixer.push(residual); }
+                            if let Some(slot) = final_cap_slot {
+                                cap[t][slot * width..(slot + 1) * width].copy_from_slice(&h);
+                            }
+                            Ok(h)
+                        }).collect::<Result<Vec<_>, String>>()?;
+                        Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
+                    }).collect()
+            }
+        } else {
+            rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy).zip(fused_pre_mixer)
+                .map(|(((((((state, _, start, _), span), error), mut cap), fh), fg), fpm)| {
+                    if let Some(error) = error { return Err(error); }
+                    if let Some(hidden) = fh {
+                        return Ok(BatchOut { hidden, captured: cap, greedy: fg, pre_mixer: fpm.unwrap_or_default() });
+                    }
+                    let want_pm = state.mtp_active();
+                    let mut pre_mixer = if want_pm { Vec::with_capacity(span.len()) } else { Vec::new() };
+                    let out = (*start..).zip(span).enumerate().map(|(t, (pos, row))| {
+                        let residual = row.map_err(|e| format!("position {pos}: {e}"))?;
+                        let (h, _) = mixer(c, base, &residual, state.eps, false)
+                            .map_err(|e| format!("position {pos}: {e}"))?;
+                        if want_pm { pre_mixer.push(residual); }
+                        if let Some(slot) = final_cap_slot {
+                            cap[t][slot * width..(slot + 1) * width].copy_from_slice(&h);
+                        }
+                        Ok(h)
+                    }).collect::<Result<Vec<_>, String>>()?;
+                    Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
+                }).collect()
+        };
+        if let Some(h_mid) = loopcd_h_mid {
+            if let Some(Ok(out0)) = final_results.first_mut() {
+                if let Some((head_name, _)) = greedy_head {
+                    if let Some(h_final) = out0.hidden.last() {
+                        let alpha = loop_cfg.alpha;
+                        match (c.linear(head_name, h_final), c.linear(head_name, &h_mid)) {
+                            (Ok(lf), Ok(lm)) => {
+                                let mut best_v = f32::NEG_INFINITY;
+                                let mut best_i = 0u32;
+                                for (idx, (&a, &b)) in lf.iter().zip(lm.iter()).enumerate() {
+                                    let bl = (1.0 + alpha) * a - alpha * b;
+                                    if bl > best_v {
+                                        best_v = bl;
+                                        best_i = idx as u32;
+                                    }
+                                }
+                                out0.greedy = Some(vec![best_i]);
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                final_results[0] = Err(e);
+                            }
+                        }
+                    }
+                } else {
+                    rows[0].0.loopcd_mid_hidden = Some(h_mid);
+                }
             }
         }
-        rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy).zip(fused_pre_mixer)
-            .map(|(((((((state, _, start, _), span), error), mut cap), fh), fg), fpm)| {
-                if let Some(error) = error { return Err(error); }
-                if let Some(hidden) = fh {
-                    return Ok(BatchOut { hidden, captured: cap, greedy: fg, pre_mixer: fpm.unwrap_or_default() });
-                }
-                let want_pm = state.mtp_active();
-                let mut pre_mixer = if want_pm { Vec::with_capacity(span.len()) } else { Vec::new() };
-                // Attribute failures to the original position, not the whole tile.
-                let out = (*start..).zip(span).enumerate().map(|(t, (pos, row))| {
-                    let residual = row.map_err(|e| format!("position {pos}: {e}"))?;
-                    let (h, _) = mixer(c, base, &residual, state.eps, false)
-                        .map_err(|e| format!("position {pos}: {e}"))?;
-                    if want_pm {
-                        pre_mixer.push(residual);
-                    }
-                    if let Some(slot) = final_cap_slot {
-                        cap[t][slot * width..(slot + 1) * width].copy_from_slice(&h);
-                    }
-                    Ok(h)
-                }).collect::<Result<Vec<_>, String>>()?;
-                Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
-            }).collect()
+        final_results
     }
 }
 

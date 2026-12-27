@@ -424,6 +424,7 @@ const OP_DSPARK_STEP: u32 = 29;
 const OP_TREE_ACCEPT_KV: u32 = 30;
 const OP_CONV_HIST_RESTORE_BATCH: u32 = 31;
 const OP_TREE_ACCEPT_KV_BATCH: u32 = 32;
+const OP_LORA_ADD: u32 = 33;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1824,6 +1825,39 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    /// Weight-Space Programming low-rank update: `out += scale * B @ (A @ x)`.
+    /// `a` is `[rank, in_dim]`, `b` is `[out_dim, rank]`, `rank <= 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_add(
+        &mut self,
+        x: OpsBuf,
+        a: OpsBuf,
+        b: OpsBuf,
+        out: OpsBuf,
+        count: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) {
+        let mut c = Self::blank(OP_LORA_ADD);
+        c.b[0] = x;
+        c.b[1] = a;
+        c.b[2] = b;
+        c.b[3] = out;
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams {
+                count: count as u32,
+                dim: in_dim as u32,
+                has_gamma: out_dim as u32,
+                has_resid: rank as u32,
+                eps: scale,
+                norm_offset: 0.0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
     /// Compact accepted speculative tree KV slots in-place: `slot(base_pos + path[j]) -> slot(base_pos + j)`.
     pub fn tree_accept_kv(
         &mut self,
@@ -3177,5 +3211,44 @@ mod tests {
             assert!(cpu_diff < ref_max * 5e-3 + 1e-3, "fmt={fmt} w_scale={w_scale} cpu_diff={cpu_diff:.3e} ref_max={ref_max:.4}");
             assert_eq!(max_c1_diff, 0.0, "fmt={fmt} count=1 vs count=16 not bit-exact: {max_c1_diff:.3e}");
         }
+    }
+
+    #[test]
+    fn ops_lora_add_parity() {
+        let gpu = Linear::new().expect("Metal device");
+        let (count, in_dim, out_dim, rank, scale) = (7usize, 3072usize, 2304usize, 3usize, 0.85f32);
+        let x = det_vec(count * in_dim, 1, 0.15);
+        let a = det_vec(rank * in_dim, 2, 0.05);
+        let b = det_vec(out_dim * rank, 3, 0.12);
+        let out0 = det_vec(count * out_dim, 4, 0.25);
+
+        let mut ref_out = out0.clone();
+        for t in 0..count {
+            let mut h = vec![0.0f32; rank];
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for k in 0..in_dim {
+                    acc += a[r * in_dim + k] * x[t * in_dim + k];
+                }
+                h[r] = acc * scale;
+            }
+            for o in 0..out_dim {
+                let mut d = 0.0f32;
+                for r in 0..rank {
+                    d += b[o * rank + r] * h[r];
+                }
+                ref_out[t * out_dim + o] += d;
+            }
+        }
+
+        let x_b = upload_f32(&gpu, &x);
+        let a_b = upload_f32(&gpu, &a);
+        let b_b = upload_f32(&gpu, &b);
+        let out_b = upload_f32(&gpu, &out0);
+        let mut tape = OpsTape::default();
+        tape.lora_add(x_b.as_buf(), a_b.as_buf(), b_b.as_buf(), out_b.as_buf(), count, in_dim, out_dim, rank, scale);
+        tape.execute(&gpu, &[]).unwrap();
+        let diff = max_abs_diff(out_b.as_slice::<f32>(count * out_dim), &ref_out);
+        assert!(diff < 1e-4, "ops_lora_add diff={diff} > 1e-4");
     }
 }

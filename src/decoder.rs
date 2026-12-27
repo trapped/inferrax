@@ -227,7 +227,16 @@ impl Decoder<'_> {
             return self.finish_projection(end, logits);
         }
         let (end, hidden) = self.forward_chunk(tokens)?;
-        let logits = self.checkpoint.linear(self.head(), &hidden)?;
+        let mut logits = self.checkpoint.linear(self.head(), &hidden)?;
+        if let State::Qwen4(s) = &mut self.state {
+            if let Some(h_mid) = s.loopcd_mid_hidden.take() {
+                let alpha = self.checkpoint.loop_config().alpha;
+                let lm = self.checkpoint.linear(self.head(), &h_mid)?;
+                for (lf, &m) in logits.iter_mut().zip(lm.iter()) {
+                    *lf = (1.0 + alpha) * *lf - alpha * m;
+                }
+            }
+        }
         self.finish_projection(end, logits)
     }
 

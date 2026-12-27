@@ -13244,3 +13244,50 @@ kernel void ops_argmax_reduce_to_tok(device const uint *win_ids [[buffer(0)]],
         if (lane == 0u) tok_seq[p.step + 1u] = id;
     }
 }
+
+// Weight-Space Programming low-rank additive update:
+//   out[t, o] += scale * sum_{r=0..rank-1} B[o, r] * (sum_{k=0..in_dim-1} A[r, k] * x[t, k])
+// Reuses OpsNormParams: count=tokens, dim=in_dim, has_gamma=out_dim, has_resid=rank, eps=scale.
+// Grid: (1, count, 1), TG = 256 (8 SIMDs). Zero extra scratch buffer, ~10-15 us/token!
+kernel void ops_lora_add(device const float *x [[buffer(0)]],
+                         device const float *a [[buffer(1)]],
+                         device const float *b [[buffer(2)]],
+                         device float *out [[buffer(3)]],
+                         constant OpsNormParams &p [[buffer(4)]],
+                         uint2 tgid [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint t = tgid.y;
+    uint in_dim = p.dim;
+    uint out_dim = p.has_gamma;
+    uint rank = p.has_resid;
+    float scale = p.eps;
+    if (t >= p.count || rank == 0u || rank > 16u) return;
+    threadgroup float h_r[16];
+    threadgroup float part[8 * 16];
+    device const float *xt = x + ulong(t) * in_dim;
+    for (uint r = 0u; r < rank; ++r) {
+        device const float *ar = a + ulong(r) * in_dim;
+        float acc = 0.0f;
+        for (uint k = tid; k < in_dim; k += 256u) {
+            acc = fma(ar[k], xt[k], acc);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) part[sg * 16u + r] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < rank) {
+        float s = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) s += part[i * 16u + tid];
+        h_r[tid] = s * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *ot = out + ulong(t) * out_dim;
+    for (uint o = tid; o < out_dim; o += 256u) {
+        device const float *bo = b + ulong(o) * rank;
+        float d = 0.0f;
+        for (uint r = 0u; r < rank; ++r) d = fma(bo[r], h_r[r], d);
+        ot[o] += d;
+    }
+}
