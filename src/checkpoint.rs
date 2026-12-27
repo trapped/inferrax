@@ -61,6 +61,7 @@ pub enum KvCacheMode {
     Fp32,
     Fp16,
     Int8,
+    Int4,
 }
 
 impl KvCacheMode {
@@ -69,6 +70,7 @@ impl KvCacheMode {
             Self::Fp32 => "fp32",
             Self::Fp16 => "fp16",
             Self::Int8 => "int8",
+            Self::Int4 => "int4",
         }
     }
 
@@ -77,7 +79,8 @@ impl KvCacheMode {
             "fp16" | "f16" | "half" => Ok(Self::Fp16),
             "fp32" | "f32" | "float" => Ok(Self::Fp32),
             "int8" | "i8" | "q8" => Ok(Self::Int8),
-            _ => Err(format!("invalid --kv-cache value: {s} (expected fp16, fp32, or int8)")),
+            "int4" | "i4" | "q4" => Ok(Self::Int4),
+            _ => Err(format!("invalid --kv-cache value: {s} (expected fp16, fp32, int8, or int4)")),
         }
     }
 }

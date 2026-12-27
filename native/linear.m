@@ -264,6 +264,22 @@ uint32_t emlx_metal_runtime_version(void) {
     return 320u;
 }
 
+bool emlx_metal_has_native_nax(void) {
+    bool native_nax = false;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (@available(macOS 26.0, *)) {
+            native_nax = device && [device supportsFamily:MTLGPUFamilyApple10];
+        }
+    }
+#endif
+    const char *force_nax = getenv("EMLX_FORCE_NATIVE_NAX");
+    if (force_nax && force_nax[0] == '0') native_nax = false;
+    else if (force_nax && force_nax[0] == '1') native_nax = true;
+    return native_nax;
+}
+
 void *emlx_linear_create(const char *shader_source, char *error, size_t capacity) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

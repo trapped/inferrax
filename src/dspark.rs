@@ -696,11 +696,19 @@ fn precompute_folded_head(
     Ok((fold_w_buf, fold_scale_buf, fold_bias_buf))
 }
 
+fn draft_kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize) {
+    match kv_mode {
+        2 => (nk * (hd / 2), nk * (hd / 32) * 4),
+        1 => (nk * hd, nk * 2),
+        _ => (nk * hd * 2, 0),
+    }
+}
+
 struct DraftLayerKv {
     is_local: bool,
     nk: usize,
     hd: usize,
-    kv_int8: bool,
+    kv_mode: u32,
     kv_cap: usize,
     k_cache: OpsBuffer,
     v_cache: OpsBuffer,
@@ -715,21 +723,24 @@ impl DraftLayerKv {
         nk: usize,
         hd: usize,
         sliding: usize,
-        kv_int8: bool,
+        kv_mode: u32,
     ) -> Result<Self, String> {
+        if kv_mode == 2 && hd % 32 != 0 {
+            return Err(format!("dspark: INT4 KV cache requires head_dim % 32 == 0, got {hd}"));
+        }
         let kv_cap = if is_local {
             (sliding + PREFILL_CHUNK).next_power_of_two()
         } else {
             256
         };
-        let elem = if kv_int8 { 1 } else { 2 };
-        let kv_bytes = kv_cap * nk * hd * elem;
+        let (slot_kv, slot_sc) = draft_kv_slot_bytes(nk, hd, kv_mode);
+        let kv_bytes = kv_cap * slot_kv;
         let k_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
         let v_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
-        let (k_scales, v_scales) = if kv_int8 {
+        let (k_scales, v_scales) = if slot_sc > 0 {
             (
-                Some(OpsBuffer::new(gpu, kv_cap * nk * 2, false)?),
-                Some(OpsBuffer::new(gpu, kv_cap * nk * 2, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
             )
         } else {
             (None, None)
@@ -738,7 +749,7 @@ impl DraftLayerKv {
             is_local,
             nk,
             hd,
-            kv_int8,
+            kv_mode,
             kv_cap,
             k_cache,
             v_cache,
@@ -755,19 +766,19 @@ impl DraftLayerKv {
         while new_cap < need_pos {
             new_cap *= 2;
         }
-        let elem = if self.kv_int8 { 1 } else { 2 };
-        let new_k = OpsBuffer::new(gpu, new_cap * self.nk * self.hd * elem, false)?;
-        let new_v = OpsBuffer::new(gpu, new_cap * self.nk * self.hd * elem, false)?;
+        let (slot_kv, slot_sc) = draft_kv_slot_bytes(self.nk, self.hd, self.kv_mode);
+        let new_k = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
+        let new_v = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
         let mut tape = OpsTape::default();
-        let copy_kv = used_pos * self.nk * self.hd * elem;
+        let copy_kv = used_pos * slot_kv;
         if copy_kv > 0 {
             tape.copy_buf(self.k_cache.as_buf(), new_k.as_buf(), copy_kv);
             tape.copy_buf(self.v_cache.as_buf(), new_v.as_buf(), copy_kv);
         }
-        let (new_ks, new_vs) = if self.kv_int8 {
-            let ks = OpsBuffer::new(gpu, new_cap * self.nk * 2, false)?;
-            let vs = OpsBuffer::new(gpu, new_cap * self.nk * 2, false)?;
-            let copy_sc = used_pos * self.nk * 2;
+        let (new_ks, new_vs) = if slot_sc > 0 {
+            let ks = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
+            let vs = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
+            let copy_sc = used_pos * slot_sc;
             if copy_sc > 0 {
                 tape.copy_buf(self.k_scales.as_ref().unwrap().as_buf(), ks.as_buf(), copy_sc);
                 tape.copy_buf(self.v_scales.as_ref().unwrap().as_buf(), vs.as_buf(), copy_sc);
@@ -799,7 +810,7 @@ impl DraftLayerKv {
 
 pub(crate) struct DsparkSession {
     model: Rc<DsparkModel>,
-    kv_int8: bool,
+    kv_mode: u32,
     pub(crate) ctx_pos: usize,
     kvs: Vec<DraftLayerKv>,
     f_rnn: OpsBuffer,
@@ -840,7 +851,7 @@ impl DsparkSession {
     pub(crate) fn new(
         model: Rc<DsparkModel>,
         gpu: &Linear,
-        kv_int8: bool,
+        kv_mode: u32,
     ) -> Result<Self, String> {
         let cfg = model.cfg.clone();
         let h = cfg.hidden;
@@ -858,14 +869,14 @@ impl DsparkSession {
                 cfg.nk,
                 cfg.head_dim,
                 cfg.sliding_window,
-                kv_int8,
+                kv_mode,
             )?);
         }
         let f_rnn = OpsBuffer::new(gpu, h * 4, false)?;
         let ingest_cap = bs;
         Ok(Self {
             model,
-            kv_int8,
+            kv_mode,
             ctx_pos: 0,
             kvs,
             f_rnn,
@@ -1027,7 +1038,7 @@ impl DsparkSession {
                 rel_extent: 0,
                 has_sink: 0,
                 has_gate: 0,
-                kv_int8: u32::from(self.kv_int8),
+                kv_int8: self.kv_mode,
                 scale: (cfg.head_dim as f32).sqrt().recip(),
                 splits: SPLIT_K_PARTS,
                 k_clip_thresh: 0.0,
@@ -1172,7 +1183,7 @@ impl DsparkSession {
                 rel_extent: 0,
                 has_sink: 2, // bit 0 = 0 (no sink), bit 1 = 1 (bidirectional + window_anchor_at_start)
                 has_gate: 0,
-                kv_int8: u32::from(self.kv_int8),
+                kv_int8: self.kv_mode,
                 scale: (cfg.head_dim as f32).sqrt().recip(),
                 splits: SPLIT_K_PARTS,
                 k_clip_thresh: 0.0,
@@ -1532,7 +1543,7 @@ mod tests {
             DsparkModel::from_bytes_for_test(cfg.clone(), &gpu, lm_head, QuantFormat::Bf16, &st_bytes)
                 .expect("DsparkModel load"),
         );
-        let mut session = DsparkSession::new(Rc::clone(&model), &gpu, false).unwrap();
+        let mut session = DsparkSession::new(Rc::clone(&model), &gpu, 0).unwrap();
 
         // Ingest 5 context tokens (with tap_stride_rows = 6 to test non-packed verify stride!)
         let ctx_len = 5usize;

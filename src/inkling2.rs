@@ -256,11 +256,19 @@ struct LayerWeights {
     fast_decode_router: bool,
 }
 
+fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize) {
+    match kv_mode {
+        2 => (nk * (hd / 2), nk * (hd / 32) * 4),
+        1 => (nk * hd, nk * 2),
+        _ => (nk * hd * 2, 0),
+    }
+}
+
 struct VisitCache {
     is_sliding: bool,
     nk: usize,
     hd: usize,
-    kv_int8: bool,
+    kv_mode: u32,
     kv_cap: usize,
     k_cache: OpsBuffer,
     v_cache: OpsBuffer,
@@ -270,19 +278,22 @@ struct VisitCache {
 }
 
 impl VisitCache {
-    fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_int8: bool) -> Result<Self, String> {
+    fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_mode: u32) -> Result<Self, String> {
+        if kv_mode == 2 && hd % 32 != 0 {
+            return Err(format!("inkling2: INT4 KV cache requires head_dim % 32 == 0, got {hd}"));
+        }
         let is_sliding = sliding > 0;
         // Power-of-2 ring capacity >= sliding + PREFILL_CHUNK so Metal uses 1-cycle bitmask
         // instead of 32-bit integer modulo on every KV token AND a prefill chunk never wraps onto itself!
         let kv_cap = if is_sliding { (sliding + PREFILL_CHUNK).next_power_of_two() } else { 256 };
-        let elem_bytes = if kv_int8 { 1 } else { 2 };
-        let kv_bytes = kv_cap * nk * hd * elem_bytes;
+        let (slot_kv, slot_sc) = kv_slot_bytes(nk, hd, kv_mode);
+        let kv_bytes = kv_cap * slot_kv;
         let k_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
         let v_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
-        let (k_scales, v_scales) = if kv_int8 {
+        let (k_scales, v_scales) = if slot_sc > 0 {
             (
-                Some(OpsBuffer::new(gpu, kv_cap * nk * 2, false)?),
-                Some(OpsBuffer::new(gpu, kv_cap * nk * 2, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
+                Some(OpsBuffer::new(gpu, kv_cap * slot_sc, false)?),
             )
         } else {
             (None, None)
@@ -297,7 +308,7 @@ impl VisitCache {
             is_sliding,
             nk,
             hd,
-            kv_int8,
+            kv_mode,
             kv_cap,
             k_cache,
             v_cache,
@@ -315,19 +326,19 @@ impl VisitCache {
         while new_cap < need_pos {
             new_cap *= 2;
         }
-        let elem_bytes = if self.kv_int8 { 1 } else { 2 };
-        let new_k = OpsBuffer::new(gpu, new_cap * self.nk * self.hd * elem_bytes, false)?;
-        let new_v = OpsBuffer::new(gpu, new_cap * self.nk * self.hd * elem_bytes, false)?;
+        let (slot_kv, slot_sc) = kv_slot_bytes(self.nk, self.hd, self.kv_mode);
+        let new_k = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
+        let new_v = OpsBuffer::new(gpu, new_cap * slot_kv, false)?;
         let mut tape = OpsTape::default();
-        let copy_kv = used_pos * self.nk * self.hd * elem_bytes;
+        let copy_kv = used_pos * slot_kv;
         if copy_kv > 0 {
             tape.copy_buf(self.k_cache.as_buf(), new_k.as_buf(), copy_kv);
             tape.copy_buf(self.v_cache.as_buf(), new_v.as_buf(), copy_kv);
         }
-        let (new_ks, new_vs) = if self.kv_int8 {
-            let ks = OpsBuffer::new(gpu, new_cap * self.nk * 2, false)?;
-            let vs = OpsBuffer::new(gpu, new_cap * self.nk * 2, false)?;
-            let copy_sc = used_pos * self.nk * 2;
+        let (new_ks, new_vs) = if slot_sc > 0 {
+            let ks = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
+            let vs = OpsBuffer::new(gpu, new_cap * slot_sc, false)?;
+            let copy_sc = used_pos * slot_sc;
             if copy_sc > 0 {
                 tape.copy_buf(self.k_scales.as_ref().unwrap().as_buf(), ks.as_buf(), copy_sc);
                 tape.copy_buf(self.v_scales.as_ref().unwrap().as_buf(), vs.as_buf(), copy_sc);
@@ -567,7 +578,7 @@ pub(crate) struct Inkling2PromptSnap {
 
 pub(crate) struct Inkling2 {
     cfg: Inkling2Config,
-    kv_int8: bool,
+    kv_mode: u32,
     limit: usize,
     has_mtp: bool,
     mtp_active: bool,
@@ -676,7 +687,11 @@ impl Inkling2 {
     pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
         let cfg = Inkling2Config::from_checkpoint(c)?;
         let gpu = c.gpu()?;
-        let kv_int8 = c.kv_cache() == KvCacheMode::Int8;
+        let kv_mode = match c.kv_cache() {
+            KvCacheMode::Int4 => 2u32,
+            KvCacheMode::Int8 => 1u32,
+            _ => 0u32,
+        };
         let (prefix, head_name) = resolve_prefixes(c);
         let embed_name = format!("{prefix}.embed_tokens");
         let embed_norm = upload_f32_tensor(c, gpu, &format!("{prefix}.embed_norm.weight"))?;
@@ -952,7 +967,7 @@ impl Inkling2 {
         let mut visits = Vec::with_capacity(cfg.layer_indices.len());
         for &li in &cfg.layer_indices {
             let l = &layers[li];
-            visits.push(VisitCache::new(gpu, cfg.hidden, l.nk, l.hd, l.sliding, kv_int8)?);
+            visits.push(VisitCache::new(gpu, cfg.hidden, l.nk, l.hd, l.sliding, kv_mode)?);
         }
         // Zero all 4*N conv states in ONE single Metal blit command buffer instead of 192 sync waits!
         {
@@ -969,7 +984,7 @@ impl Inkling2 {
 
         Ok(Self {
             cfg,
-            kv_int8,
+            kv_mode,
             limit,
             has_mtp: c.has_inkling2_mtp(),
             mtp_active: false,
@@ -1071,7 +1086,7 @@ impl Inkling2 {
         let gpu = c.gpu()?;
         if self.dspark.is_none() {
             let model = c.dspark_model()?;
-            let session = DsparkSession::new(model, gpu, self.kv_int8)?;
+            let session = DsparkSession::new(model, gpu, self.kv_mode)?;
             let n_taps = session.target_layer_ids().len();
             self.taps = Some(OpsBuffer::new(
                 gpu,
@@ -1170,7 +1185,7 @@ impl Inkling2 {
                 head_dim: 0,
                 kv_cap: 0,
                 sliding: 0,
-                kv_int8: u32::from(self.kv_int8),
+                kv_int8: self.kv_mode,
                 pad0: self.visits.len() as u32,
                 path: path_arr,
             };
@@ -2322,7 +2337,7 @@ impl Inkling2 {
                 rel_extent: layer.rel_extent as u32,
                 has_sink: 1 | if self.cfg.d_rel > 0 { 4 } else { 0 },
                 has_gate: 1,
-                kv_int8: u32::from(self.kv_int8),
+                kv_int8: self.kv_mode,
                 scale: (layer.hd as f32).sqrt().recip(),
                 splits: SPLIT_K_PARTS,
                 k_clip_thresh: self.cfg.qk_l2_clip,
@@ -3384,7 +3399,7 @@ impl Inkling2 {
             }
         }
         if let Some(src_ds) = &self.dspark {
-            let mut dst_ds = DsparkSession::new(Rc::clone(src_ds.model()), gpu, self.kv_int8).ok()?;
+            let mut dst_ds = DsparkSession::new(Rc::clone(src_ds.model()), gpu, self.kv_mode).ok()?;
             if !dst_ds.ensure_caps_for_restore(gpu, &src_ds.kv_caps()) {
                 return None;
             }

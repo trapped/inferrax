@@ -772,11 +772,15 @@ pub fn render_hbar_chart(
 fn metal_version_badge() -> &'static str {
     unsafe extern "C" {
         fn emlx_metal_runtime_version() -> u32;
+        fn emlx_metal_has_native_nax() -> bool;
     }
-    // SAFETY: pure C function querying macOS Metal availability and env cap.
-    match unsafe { emlx_metal_runtime_version() } {
-        410 => "METAL 4.1",
-        400 => "METAL 4.0",
+    // SAFETY: pure C functions querying macOS Metal availability and Apple10 NAX support.
+    let nax = unsafe { emlx_metal_has_native_nax() };
+    match (unsafe { emlx_metal_runtime_version() }, nax) {
+        (410, true) => "METAL 4.1 NAX",
+        (410, false) => "METAL 4.1",
+        (400, true) => "METAL 4.0 NAX",
+        (400, false) => "METAL 4.0",
         _ => "METAL 3",
     }
 }

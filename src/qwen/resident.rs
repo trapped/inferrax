@@ -97,6 +97,7 @@ impl Block {
                         crate::checkpoint::KvCacheMode::Fp32 => 1,
                         crate::checkpoint::KvCacheMode::Fp16 => 2,
                         crate::checkpoint::KvCacheMode::Int8 => 3,
+                        crate::checkpoint::KvCacheMode::Int4 => 4,
                     },
                     rotary: config.rotary as u32, pos: 0,
                     eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0,

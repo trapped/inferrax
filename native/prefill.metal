@@ -117,6 +117,38 @@ kernel void prefill_kv_int8_to_half(device const uchar *src [[buffer(0)]],
     }
 }
 
+// Fast Q4_G32 INT4 KV -> FP16 KV prefix hydration for prefill when persistent KV is INT4 (s.gate == 4).
+kernel void prefill_kv_int4_to_half(device const uchar *src [[buffer(0)]],
+                                    device half *dst [[buffer(1)]],
+                                    constant uint4 &dims [[buffer(2)]], // (pos, nk, dk, stride_bytes)
+                                    uint2 pos [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint kh = pos.x;
+    uint t = pos.y;
+    uint nk = dims.y, dk = dims.z;
+    if (kh >= nk || t >= dims.x) return;
+    ulong tbase = ulong(t) * dims.w;
+    ulong half_dk = ulong(dk >> 1);
+    ulong ng = ulong(dk >> 5);
+    device const uchar *kp = src + tbase + ulong(kh) * half_dk;
+    device const uchar *vp = src + tbase + ulong(nk + kh) * half_dk;
+    device const half2 *ksc = reinterpret_cast<device const half2 *>(src + tbase + ulong(nk * dk)) + ulong(kh) * ng;
+    device const half2 *vsc = reinterpret_cast<device const half2 *>(src + tbase + ulong(nk * dk)) + ulong(nk + kh) * ng;
+    ulong width = ulong(nk) * dk;
+    ulong dbase = ulong(t) * (2ul * width) + ulong(kh) * dk;
+    for (uint g = 0u; g < uint(ng); ++g) {
+        uint i = g * 32u + lane;
+        half2 ksz = ksc[g];
+        half2 vsz = vsc[g];
+        uchar kb = kp[i >> 1];
+        uchar vb = vp[i >> 1];
+        half kq = half((i & 1u) ? (kb >> 4) : (kb & 0xFu));
+        half vq = half((i & 1u) ? (vb >> 4) : (vb & 0xFu));
+        dst[dbase + i] = kq * ksz.x + ksz.y;
+        dst[dbase + width + i] = vq * vsz.x + vsz.y;
+    }
+}
+
 // Gather x_h into contiguous wave-slot order once per MoE wave using 16-byte uint4
 // loads/stores (256 threads x 1 uint4 = 2048 halfs in a single pass!) so
 // prefill_moe_gate_up_u4 reads device half directly via hardware NAX DMA at BM=64!
@@ -1872,7 +1904,37 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
         }
-        if (s.gate == 3u) {
+        if (s.gate == 4u) {
+            uint kh = h - s.heads;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tbase = ulong(time) * gqa_kv_i4_stride(s.nk, s.dk);
+            ulong half_dk = ulong(s.dk >> 1);
+            ulong ng = ulong(s.dk >> 5);
+            device uchar *kd = kvu + tbase + ulong(kh) * half_dk;
+            device uchar *vd = kvu + tbase + ulong(s.nk + kh) * half_dk;
+            device half2 *ksc = reinterpret_cast<device half2 *>(kvu + tbase + ulong(s.nk * s.dk)) + ulong(kh) * ng;
+            device half2 *vsc = reinterpret_cast<device half2 *>(kvu + tbase + ulong(s.nk * s.dk)) + ulong(s.nk + kh) * ng;
+            for (uint g = 0u; g < uint(ng); ++g) {
+                uint d = g * 32u + lane;
+                float kv_v = float(dst_h[d]);
+                float kmin = simd_min(kv_v), kmax = simd_max(kv_v);
+                float ks = (kmax > kmin) ? ((kmax - kmin) / 15.0f) : 0.0f;
+                float iks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+                uint kq = uint(clamp(rint((kv_v - kmin) * iks), 0.0f, 15.0f));
+                uint kq_hi = simd_shuffle_down(kq, 1u);
+                if ((lane & 1u) == 0u) kd[g * 16u + (lane >> 1)] = uchar(kq | (kq_hi << 4));
+                if (lane == 0u) ksc[g] = half2(half(ks), half(kmin));
+
+                float vv_v = float(dst_h[width + d]);
+                float vmin = simd_min(vv_v), vmax = simd_max(vv_v);
+                float vs = (vmax > vmin) ? ((vmax - vmin) / 15.0f) : 0.0f;
+                float ivs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+                uint vq = uint(clamp(rint((vv_v - vmin) * ivs), 0.0f, 15.0f));
+                uint vq_hi = simd_shuffle_down(vq, 1u);
+                if ((lane & 1u) == 0u) vd[g * 16u + (lane >> 1)] = uchar(vq | (vq_hi << 4));
+                if (lane == 0u) vsc[g] = half2(half(vs), half(vmin));
+            }
+        } else if (s.gate == 3u) {
             uint kh = h - s.heads;
             float kmax = 0.0f, vmax = 0.0f;
             for (uint i = lane; i < s.dk; i += 32u) {
@@ -1976,7 +2038,37 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
         }
-        if (s.gate == 3u) {
+        if (s.gate == 4u) {
+            uint kh = h - s.heads;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tbase = ulong(time) * gqa_kv_i4_stride(s.nk, s.dk);
+            ulong half_dk = ulong(s.dk >> 1);
+            ulong ng = ulong(s.dk >> 5);
+            device uchar *kd = kvu + tbase + ulong(kh) * half_dk;
+            device uchar *vd = kvu + tbase + ulong(s.nk + kh) * half_dk;
+            device half2 *ksc = reinterpret_cast<device half2 *>(kvu + tbase + ulong(s.nk * s.dk)) + ulong(kh) * ng;
+            device half2 *vsc = reinterpret_cast<device half2 *>(kvu + tbase + ulong(s.nk * s.dk)) + ulong(s.nk + kh) * ng;
+            for (uint g = 0u; g < uint(ng); ++g) {
+                uint d = g * 32u + lane;
+                float kv_v = float(dst_h[d]);
+                float kmin = simd_min(kv_v), kmax = simd_max(kv_v);
+                float ks = (kmax > kmin) ? ((kmax - kmin) / 15.0f) : 0.0f;
+                float iks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+                uint kq = uint(clamp(rint((kv_v - kmin) * iks), 0.0f, 15.0f));
+                uint kq_hi = simd_shuffle_down(kq, 1u);
+                if ((lane & 1u) == 0u) kd[g * 16u + (lane >> 1)] = uchar(kq | (kq_hi << 4));
+                if (lane == 0u) ksc[g] = half2(half(ks), half(kmin));
+
+                float vv_v = float(dst_h[width + d]);
+                float vmin = simd_min(vv_v), vmax = simd_max(vv_v);
+                float vs = (vmax > vmin) ? ((vmax - vmin) / 15.0f) : 0.0f;
+                float ivs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+                uint vq = uint(clamp(rint((vv_v - vmin) * ivs), 0.0f, 15.0f));
+                uint vq_hi = simd_shuffle_down(vq, 1u);
+                if ((lane & 1u) == 0u) vd[g * 16u + (lane >> 1)] = uchar(vq | (vq_hi << 4));
+                if (lane == 0u) vsc[g] = half2(half(vs), half(vmin));
+            }
+        } else if (s.gate == 3u) {
             uint kh = h - s.heads;
             float kmax = 0.0f, vmax = 0.0f;
             for (uint i = lane; i < s.dk; i += 32u) {

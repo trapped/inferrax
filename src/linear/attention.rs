@@ -652,7 +652,7 @@ impl State {
         let s = shape;
         if !(1..=64).contains(&s.heads) || s.nk == 0 || !s.heads.is_multiple_of(s.nk)
             || !(1..=256).contains(&s.dk) || !(1..=256).contains(&s.dv)
-            || s.conv > 8 || (if s.conv == 0 { s.gate > 3 } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
+            || s.conv > 8 || (if s.conv == 0 { s.gate > 4 || (s.gate == 4 && s.dk % 32 != 0) } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
             || (s.conv == 0 && s.dk != s.dv) || s.pos != 0
             || !s.eps.is_finite() || s.eps <= 0. || !s.theta.is_finite() || s.theta <= 0.
         {
@@ -1919,5 +1919,132 @@ mod tests {
             }
             pos16 = end;
         }
+    }
+
+    #[test]
+    fn resident_gqa_int4_kv_parity() {
+        let gpu = Linear::new().unwrap();
+        let (nk, heads, dk, hidden, rotary, eps, theta) = (2usize, 4usize, 64usize, 64usize, 16usize, 1e-6f32, 10000.0f32);
+        let qk_norm = vec![1.0f32; 2 * dk];
+        let mut state_fp16 = State::new(
+            Shape {
+                nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
+                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+            },
+            qk_norm.clone(),
+        ).unwrap();
+        let mut state_i4 = State::new(
+            Shape {
+                nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
+                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+            },
+            qk_norm,
+        ).unwrap();
+        state_fp16.set_max_pos(4096);
+        state_i4.set_max_pos(4096);
+
+        let det = |n: usize, seed: usize, s: f32| -> Vec<f32> {
+            let mut st = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+            (0..n).map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((st >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32;
+                u * 10.0 * s
+            }).collect()
+        };
+        let q_w = det(2 * heads * dk * hidden, 1, 0.02);
+        let k_w = det(nk * dk * hidden, 2, 0.02);
+        let v_w = det(nk * dk * hidden, 3, 0.02);
+        let o_w = det(hidden * heads * dk, 4, 0.01);
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (qb, kb, vb, ob) = (to_bytes(&q_w), to_bytes(&k_w), to_bytes(&v_w), to_bytes(&o_w));
+        fn mat(rows: usize, width: usize, data: &[u8]) -> Matrix<'_> {
+            Matrix { rows, width, dtype: Dtype::F32, data, affine: None, packed: None, quant: None, native_quant: None }
+        }
+        let jobs = [
+            mat(2 * heads * dk, hidden, &qb),
+            mat(nk * dk, hidden, &kb),
+            mat(nk * dk, hidden, &vb),
+            mat(hidden, heads * dk, &ob),
+        ];
+
+        let total = 2080usize;
+        let xs: Vec<Vec<f32>> = (0..total).map(|t| det(hidden, t + 10, 0.12)).collect();
+        let mut pos = 0usize;
+        let mut max_rel_rmse = 0.0f32;
+        let mut min_cos = 1.0f32;
+        while pos < total {
+            let end = (pos + 16).min(total);
+            let refs: Vec<&[f32]> = xs[pos..end].iter().map(|x| x.as_slice()).collect();
+            let o16 = state_fp16.steps(&gpu, &jobs, &refs, pos, 0.0).unwrap();
+            let o4 = state_i4.steps(&gpu, &jobs, &refs, pos, 0.0).unwrap();
+            if pos < 64 || end > 2048 {
+                for (j, (a16, a4)) in o16.iter().zip(&o4).enumerate() {
+                    let t = pos + j;
+                    assert!(a4.iter().all(|v| v.is_finite()), "non-finite output at pos {t}");
+                    let mut se = 0.0f32;
+                    let mut n16 = 0.0f32;
+                    let mut n4 = 0.0f32;
+                    let mut dot = 0.0f32;
+                    for (&x, &y) in a16.iter().zip(a4) {
+                        let d = x - y;
+                        se += d * d;
+                        n16 += x * x;
+                        n4 += y * y;
+                        dot += x * y;
+                    }
+                    let rel_rmse = (se / n16.max(1e-8)).sqrt();
+                    let cos = dot / (n16.sqrt() * n4.sqrt()).max(1e-8);
+                    let rms16 = (n16 / a16.len() as f32).sqrt();
+                    let max_d = a16.iter().zip(a4).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    max_rel_rmse = max_rel_rmse.max(rel_rmse);
+                    min_cos = min_cos.min(cos);
+                    let ok = if rms16 > 0.1 {
+                        rel_rmse < 0.15 && cos > 0.99
+                    } else {
+                        max_d < 0.05
+                    };
+                    assert!(
+                        ok,
+                        "gqa_int4 vs fp16 mismatch at pos {t}: rms16={rms16:.4} max_d={max_d:.4} rel_rmse={rel_rmse:.4} cos={cos:.6} a16={:?} a4={:?}",
+                        &a16[..4], &a4[..4]
+                    );
+                }
+            }
+            pos = end;
+        }
+        // Also assert exact pos=0 parity against CPU Q4_G32 oracle (< 1e-2 from FP16 scale/zero rounding).
+        let mut s_check = State::new(
+            Shape {
+                nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
+                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+            },
+            vec![1.0f32; 2 * dk],
+        ).unwrap();
+        s_check.set_max_pos(64);
+        let got0 = s_check.step(&gpu, &jobs, &xs[0], 0, 0.0).unwrap();
+        let mut v0: Vec<f32> = (0..nk * dk).map(|r| (0..hidden).map(|c| v_w[r * hidden + c] * xs[0][c]).sum()).collect();
+        for g in (0..v0.len()).step_by(32) {
+            let blk = &mut v0[g..g + 32];
+            let mn = blk.iter().copied().fold(f32::INFINITY, f32::min);
+            let mx = blk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sc = if mx > mn { (mx - mn) / 15.0 } else { 0.0 };
+            for val in blk.iter_mut() {
+                let q = if sc > 0.0 { ((*val - mn) / sc).round_ties_even().clamp(0.0, 15.0) } else { 0.0 };
+                *val = q * sc + mn;
+            }
+        }
+        let qg0: Vec<f32> = (0..2 * heads * dk).map(|r| (0..hidden).map(|c| q_w[r * hidden + c] * xs[0][c]).sum()).collect();
+        let mut attn0 = vec![0.0f32; heads * dk];
+        for h in 0..heads {
+            let kh = h / (heads / nk);
+            for d in 0..dk {
+                let sig = 1.0 / (1.0 + (-qg0[(2 * h + 1) * dk + d]).exp());
+                attn0[h * dk + d] = v0[kh * dk + d] * sig;
+            }
+        }
+        let exp0: Vec<f32> = (0..hidden).map(|r| (0..heads * dk).map(|c| o_w[r * heads * dk + c] * attn0[c]).sum()).collect();
+        let oracle_err = got0.iter().zip(&exp0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(oracle_err < 1e-2, "gqa_int4 pos=0 CPU oracle mismatch: err={oracle_err}");
+        eprintln!("gqa_int4 vs fp16 max_rel_rmse={max_rel_rmse:.4} min_cos={min_cos:.6} pos0_oracle_err={oracle_err:.3e} across pos=0..{total}");
     }
 }

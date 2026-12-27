@@ -2356,13 +2356,17 @@ mod tests {
             }
         }
 
-        // Test BOTH FP16 KV (single-pass & split-K) AND INT8 KV (split-K)!
-        for &kv_int8 in &[0u32, 1u32] {
-            let elem_bytes = if kv_int8 == 0 { 2usize } else { 1usize };
-            let kc = OpsBuffer::new(&gpu, total_len * nk * hd * elem_bytes, false).unwrap();
-            let vc = OpsBuffer::new(&gpu, total_len * nk * hd * elem_bytes, false).unwrap();
-            let ks = OpsBuffer::new(&gpu, total_len * nk * 2, false).unwrap();
-            let vs = OpsBuffer::new(&gpu, total_len * nk * 2, false).unwrap();
+        // Test FP16 KV (single-pass & split-K), INT8 KV (split-K), AND INT4 Q4_G32 KV (split-K)!
+        for &kv_int8 in &[0u32, 1u32, 2u32] {
+            let (slot_kv, slot_sc) = match kv_int8 {
+                2 => (nk * (hd / 2), nk * (hd / 32) * 4),
+                1 => (nk * hd, nk * 2),
+                _ => (nk * hd * 2, nk * 2),
+            };
+            let kc = OpsBuffer::new(&gpu, total_len * slot_kv, false).unwrap();
+            let vc = OpsBuffer::new(&gpu, total_len * slot_kv, false).unwrap();
+            let ks = OpsBuffer::new(&gpu, total_len * slot_sc, false).unwrap();
+            let vs = OpsBuffer::new(&gpu, total_len * slot_sc, false).unwrap();
             let out_b = OpsBuffer::new(&gpu, nq * hd * 4, true).unwrap();
             let splits = 8u32;
             let pml = OpsBuffer::new(&gpu, (nq * splits as usize) * 8, false).unwrap();
@@ -2394,7 +2398,11 @@ mod tests {
             );
             tape.execute(&gpu, &[]).unwrap();
             let diff = max_abs_diff(out_b.as_slice::<f32>(nq * hd), &ref_out);
-            let tol = if kv_int8 == 0 { 2e-3 } else { 1.5e-2 };
+            let tol = match kv_int8 {
+                0 => 2e-3,
+                1 => 1.5e-2,
+                _ => 8e-2,
+            };
             assert!(diff < tol, "kv_int8={kv_int8} diff={diff} exceeded tol={tol}");
         }
     }
@@ -2634,12 +2642,16 @@ mod tests {
             let gt_chunk = upload_f32(&gpu, &gates[prefix * nq * hd..]);
             let kv_cap = if sliding > 0 { sliding + count } else { total };
 
-            for &kv_int8 in &[0u32, 1u32] {
-                let eb = if kv_int8 == 0 { 2usize } else { 1usize };
-                let kc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
-                let vc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
-                let ks = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
-                let vs = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+            for &kv_int8 in &[0u32, 1u32, 2u32] {
+                let (slot_kv, slot_sc) = match kv_int8 {
+                    2 => (nk * (hd / 2), nk * (hd / 32) * 4),
+                    1 => (nk * hd, nk * 2),
+                    _ => (nk * hd * 2, nk * 2),
+                };
+                let kc = OpsBuffer::new(&gpu, kv_cap * slot_kv, false).unwrap();
+                let vc = OpsBuffer::new(&gpu, kv_cap * slot_kv, false).unwrap();
+                let ks = OpsBuffer::new(&gpu, kv_cap * slot_sc, false).unwrap();
+                let vs = OpsBuffer::new(&gpu, kv_cap * slot_sc, false).unwrap();
                 let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
 
                 let mut tape = OpsTape::default();
@@ -2668,7 +2680,11 @@ mod tests {
                 );
                 tape.execute(&gpu, &[]).unwrap();
                 let diff = max_abs_diff(out_b.as_slice::<f32>(ref_out.len()), &ref_out);
-                let tol = if kv_int8 == 0 { 3e-3 } else { 2e-2 };
+                let tol = match kv_int8 {
+                    0 => 3e-3,
+                    1 => 2e-2,
+                    _ => 8e-2,
+                };
                 assert!(
                     diff < tol,
                     "ops_attn_flash_nax (nq={nq} nk={nk} hd={hd} sl={sliding} int8={kv_int8}) diff={diff} > {tol}"
@@ -2882,13 +2898,17 @@ mod tests {
             let sk_b = upload_f32(&gpu, &sk_new);
             let gt_b = upload_f32(&gpu, &gt_new);
 
-            for &(sliding, kv_int8) in &[(0usize, 0u32), (1024usize, 0u32), (0usize, 1u32), (1024usize, 1u32)] {
+            for &(sliding, kv_int8) in &[(0usize, 0u32), (1024usize, 0u32), (0usize, 1u32), (1024usize, 1u32), (0usize, 2u32), (1024usize, 2u32)] {
                 let kv_cap = if sliding > 0 { 4096usize } else { total + 16 };
-                let eb = if kv_int8 == 0 { 2usize } else { 1usize };
-                let kc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
-                let vc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
-                let ks = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
-                let vs = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+                let (slot_kv, slot_sc) = match kv_int8 {
+                    2 => (nk * (hd / 2), nk * (hd / 32) * 4),
+                    1 => (nk * hd, nk * 2),
+                    _ => (nk * hd * 2, nk * 2),
+                };
+                let kc = OpsBuffer::new(&gpu, kv_cap * slot_kv, false).unwrap();
+                let vc = OpsBuffer::new(&gpu, kv_cap * slot_kv, false).unwrap();
+                let ks = OpsBuffer::new(&gpu, kv_cap * slot_sc, false).unwrap();
+                let vs = OpsBuffer::new(&gpu, kv_cap * slot_sc, false).unwrap();
                 let pml = OpsBuffer::new(&gpu, 16 * nq * 32 * 8, false).unwrap();
                 let po = OpsBuffer::new(&gpu, 16 * nq * 32 * hd * 4, false).unwrap();
 

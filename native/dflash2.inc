@@ -1209,7 +1209,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
             {
                 uint32_t clamped_min = MIN(ctx_min_valid, total_ctx);
                 uint32_t eff_ctx = total_ctx - clamped_min;
-                bool has_nax_attn = (linear->has_native_nax && linear->nax_library != nil && (c.nq / c.nk) == 4u);
+                bool has_nax_attn = ((linear->has_native_nax || linear->has_metal40) && linear->nax_library != nil && (c.nq / c.nk) == 4u);
                 bool use_blk_split = c.hd == 128 && (c.nq / c.nk) % 4 == 0 && block_len <= 8 &&
                     eff_ctx >= (has_nax_attn ? 32u : 128u) &&
                     linear->pipelines[DFlashAttn128BlkSplit].maxTotalThreadsPerThreadgroup >= 256;

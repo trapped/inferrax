@@ -204,9 +204,11 @@ static inline uint32_t quant_nax_k_align(uint32_t fmt) {
 }
 
 static inline bool quant_nax_supported_shape(EmlxLinear *linear, uint32_t fmt, uint32_t rows, uint32_t cols) {
-    if (!linear->has_metal41 || !linear->has_native_nax) return false;
+    if (!linear->has_metal41) return false;
     // macOS 27.2.1 Metal compiler/driver hangs on MxInt8 NAX shaders (fixed in 27.3).
     if (fmt == QuantFmtMxInt8 && !linear->has_macos_27_3) return false;
+    // On non-Apple10 (M1-M4), keep large-M tensor_ops::matmul2d (up to 7.5x faster on M4 Max!)
+    // while using quant_m3_* for M=16..63 where tensor_ops overhead is higher than simdgroup_matrix.
     uint32_t ka = quant_nax_k_align(fmt);
     return rows >= 16u && ka != 0u && cols >= ka && (cols % ka == 0u);
 }
@@ -267,12 +269,16 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     uint32_t nax_min_rows = (inputs >= 64u) ? 64u : (is_fp8 ? 256u : 1024u);
     bool simt_wide_k_win = !is_fp8 && cols >= 8192u && rows <= 2048u && inputs <= 6u;
     bool want_nax = (force_mode == 2) ||
-                    (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
+                    (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows &&
+                     inputs >= (linear->has_native_nax ? nax_min_m : 16u));
     if (want_nax && !out_f16 && stop_addr == 0u && clamp_scale == 0.0f &&
         quant_nax_supported_shape(linear, fmt, rows, cols)) {
         uint32_t aq = linear->act_quant;
         // 1a) 120-TOPS INT8xINT8->INT32 (Int8Row) & 90-TOPS INT8xINT4->INT32 (Int4Row) W*A8 NAX
-        bool want_int8_act = ((fmt == QuantFmtInt8Row || fmt == QuantFmtInt4Row) &&
+        // Apple10 (M5+) hardware only — on M1-M4, W*A16 tensor_ops is both faster (11.4 vs 8.7 TF)
+        // and more accurate (rel_rmse < 0.005).
+        bool want_int8_act = (linear->has_native_nax &&
+                              (fmt == QuantFmtInt8Row || fmt == QuantFmtInt4Row) &&
                               work_buf &&
                               ((aq == ActQuantAuto && inputs >= 64u) ||
                                (aq == ActQuantInt8 && inputs >= 16u)));
@@ -514,6 +520,52 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 
 simt_fallback:
     if (force_mode == 2) return false;
+    // Non-NAX (Apple M1-M4) hardware simdgroup_matrix 64x64 fallback (e.g. MxInt8 on macOS <27.3
+    // or Metal <4.1). Only use at M >= 32 so M=16 stays on faster SIMT / tensor_ops 16x64 tiles.
+    if (!linear->has_native_nax && stop_addr == 0u && clamp_scale == 0.0f &&
+        inputs >= 32u && rows >= 32u && (cols % 64u) == 0u) {
+        NSString *m3name = nil;
+        switch (fmt) {
+            case QuantFmtFp16:       m3name = @"quant_m3_fp16"; break;
+            case QuantFmtBf16:       m3name = @"quant_m3_bf16"; break;
+            case QuantFmtInt8Affine: m3name = @"quant_m3_int8_g64"; break;
+            case QuantFmtInt8Row:    m3name = @"quant_m3_int8_row"; break;
+            case QuantFmtMxInt8:     m3name = @"quant_m3_mxint8"; break;
+            case QuantFmtInt4Affine: m3name = @"quant_m3_int4_g64"; break;
+            case QuantFmtMxInt4:     m3name = @"quant_m3_mxint4"; break;
+            case QuantFmtMxFp8:      m3name = @"quant_m3_mxfp8"; break;
+            case QuantFmtMxFp4:      m3name = @"quant_m3_mxfp4"; break;
+            case QuantFmtNvFp8:      m3name = @"quant_m3_nvfp8"; break;
+            case QuantFmtNvFp4:      m3name = @"quant_m3_nvfp4"; break;
+            case QuantFmtInt4Row:    m3name = @"quant_m3_int4_row"; break;
+            default: break;
+        }
+        if (m3name) {
+            id<MTLComputePipelineState> p_m3 = quant_get_pso(linear, m3name, 0, false);
+            if (p_m3) {
+                QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
+                [enc setComputePipelineState:p_m3];
+                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:w_buf offset:w_off atIndex:1];
+                if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
+                    [enc setBuffer:y_buf offset:y_off atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+                    [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                    [enc setBuffer:w_buf offset:bi_off atIndex:3];
+                    [enc setBuffer:y_buf offset:y_off atIndex:4];
+                    [enc setBytes:&p length:sizeof(p) atIndex:5];
+                } else {
+                    [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                    [enc setBuffer:y_buf offset:y_off atIndex:3];
+                    [enc setBytes:&p length:sizeof(p) atIndex:4];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 63u) / 64u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return true;
+            }
+        }
+    }
     {
         bool use_k4 = (rows <= 1024u && cols >= 1024u && (cols % 1024u) == 0u &&
                        inputs <= (rows <= 512u ? 8u : 4u));
