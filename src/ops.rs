@@ -4481,7 +4481,7 @@ mod tests {
         let x: Vec<f32> = (0..total).map(|i| ((i as f32 * 0.37).sin() * 2.1)).collect();
 
         // 1) Weightless NoPE (rope_theta = 0.0)
-        let mut b_nope = upload_f32(&gpu, &x);
+        let b_nope = upload_f32(&gpu, &x);
         let mut tape = OpsTape::default();
         tape.qk_norm_rope_ex(b_nope.as_buf(), None, true, None, count, n_heads, hd, base_pos, eps, 0.0);
         tape.execute(&gpu, &[]).unwrap();
@@ -4512,7 +4512,7 @@ mod tests {
         meta.parents[3] = 1; meta.depths[3] = 2;
         let mut b_meta = OpsBuffer::new(&gpu, std::mem::size_of::<OpsTreeMeta>(), true).unwrap();
         b_meta.as_mut_slice::<OpsTreeMeta>(1)[0] = meta;
-        let mut b_rope = upload_f32(&gpu, &x);
+        let b_rope = upload_f32(&gpu, &x);
         tape.clear();
         tape.qk_norm_rope_ex(
             b_rope.as_buf(),
@@ -4546,6 +4546,159 @@ mod tests {
                     assert!((got_rope[off + half + d] - w1).abs() < 1e-5, "rope hi t={t} h={h} d={d}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ops_lm_head_greedy_and_batch_hyb_cols6656_parity() {
+        let gpu = Linear::new().unwrap();
+        let cols = 6656usize;
+        let vocab = 1024usize;
+        let g = cols / 64;
+        let count = 16usize;
+
+        // Build deterministic 4-bit affine g64 BF16 weight matrix [vocab, cols].
+        let mut codes = vec![0u8; vocab * (cols / 2)];
+        let mut scales = vec![0u8; vocab * g * 2];
+        let mut biases = vec![0u8; vocab * g * 2];
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits(u32::from(u) << 16) };
+        for r in 0..vocab {
+            for gr in 0..g {
+                let su = f32_to_bf16(0.01 + ((r * 7 + gr * 13) % 17) as f32 * 0.002);
+                let bu = f32_to_bf16(-0.08 + ((r * 3 + gr * 5) % 11) as f32 * 0.005);
+                let si = (r * g + gr) * 2;
+                scales[si..si + 2].copy_from_slice(&su.to_le_bytes());
+                biases[si..si + 2].copy_from_slice(&bu.to_le_bytes());
+            }
+            for b in 0..(cols / 2) {
+                let lo = ((r * 31 + b * 17) % 16) as u8;
+                let hi = ((r * 19 + b * 23 + 5) % 16) as u8;
+                codes[r * (cols / 2) + b] = lo | (hi << 4);
+            }
+        }
+        let aff = crate::linear::Affine {
+            bits: 4,
+            group: 64,
+            dtype: safetensors::Dtype::BF16,
+            scales: &scales,
+            biases: &biases,
+        };
+        let packed = gpu.pack(cols, &codes, Some(aff), 64 << 20).unwrap();
+        let mat = crate::checkpoint::Matrix {
+            width: cols,
+            rows: vocab,
+            dtype: safetensors::Dtype::U32,
+            data: &codes,
+            affine: Some(aff),
+            quant: None,
+            native_quant: None,
+            packed: Some(&packed),
+        };
+        let proj = NativeProjection::matrix(&mat).unwrap();
+
+        let mut x = vec![0.0f32; count * cols];
+        for t in 0..count {
+            for c in 0..cols {
+                x[t * cols + c] = (((t * 131 + c * 17) as f32) * 0.013).sin() * 0.5;
+            }
+        }
+        let b_x = upload_f32(&gpu, &x);
+        let b_xh = OpsBuffer::new(&gpu, count * cols * 2, false).unwrap();
+        let b_xs = OpsBuffer::new(&gpu, count * g * 4, false).unwrap();
+        let n_tiles = vocab.div_ceil(512);
+        let b_wids = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+        let b_wvals = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+        let b_lg = OpsBuffer::new(&gpu, vocab.max(cols) * 4, true).unwrap();
+        let softcap = 20.0f32;
+
+        // CPU oracle for all 16 tokens
+        let mut oracle_ids = vec![0u32; count];
+        let mut oracle_vals = vec![0.0f32; count];
+        for t in 0..count {
+            let xt = &x[t * cols..(t + 1) * cols];
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0u32;
+            for r in 0..vocab {
+                let mut acc = 0.0f64;
+                for gr in 0..g {
+                    let si = (r * g + gr) * 2;
+                    let sc = bf16_to_f32(u16::from_le_bytes([scales[si], scales[si + 1]])) as f64;
+                    let bi = bf16_to_f32(u16::from_le_bytes([biases[si], biases[si + 1]])) as f64;
+                    let base = r * (cols / 2) + gr * 32;
+                    let mut gs = 0.0f64;
+                    for i in 0..32 {
+                        let byte = codes[base + i];
+                        let w0 = (byte & 15) as f64 * sc + bi;
+                        let w1 = (byte >> 4) as f64 * sc + bi;
+                        gs += w0 * xt[gr * 64 + 2 * i] as f64 + w1 * xt[gr * 64 + 2 * i + 1] as f64;
+                    }
+                    acc += gs;
+                }
+                let mut v = acc as f32;
+                if softcap > 0.0 {
+                    v = (v / softcap).clamp(-20.0, 20.0).tanh() * softcap;
+                }
+                if v > best_v || (v == best_v && (r as u32) < best_i) {
+                    best_v = v;
+                    best_i = r as u32;
+                }
+            }
+            oracle_ids[t] = best_i;
+            oracle_vals[t] = best_v;
+        }
+
+        // 1) Test lm_head_greedy (M=1, cols=6656)
+        let mut tape = OpsTape::default();
+        tape.lm_head_greedy(
+            proj,
+            b_x.as_buf(),
+            b_wids.as_buf(),
+            b_wvals.as_buf(),
+            b_lg.as_buf(),
+            vocab,
+            vocab,
+            softcap,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+        let wids1 = b_wids.as_slice::<u32>(n_tiles);
+        let wvals1 = b_wvals.as_slice::<f32>(n_tiles);
+        let (mut bv1, mut bi1) = (f32::NEG_INFINITY, 0u32);
+        for (&id, &v) in wids1.iter().zip(wvals1.iter()) {
+            if v > bv1 || (v == bv1 && id < bi1) { bv1 = v; bi1 = id; }
+        }
+        assert_eq!(bi1, oracle_ids[0], "lm_head_greedy id mismatch: got {bi1} ({bv1}) vs {} ({})", oracle_ids[0], oracle_vals[0]);
+        assert!((bv1 - oracle_vals[0]).abs() < 1e-2, "lm_head_greedy val diff={}", (bv1 - oracle_vals[0]).abs());
+
+        // 2) Test lm_head_batch (M=16, cols=6656)
+        tape.clear();
+        tape.lm_head_batch(
+            proj,
+            b_x.as_buf(),
+            b_xh.as_buf(),
+            b_xs.as_buf(),
+            Some(b_wids.as_buf()),
+            Some(b_wvals.as_buf()),
+            None,
+            b_lg.as_buf(),
+            count,
+            cols,
+            vocab,
+            vocab,
+            false,
+            softcap,
+            n_tiles,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+        let wids = b_wids.as_slice::<u32>(count * n_tiles);
+        let wvals = b_wvals.as_slice::<f32>(count * n_tiles);
+        for t in 0..count {
+            let (mut bv, mut bi) = (f32::NEG_INFINITY, 0u32);
+            for (&id, &v) in wids[t * n_tiles..(t + 1) * n_tiles].iter().zip(wvals[t * n_tiles..(t + 1) * n_tiles].iter()) {
+                if v > bv || (v == bv && id < bi) { bv = v; bi = id; }
+            }
+            assert_eq!(bi, oracle_ids[t], "lm_head_batch t={t} id mismatch: got {bi} ({bv}) vs {} ({})", oracle_ids[t], oracle_vals[t]);
+            assert!((bv - oracle_vals[t]).abs() < 2e-2, "lm_head_batch t={t} val diff={}", (bv - oracle_vals[t]).abs());
         }
     }
 }

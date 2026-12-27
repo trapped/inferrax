@@ -984,7 +984,7 @@ impl DFlash2 {
             .unwrap_or(10_000_000.0) as f32;
         let softcap = dflash
             .get("final_logit_softcapping")
-            .or_else(|| target.text().get("final_logit_softcapping"))
+            .or_else(|| cfg.get("final_logit_softcapping"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32;
         let softcap_after = dflash
@@ -1306,7 +1306,7 @@ impl DFlash2 {
             pred_cb,
             succ_cb,
             use_selector: true,
-            vocab_subset: !is_inkling_target,
+            vocab_subset: !is_inkling_target && !is_muse_target,
             throughput_sizing: false,
             min_cum_prob: 0.0,
             min_drafts: 1,

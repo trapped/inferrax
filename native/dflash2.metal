@@ -2409,3 +2409,86 @@ kernel void dflash_topk_merge(device const TopKEntry *tiles [[buffer(0)]],
         if (lane < s.k) out[ulong(row) * s.k + lane] = {my_val, my_id};
     }
 }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+// Metal 4.0 double-buffered Hybrid TG-Dequant + FP16 matmul2d head for DFlash2 on M4 Max (drafts = 1..15).
+struct DFlashU4HeadParams {
+    uint cols, rows, m, splits;
+    float silu_scale;
+};
+
+static inline void dflash_hyb_load_u4_64x64(device const uchar *W,
+                                            device const ushort *S,
+                                            device const ushort *B,
+                                            threadgroup half *W_tg,
+                                            uint n0, uint k0, uint N, uint K, uint tid) {
+    uint r_base = tid >> 2;
+    uint chunk = tid & 3u;
+    uint G = K >> 6;
+    uint g = k0 >> 6;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint r_loc = r_base + pass * 32u;
+        uint rg = min(n0 + r_loc, N - 1u);
+        threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+        half sc = half(dflash_bf16(S[ulong(rg) * G + g]));
+        half bi = half(dflash_bf16(B[ulong(rg) * G + g]));
+        device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
+        ushort4 pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
+        dst4[0] = half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u) * sc + bi;
+        dst4[1] = half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u) * sc + bi;
+        dst4[2] = half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u) * sc + bi;
+        dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
+    }
+}
+
+kernel void dflash_u4_head_hyb_16x64(device half *x_h [[buffer(0)]],
+                                     device const uchar *w_u4 [[buffer(1)]],
+                                     device const ushort *scales [[buffer(2)]],
+                                     device const ushort *biases [[buffer(3)]],
+                                     device float *y [[buffer(4)]],
+                                     constant DFlashU4HeadParams &p [[buffer(5)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64]; // 16 KB double-buffered
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 16u;
+    if (n0 >= p.rows || m0 >= p.m) return;
+    int n_rem = int(min(64u, p.rows - n0));
+    int m_len = int(min(16u, p.m - m0));
+    int K = int(p.cols);
+    constexpr int BM = 16, BN = 64, BK = 64, NSG = 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h + ulong(m0) * K, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto tW0 = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(W_tg[0], extents<int, BK, BN>());
+    auto tW1 = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(W_tg[1], extents<int, BK, BN>());
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    dflash_hyb_load_u4_64x64(w_u4, scales, biases, W_tg[0], n0, 0u, p.rows, p.cols, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int buf = 0;
+    for (uint k0 = 0u; k0 < p.cols; k0 += 64u) {
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            x_h + ulong(m0) * K + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+        if (buf == 0) op.run(tA, tW0, acc);
+        else          op.run(tA, tW1, acc);
+        uint nk = k0 + 64u;
+        if (nk < p.cols) {
+            dflash_hyb_load_u4_64x64(w_u4, scales, biases, W_tg[buf ^ 1], n0, nk, p.rows, p.cols, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1;
+        }
+    }
+
+    auto tY = tensor<device float, dextents<int, 2>, tensor_inline>(
+        y + ulong(m0) * p.rows + n0, dextents<int, 2>(n_rem, m_len), array<int, 2>{1, int(p.rows)});
+    acc.store(tY);
+}
+#endif

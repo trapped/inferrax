@@ -703,8 +703,10 @@ kernel void ops_affine4_multi_batch_nax(constant OpsMultiAff4Params &p [[buffer(
     threadgroup float smem[16 * 64];
     ops_aff4_mb_u4nax_impl<16>(p, smem, tgid, tid);
 }
+#endif
 
-// High-BW double-buffered Hybrid TG-Dequant + FP16 NAX multi-projection Affine 4-bit g64 kernel (count = 1..16):
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+// High-BW double-buffered Hybrid TG-Dequant + FP16 matmul2d multi-projection Affine 4-bit g64 kernel (count = 1..16):
 // BM=16, BN=64, BK=64, NSG=4 (128 threads, 16 KB W_tg[2][64*64]), folds scale+bias into W_tg (0 x_sum, 0 bacc!),
 // direct vectorized acc.store(tY), flat ~2.0 ms across count = 1..16 and 100% bit-exact across count = 1..16!
 inline void ops_load_u4_64x64(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
@@ -1328,11 +1330,11 @@ kernel void ops_affine4_greedy_head(device const float *x [[buffer(0)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half x_tg[4096];
-    threadgroup float x_gsum[64];
+    threadgroup half x_tg[8192];
+    threadgroup float x_gsum[128];
     threadgroup float sm_v[8];
     threadgroup uint sm_i[8];
-    if (p.cols > 4096u) return;
+    if (p.cols > 8192u) return;
 
     uint cols4 = p.cols >> 2;
     uint ng = p.cols >> 6;
@@ -13579,6 +13581,151 @@ kernel void ops_affine4_batch_head(device const half *x_h [[buffer(0)]],
         }
     }
 }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+// Metal 4.0 Hybrid TG-Dequant + FP16 matmul2d batched Affine 4-bit g64 LM Head (M = 1..16, BM=16 BN=64 BK=64 NSG=4).
+// Uses standard Metal 4.0 tensor_ops::matmul2d (zero uint4b_format required) -> fast on M4 Max as well as Apple10!
+// Grid: ((unpadded_vocab + 511) / 512, 1, 1), TG = 128 (4 SIMDs), 20 KB SRAM total.
+static inline void ops_bh_load_u4_64x64(device const uchar *W,
+                                        device const ushort *S,
+                                        device const ushort *B,
+                                        threadgroup half *W_tg,
+                                        uint n0, uint k0, uint N, uint K, uint tid) {
+    uint r_base = tid >> 2; // 0..31
+    uint chunk = tid & 3u;  // 0..3 (16 elems each = 64 cols)
+    uint G = K >> 6;
+    uint g = k0 >> 6;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint r_loc = r_base + pass * 32u;
+        uint rg = min(n0 + r_loc, N - 1u);
+        threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+        half sc = half(unpack_bf16_1(S[ulong(rg) * G + g]));
+        half bi = half(unpack_bf16_1(B[ulong(rg) * G + g]));
+        device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
+        ushort4 pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
+        dst4[0] = half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u) * sc + bi;
+        dst4[1] = half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u) * sc + bi;
+        dst4[2] = half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u) * sc + bi;
+        dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
+    }
+}
+
+kernel void ops_affine4_batch_head_hyb(device half *x_h [[buffer(0)]],
+                                       device const float *x_sum [[buffer(1)]],
+                                       device const uchar *w_base [[buffer(2)]],
+                                       device const ushort *s_base [[buffer(3)]],
+                                       device const ushort *b_base [[buffer(4)]],
+                                       device uint *win_ids [[buffer(5)]],
+                                       device float *win_vals [[buffer(6)]],
+                                       device half *logits_f16 [[buffer(7)]],
+                                       constant OpsBatchHeadParams &p [[buffer(8)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    (void)x_sum;
+    threadgroup half W_tg[2][64 * 64]; // 16 KB double-buffered
+    threadgroup float smem[16 * 64];   // 4 KB output tile (20 KB total)
+    uint n = p.count;
+    if (n == 0u || n > 16u) return;
+
+    int K = int(p.cols);
+    int m_len = int(n);
+    constexpr int BM = 16, BN = 64, BK = 64, NSG = 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto tW0 = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(W_tg[0], extents<int, BK, BN>());
+    auto tW1 = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(W_tg[1], extents<int, BK, BN>());
+    auto tC = tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>(smem, extents<int, BN, BM>());
+
+    float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    uint  bi[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint tile_start = tgid * 512u;
+
+    for (uint sub = 0u; sub < 8u; ++sub) {
+        uint n0 = tile_start + sub * 64u;
+        if (n0 >= p.unpadded_vocab) break;
+        int n_rem = int(min(64u, p.unpadded_vocab - n0));
+
+        auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+        ops_bh_load_u4_64x64(w_base, s_base, b_base, W_tg[0], n0, 0u, p.unpadded_vocab, p.cols, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int buf = 0;
+        for (uint k0 = 0u; k0 < p.cols; k0 += 64u) {
+            auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+                x_h + ulong(k0), dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+            if (buf == 0) op.run(tA, tW0, acc);
+            else          op.run(tA, tW1, acc);
+            uint nk = k0 + 64u;
+            if (nk < p.cols) {
+                ops_bh_load_u4_64x64(w_base, s_base, b_base, W_tg[buf ^ 1], n0, nk, p.unpadded_vocab, p.cols, tid);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                buf ^= 1;
+            }
+        }
+
+        acc.store(tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (p.write_f16 != 0u) {
+            uint total_out = n * uint(n_rem);
+            for (uint idx = tid; idx < total_out; idx += 128u) {
+                uint r = idx / uint(n_rem);
+                uint cc = idx - r * uint(n_rem);
+                logits_f16[ulong(r) * p.unpadded_vocab + n0 + cc] =
+                    half(clamp(smem[r * 64u + cc], -65504.0f, 65504.0f));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint s_i = 0u; s_i < 4u; ++s_i) {
+                uint tk = sg + s_i * 4u;
+                if (tk < n) {
+                    #pragma clang loop unroll(full)
+                    for (uint col_j = 0u; col_j < 2u; ++col_j) {
+                        uint cc = lane + col_j * 32u;
+                        if (int(cc) < n_rem) {
+                            float v = smem[tk * 64u + cc];
+                            if (p.softcap > 0.0f) v = ops_tanh(v / p.softcap) * p.softcap;
+                            uint r_id = n0 + cc;
+                            if (v > bv[s_i] || (v == bv[s_i] && r_id < bi[s_i])) { bv[s_i] = v; bi[s_i] = r_id; }
+                        }
+                    }
+                }
+            }
+        }
+        if (sub + 1u < 8u && n0 + 64u < p.unpadded_vocab) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (p.write_f16 != 0u) return;
+    #pragma clang loop unroll(full)
+    for (uint s_i = 0u; s_i < 4u; ++s_i) {
+        uint tk = sg + s_i * 4u;
+        if (tk < n) {
+            float v = bv[s_i];
+            uint id = bi[s_i];
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                float ov = simd_shuffle_down(v, off);
+                uint oi = simd_shuffle_down(id, off);
+                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+            }
+            if (lane == 0u) {
+                win_vals[ulong(tk) * p.n_tiles + tgid] = v;
+                win_ids[ulong(tk) * p.n_tiles + tgid] = id;
+            }
+        }
+    }
+}
+#endif
 
 #if __METAL_VERSION__ >= 410 && defined(__HAVE_TENSOR__) && defined(__HAVE_PACKED_NUMERIC__)
 // Metal 4.1 Hardware uint4b_format NAX batched Affine 4-bit g64 LM Head (M = 1..16, BM=16 BN=128 BK=64 NSG=4, 8 KB SRAM!).

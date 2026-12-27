@@ -2581,15 +2581,6 @@ impl Checkpoint {
         } else if self.has("model.embed_norm.weight") {
             "model.embed_norm.weight"
         } else {
-            let text = self.text();
-            let mt = text.get("model_type").and_then(Value::as_str).unwrap_or("");
-            if matches!(mt, "muse_glimmer" | "muse_glimmer_text") {
-                let hidden = text.get("hidden_size").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let eps = text.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32;
-                if hidden > 0 {
-                    return Ok(Some((vec![1.0f32; hidden], eps)));
-                }
-            }
             return Ok(None);
         };
         let eps = self
