@@ -186,7 +186,7 @@ typedef struct {
     uint32_t vocab, tiles, k, prefix, tail_start;
 } DFlashTopKShape;
 
-enum { DFlashChunk = 8, DFlashTopKTiles = 256 };
+enum { DFlashChunk = 16, DFlashTopKTiles = 256 };
 
 static inline bool dflash_uses_quant_engine(DFlash2Config c) {
     return c.weight_format != QuantFmtBf16 &&
@@ -427,6 +427,18 @@ static void encode_dflash_gemm_ex(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLCom
         return;
     }
     uint32_t weight_bits = c.weight_bits;
+    if (inputs > 8u) {
+        size_t x_elem = x_f16 ? sizeof(uint16_t) : sizeof(float);
+        for (uint32_t done = 0u; done < inputs; done += 8u) {
+            uint32_t chunk = MIN(8u, inputs - done);
+            encode_dflash_gemm_ex(linear, df, encoder, x_f16,
+                                  x_buf, x_off + (size_t)done * cols * x_elem,
+                                  w_buf, w_off, tensor_scale,
+                                  y_buf, y_off + (size_t)done * rows * sizeof(float),
+                                  cols, rows, chunk, allow_work);
+        }
+        return;
+    }
     DFlashGemmShape s = {cols, rows, inputs, x_f16};
     if (weight_bits == 4 || weight_bits == 8) {
         size_t sc_off = 0, bi_off = 0;
@@ -576,7 +588,7 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
                                id<MTLBuffer> x_h_buf, size_t x_h_off,
                                size_t count, size_t drafts) {
     Layout s = lm_head->layout;
-    bool packed4 = slice.direct && drafts >= 1 && drafts <= 8 && s.quant_fmt == 0u &&
+    bool packed4 = slice.direct && drafts >= 1 && drafts <= 16 && s.quant_fmt == 0u &&
         s.bits == 4 && s.format == 2 && s.group == 64 && s.cols % 256 == 0 &&
         count >= 1024 && count % 2 == 0;
     if (packed4 && drafts >= 3 && linear->u4_nax_half_128_xsum && linear->u4_nax_xsum_h &&
@@ -620,7 +632,7 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (packed4 && count % 4 == 0) {
+    if (packed4 && drafts <= 8 && count % 4 == 0) {
         s.lane_tile = (uint32_t)count;
         id<MTLBuffer> weights = (__bridge id<MTLBuffer>)lm_head->packed;
         id<MTLComputePipelineState> p = linear->pipelines[DFlashHeadHalf + (drafts - 1)];
@@ -672,6 +684,18 @@ static void encode_dflash_swiglu(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLComp
         return;
     }
     uint32_t weight_bits = c.weight_bits;
+    if (inputs > 8u) {
+        size_t elem = (weight_bits == 4 || weight_bits == 8) ? sizeof(uint16_t) : sizeof(float);
+        for (uint32_t done = 0u; done < inputs; done += 8u) {
+            uint32_t chunk = MIN(8u, inputs - done);
+            encode_dflash_swiglu(linear, df, encoder,
+                                 x_buf, x_off + (size_t)done * cols * elem,
+                                 w_buf, wg_off, ts_g, wu_off, ts_u,
+                                 y_buf, y_off + (size_t)done * rows * elem,
+                                 cols, rows, chunk);
+        }
+        return;
+    }
     DFlashGemmShape s = {cols, rows, inputs, (weight_bits == 4 || weight_bits == 8) ? 1u : 0u};
     if (weight_bits == 4 || weight_bits == 8) {
         size_t gs_off = 0, gb_off = 0, us_off = 0, ub_off = 0;

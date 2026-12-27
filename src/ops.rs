@@ -1777,16 +1777,37 @@ impl OpsTape {
         eps: f32,
         rope_theta: f32,
     ) {
+        self.qk_norm_rope_ex(buf, gamma, false, None, count, n_heads, head_dim, base_pos, eps, rope_theta);
+    }
+
+    /// Extended per-head RMSNorm (none, weighted, or weightless) + optional RoPE (`rope_theta <= 0` => NoPE)
+    /// with optional speculative `tree_meta` depth positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_ex(
+        &mut self,
+        buf: OpsBuf,
+        gamma: Option<OpsBuf>,
+        weightless_norm: bool,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) {
         let mut c = Self::blank(OP_QK_NORM_ROPE);
+        c.flags = u32::from(tree_meta.is_some());
         c.b[0] = buf;
         c.b[1] = gamma.unwrap_or(OpsBuf::NULL);
+        c.b[2] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             qk_rope: OpsQkRopeParams {
                 count: count as u32,
                 n_heads: n_heads as u32,
                 head_dim: head_dim as u32,
                 base_pos: base_pos as u32,
-                has_norm: u32::from(gamma.is_some()),
+                has_norm: if gamma.is_some() { 1 } else if weightless_norm { 2 } else { 0 },
                 eps,
                 rope_theta,
                 pad0: 0,
@@ -4448,6 +4469,82 @@ mod tests {
                 let ref_h: Vec<f32> = (0..h).map(|k| raw[k] * inv * en[k] + sb[k] + rc[k]).collect();
                 let d = max_abs_diff(b_hc.as_slice::<f32>(h), &ref_h);
                 assert!(d < 1e-4, "n2_draft_embed_norm tier_tok={tok} imm={use_imm} diff={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn ops_qk_norm_rope_ex_weightless_nope_and_tree_rope() {
+        let gpu = Linear::new().unwrap();
+        let (count, n_heads, hd, base_pos, eps) = (4usize, 3usize, 128usize, 17usize, 1e-5f32);
+        let total = count * n_heads * hd;
+        let x: Vec<f32> = (0..total).map(|i| ((i as f32 * 0.37).sin() * 2.1)).collect();
+
+        // 1) Weightless NoPE (rope_theta = 0.0)
+        let mut b_nope = upload_f32(&gpu, &x);
+        let mut tape = OpsTape::default();
+        tape.qk_norm_rope_ex(b_nope.as_buf(), None, true, None, count, n_heads, hd, base_pos, eps, 0.0);
+        tape.execute(&gpu, &[]).unwrap();
+        let got_nope = b_nope.as_slice::<f32>(total);
+        for t in 0..count {
+            for h in 0..n_heads {
+                let off = (t * n_heads + h) * hd;
+                let sq: f64 = x[off..off + hd].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                let inv = (sq / hd as f64 + eps as f64).sqrt().recip();
+                for d in 0..hd {
+                    let want = (x[off + d] as f64 * inv) as f32;
+                    let diff = (got_nope[off + d] - want).abs();
+                    assert!(diff < 1e-5, "nope t={t} h={h} d={d} diff={diff}");
+                }
+            }
+        }
+
+        // 2) Weightless RoPE with tree_meta depths [0, 1, 1, 2]
+        let theta = 500_000.0f32;
+        let mut meta = OpsTreeMeta {
+            tree_mode: 1,
+            parents: [-1; 16],
+            depths: [0; 16],
+            anc_mask: [0; 16],
+        };
+        meta.parents[1] = 0; meta.depths[1] = 1;
+        meta.parents[2] = 0; meta.depths[2] = 1;
+        meta.parents[3] = 1; meta.depths[3] = 2;
+        let mut b_meta = OpsBuffer::new(&gpu, std::mem::size_of::<OpsTreeMeta>(), true).unwrap();
+        b_meta.as_mut_slice::<OpsTreeMeta>(1)[0] = meta;
+        let mut b_rope = upload_f32(&gpu, &x);
+        tape.clear();
+        tape.qk_norm_rope_ex(
+            b_rope.as_buf(),
+            None,
+            true,
+            Some(b_meta.as_buf()),
+            count,
+            n_heads,
+            hd,
+            base_pos,
+            eps,
+            theta,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+        let got_rope = b_rope.as_slice::<f32>(total);
+        let half = hd / 2;
+        for t in 0..count {
+            let pos = (base_pos + meta.depths[t] as usize) as f64;
+            for h in 0..n_heads {
+                let off = (t * n_heads + h) * hd;
+                let sq: f64 = x[off..off + hd].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                let inv = (sq / hd as f64 + eps as f64).sqrt().recip();
+                for d in 0..half {
+                    let a = x[off + d] as f64 * inv;
+                    let b = x[off + half + d] as f64 * inv;
+                    let ang = pos * (theta as f64).powf(-(d as f64) * 2.0 / hd as f64);
+                    let (s, c) = ang.sin_cos();
+                    let w0 = (a * c - b * s) as f32;
+                    let w1 = (b * c + a * s) as f32;
+                    assert!((got_rope[off + d] - w0).abs() < 1e-5, "rope lo t={t} h={h} d={d}");
+                    assert!((got_rope[off + half + d] - w1).abs() < 1e-5, "rope hi t={t} h={h} d={d}");
+                }
             }
         }
     }

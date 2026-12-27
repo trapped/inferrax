@@ -1255,6 +1255,31 @@ impl Checkpoint {
                     }
                 }
                 return Ok(out.len());
+            } else if q.bits == 4 && q.group == 128 && q.dtype == Dtype::BF16 && m.width.is_multiple_of(128) {
+                let s_bytes = row_bytes(q.scales, m.rows, row);
+                let b_bytes = row_bytes(q.biases, m.rows, row);
+                dst.resize(start + m.width, 0.0);
+                let out = &mut dst[start..];
+                for g in 0..(m.width / 128) {
+                    let s = f32::from_bits(u32::from(u16::from_le_bytes([s_bytes[2 * g], s_bytes[2 * g + 1]])) << 16);
+                    let b = f32::from_bits(u32::from(u16::from_le_bytes([b_bytes[2 * g], b_bytes[2 * g + 1]])) << 16);
+                    if !s.is_finite() || !b.is_finite() || !(15.0 * s + b).is_finite() {
+                        return Err("non-finite checkpoint values".into());
+                    }
+                    let chunk = &bytes[g * 64..(g + 1) * 64];
+                    let gout = &mut out[g * 128..(g + 1) * 128];
+                    for (pair, &byte) in gout.chunks_exact_mut(2).zip(chunk) {
+                        pair[0] = (byte & 15) as f32 * s + b;
+                        pair[1] = (byte >> 4) as f32 * s + b;
+                    }
+                }
+                if let Some(prism) = &self.prism {
+                    prism.embedding(&format!("{base}.weight"), out)?;
+                    if !out.iter().all(|v| v.is_finite()) {
+                        return Err(format!("non-finite embedding row {row} in {base}"));
+                    }
+                }
+                return Ok(out.len());
             } else if q.bits == 8 && q.group == 64 && q.dtype == Dtype::BF16 && m.width.is_multiple_of(64) {
                 let s_bytes = row_bytes(q.scales, m.rows, row);
                 let b_bytes = row_bytes(q.biases, m.rows, row);
@@ -2556,6 +2581,15 @@ impl Checkpoint {
         } else if self.has("model.embed_norm.weight") {
             "model.embed_norm.weight"
         } else {
+            let text = self.text();
+            let mt = text.get("model_type").and_then(Value::as_str).unwrap_or("");
+            if matches!(mt, "muse_glimmer" | "muse_glimmer_text") {
+                let hidden = text.get("hidden_size").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let eps = text.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32;
+                if hidden > 0 {
+                    return Ok(Some((vec![1.0f32; hidden], eps)));
+                }
+            }
             return Ok(None);
         };
         let eps = self

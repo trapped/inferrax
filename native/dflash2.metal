@@ -1473,7 +1473,7 @@ kernel void dflash_attn(device const float *q [[buffer(0)]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint STRIPES = 4;
     threadgroup float tg_acc[STRIPES * 128];
-    threadgroup float tg_pk[8 * 128];
+    threadgroup float tg_pk[16 * 128];
     threadgroup float tg_q[128];
     threadgroup float tg_best[STRIPES];
     threadgroup float tg_sum[STRIPES];
@@ -1618,7 +1618,7 @@ kernel void dflash_attn_128(device const float *q [[buffer(0)]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint STRIPES = 4;
     threadgroup float tg_acc[2 * STRIPES * 128];
-    threadgroup float tg_pk[8 * 128];
+    threadgroup float tg_pk[16 * 128];
     threadgroup float tg_q[2 * 128];
     threadgroup float tg_best[2 * STRIPES];
     threadgroup float tg_sum[2 * STRIPES];
@@ -1734,7 +1734,7 @@ kernel void dflash_attn_128_q4(device const float *q [[buffer(0)]],
     constexpr uint QH = 4;
     constexpr uint STRIPES = 8;
     threadgroup float tg_acc[QH * STRIPES * 128];
-    threadgroup float tg_pk[8 * 128];
+    threadgroup float tg_pk[16 * 128];
     threadgroup float tg_q[QH * 128];
     threadgroup float tg_best[QH * STRIPES];
     threadgroup float tg_sum[QH * STRIPES];

@@ -13,6 +13,7 @@ mod linear;
 mod prism;
 pub mod quant;
 mod mistral5;
+mod muse_glimmer;
 pub mod neutrino2;
 pub mod ops;
 mod qwen;

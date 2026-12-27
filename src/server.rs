@@ -171,6 +171,8 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
         if low_ram { 3072 << 20 } else { 4096 << 20 }
     } else if matches!(model_type, "inkling2_loop" | "inkling2_loop_text") {
         2048 << 20
+    } else if matches!(model_type, "muse_glimmer" | "muse_glimmer_text") {
+        if low_ram { 20_480 << 20 } else { 32_768 << 20 }
     } else if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
         if low_ram { 6144 << 20 } else { 10240 << 20 }
     } else if qwen4_wide_shared {
@@ -178,7 +180,7 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     } else {
         2048 << 20
     };
-    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
+    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "muse_glimmer" | "muse_glimmer_text") {
         0
     } else {
         default_expert_cache_bytes()
@@ -270,6 +272,7 @@ impl ChatFormatter {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::Raw => "raw",
         }
     }
@@ -338,6 +341,7 @@ enum TemplateKind {
     ChatMl,
     Mistral,
     Inkling2,
+    MuseGlimmer,
     Raw,
 }
 
@@ -433,7 +437,9 @@ impl ChatTokenizer {
         let ink_content_xml = tokenizer.token_to_id("<|content_xml|>");
         let ink_content_tool_json = tokenizer.token_to_id("<|content_invoke_tool_json|>");
 
-        let kind = if model_type.starts_with("inkling2")
+        let kind = if model_type.starts_with("muse_glimmer") {
+            TemplateKind::MuseGlimmer
+        } else if model_type.starts_with("inkling2")
             && ink_msg_sys.is_some()
             && ink_msg_user.is_some()
             && ink_msg_model.is_some()
@@ -1139,6 +1145,62 @@ impl ChatTokenizer {
                     ids.push(m_model);
                     ids.push(c_text);
                 }
+                initial_think_close = None;
+            }
+            TemplateKind::MuseGlimmer => {
+                let bos_id = self.tokenizer.token_to_id("<|begin_of_text|>").unwrap_or(200_000);
+                let mut text = String::new();
+                let mut sys_parts: Vec<String> = Vec::new();
+                if !extra_sys.is_empty() {
+                    sys_parts.push(extra_sys.trim().to_owned());
+                }
+                let mut rest_start = 0usize;
+                if let Some(first) = messages.first() {
+                    if matches!(first.role.as_str(), "system" | "developer") {
+                        sys_parts.push(first.content.clone());
+                        rest_start = 1;
+                    }
+                }
+                let strength = match effort {
+                    "off" | "low" => "8",
+                    "medium" => "32",
+                    "high" => "256",
+                    _ => "512",
+                };
+                sys_parts.push(format!("Reasoning strength: {strength}."));
+                sys_parts.push("# Valid recipients: \"self\", \"commentary\", \"user\".".to_owned());
+                text.push_str("<|start|>system<|message|>");
+                text.push_str(&sys_parts.join("\n\n"));
+                text.push_str("<|eot|>");
+                for msg in &messages[rest_start..] {
+                    match msg.role.as_str() {
+                        "assistant" => {
+                            if !msg.reasoning.is_empty() {
+                                text.push_str("<|start|>assistant to=self<|message|>");
+                                text.push_str(&msg.reasoning);
+                                text.push_str("<|eom|>");
+                            }
+                            text.push_str("<|start|>assistant to=user<|message|>");
+                            text.push_str(&msg.content);
+                            text.push_str("<|eot|>");
+                        }
+                        "system" | "developer" => {
+                            text.push_str("<|start|>");
+                            text.push_str(&msg.role);
+                            text.push_str("<|message|>");
+                            text.push_str(&msg.content);
+                            text.push_str("<|eot|>");
+                        }
+                        _ => {
+                            text.push_str("<|start|>user<|message|>");
+                            text.push_str(&msg.content);
+                            text.push_str("<|eot|>");
+                        }
+                    }
+                }
+                text.push_str("<|start|>assistant");
+                ids.push(bos_id);
+                ids.extend(self.encode_plain(&text)?);
                 initial_think_close = None;
             }
             TemplateKind::Raw => {
@@ -2825,6 +2887,7 @@ impl Server {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::Raw => "raw",
         }
     }
@@ -3324,6 +3387,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::ChatMl => "chatml",
                 TemplateKind::Mistral => "mistral",
                 TemplateKind::Inkling2 => "inkling2",
+                TemplateKind::MuseGlimmer => "muse_glimmer",
                 TemplateKind::Raw => "raw",
             };
             let mut health = json!({
@@ -3438,6 +3502,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     TemplateKind::ChatMl => "chatml",
                     TemplateKind::Mistral => "mistral",
                     TemplateKind::Inkling2 => "inkling2",
+                    TemplateKind::MuseGlimmer => "muse_glimmer",
                     TemplateKind::Raw => "raw",
                 }
                 .to_owned(),

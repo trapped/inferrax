@@ -1152,7 +1152,7 @@ kernel void ops_affine4_multi_batch(constant OpsMultiAff4Params &p [[buffer(0)]]
     threadgroup float inv_rms_tg[8];
     threadgroup float sm_sq[8][4];
     uint n = p.count;
-    if (n == 0u || n > 8u || tgid >= p.total_tg_x || p.cols > 4096u) return;
+    if (n == 0u || n > 8u || tgid >= p.total_tg_x) return;
 
     uint pidx = 0u;
     uint prev_tg = 0u;
@@ -13274,11 +13274,13 @@ struct OpsQkRopeParams {
     uint pad0;
 };
 
-// In-place per-head RMSNorm (shared `gamma[head_dim]`) + NeoX half-split RoPE.
+// In-place per-head RMSNorm (has_norm: 0=none, 1=weighted gamma[head_dim], 2=weightless)
+// + optional NeoX half-split RoPE (rope_theta <= 0.0 => NoPE) with tree-aware positions.
 // Grid: (n_heads, count, 1), TG = 32 (1 SIMD/head, supports head_dim <= 256 even).
 kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
                              device const float *gamma [[buffer(1)]],
                              constant OpsQkRopeParams &p [[buffer(2)]],
+                             constant OpsTreeMeta &tree [[buffer(3)]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]]) {
     uint h = tgid.x;
@@ -13301,18 +13303,25 @@ kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
         }
     }
     float inv = (p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f;
-    float pos = float(p.base_pos + t);
+    uint rel_pos = (tree.tree_mode != 0u) ? uint(tree.depths[t]) : t;
+    float pos = float(p.base_pos + rel_pos);
     float inv_hd = 2.0f / float(p.head_dim);
+    bool do_rope = p.rope_theta > 0.0f;
     for (uint e = 0u; e < pairs; ++e) {
         uint d = e * 32u + lane;
         if (d < half_hd) {
-            float a = lo[e] * inv * ((p.has_norm != 0u) ? gamma[d] : 1.0f);
-            float b = hi[e] * inv * ((p.has_norm != 0u) ? gamma[half_hd + d] : 1.0f);
-            float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
-            float s = sin(ang);
-            float c = cos(ang);
-            buf[base + d]           = a * c - b * s;
-            buf[base + half_hd + d] = b * c + a * s;
+            float a = lo[e] * inv * ((p.has_norm == 1u) ? gamma[d] : 1.0f);
+            float b = hi[e] * inv * ((p.has_norm == 1u) ? gamma[half_hd + d] : 1.0f);
+            if (do_rope) {
+                float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
+                float s = sin(ang);
+                float c = cos(ang);
+                buf[base + d]           = a * c - b * s;
+                buf[base + half_hd + d] = b * c + a * s;
+            } else {
+                buf[base + d]           = a;
+                buf[base + half_hd + d] = b;
+            }
         }
     }
 }

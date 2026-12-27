@@ -955,8 +955,8 @@ impl DFlash2 {
             .or_else(|| cfg.get("block_size"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (2..=8).contains(&n))
-            .ok_or("DFlash2 block_size must be in 2..=8")?;
+            .filter(|&n| (2..=16).contains(&n))
+            .ok_or("DFlash2 block_size must be in 2..=16")?;
         let window = cfg
             .get("sliding_window")
             .and_then(Value::as_u64)
@@ -984,6 +984,7 @@ impl DFlash2 {
             .unwrap_or(10_000_000.0) as f32;
         let softcap = dflash
             .get("final_logit_softcapping")
+            .or_else(|| target.text().get("final_logit_softcapping"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32;
         let softcap_after = dflash
@@ -1013,6 +1014,10 @@ impl DFlash2 {
         let target_vocab = req_usize(tcfg, "vocab_size")?;
         let target_visits = target.num_layer_visits().max(req_usize(tcfg, "num_hidden_layers")?);
         let valid_vocab_size = target.unpadded_vocab_size().min(vocab_size);
+        let is_muse_target = tcfg
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("muse_glimmer"));
         let is_inkling_target = target.is_inkling2_mtp_target()
             || tcfg
                 .get("model_type")
@@ -1121,12 +1126,86 @@ impl DFlash2 {
                 }
             }
         };
-        let (off_fc, ts_fc) = push_mat(&mut blob, get_tensor("fc.weight", &[h, concat_dim])?, h, concat_dim)?;
+        let push_linear = |blob: &mut Vec<u8>, base_name: &str, rows: usize, cols: usize| -> Result<(usize, f32), String> {
+            let w_name = format!("{base_name}.weight");
+            let t = tensors
+                .tensor(&w_name)
+                .or_else(|_| tensors.tensor(&format!("model.{w_name}")))
+                .map_err(|_| format!("DFlash2 missing tensor {w_name}"))?;
+            if t.dtype() == Dtype::BF16 {
+                if t.shape() != [rows, cols] {
+                    return Err(format!("DFlash2 tensor {w_name} shape {:?} != expected [{rows}, {cols}]", t.shape()));
+                }
+                return push_mat(blob, t.data(), rows, cols);
+            }
+            if t.dtype() == Dtype::U32 && cols % 64 == 0 && t.shape() == [rows, cols / 8] {
+                let s_name = format!("{base_name}.scales");
+                let b_name = format!("{base_name}.biases");
+                let st = tensors
+                    .tensor(&s_name)
+                    .or_else(|_| tensors.tensor(&format!("model.{s_name}")))
+                    .map_err(|_| format!("DFlash2 missing tensor {s_name}"))?;
+                let bt = tensors
+                    .tensor(&b_name)
+                    .or_else(|_| tensors.tensor(&format!("model.{b_name}")))
+                    .map_err(|_| format!("DFlash2 missing tensor {b_name}"))?;
+                let groups = cols / 64;
+                if st.dtype() != Dtype::BF16 || bt.dtype() != Dtype::BF16
+                    || st.shape() != [rows, groups] || bt.shape() != [rows, groups]
+                {
+                    return Err(format!("DFlash2 invalid MLX Q4 scales/biases for {base_name}"));
+                }
+                if weight_format == QuantFormat::Int4Affine && cols % 256 == 0 {
+                    let pad = (256 - blob.len() % 256) % 256;
+                    blob.resize(blob.len() + pad, 0);
+                    let offset = blob.len();
+                    let code_bytes = (rows * (cols / 2)).next_multiple_of(256);
+                    let param_bytes = (rows * groups * 2).next_multiple_of(256);
+                    blob.resize(offset + code_bytes + 2 * param_bytes, 0);
+                    let w_raw = t.data();
+                    let s_raw = st.data();
+                    let b_raw = bt.data();
+                    blob[offset..offset + w_raw.len()].copy_from_slice(w_raw);
+                    let s_off = offset + code_bytes;
+                    let b_off = s_off + param_bytes;
+                    blob[s_off..s_off + s_raw.len()].copy_from_slice(s_raw);
+                    blob[b_off..b_off + b_raw.len()].copy_from_slice(b_raw);
+                    return Ok((offset, 1.0));
+                }
+                // Dequantize MLX 4-bit affine g64 -> BF16 row-major for re-packing.
+                let w_raw = t.data();
+                let s_raw = st.data();
+                let b_raw = bt.data();
+                let mut bf16 = vec![0u8; rows * cols * 2];
+                for r in 0..rows {
+                    let w_row = &w_raw[r * (cols / 2)..(r + 1) * (cols / 2)];
+                    let s_row = &s_raw[r * groups * 2..(r + 1) * groups * 2];
+                    let b_row = &b_raw[r * groups * 2..(r + 1) * groups * 2];
+                    let out_row = &mut bf16[r * cols * 2..(r + 1) * cols * 2];
+                    for g in 0..groups {
+                        let sc = bf16_to_f32(s_row[2 * g], s_row[2 * g + 1]);
+                        let bi = bf16_to_f32(b_row[2 * g], b_row[2 * g + 1]);
+                        let chunk = &w_row[g * 32..(g + 1) * 32];
+                        for (i, &byte) in chunk.iter().enumerate() {
+                            let v0 = (byte & 15) as f32 * sc + bi;
+                            let v1 = (byte >> 4) as f32 * sc + bi;
+                            let o0 = (g * 64 + 2 * i) * 2;
+                            let o1 = o0 + 2;
+                            out_row[o0..o0 + 2].copy_from_slice(&f32_to_bf16_bits(v0).to_le_bytes());
+                            out_row[o1..o1 + 2].copy_from_slice(&f32_to_bf16_bits(v1).to_le_bytes());
+                        }
+                    }
+                }
+                return push_mat(blob, &bf16, rows, cols);
+            }
+            Err(format!("DFlash2 unsupported tensor dtype {:?} shape {:?} for {w_name}", t.dtype(), t.shape()))
+        };
+        let (off_fc, ts_fc) = push_linear(&mut blob, "fc", h, concat_dim)?;
         let off_hidden_norm = push_aligned(&mut blob, get_tensor("hidden_norm.weight", &[h])?);
         let off_final_norm = push_aligned(&mut blob, get_tensor("norm.weight", &[h])?);
-        let (off_selector_proj, ts_selector_proj) = push_mat(
+        let (off_selector_proj, ts_selector_proj) = push_linear(
             &mut blob,
-            get_tensor("candidate_selector.hidden_projection.weight", &[selector_rank as usize, h])?,
+            "candidate_selector.hidden_projection",
             selector_rank as usize,
             h,
         )?;
@@ -1137,18 +1216,18 @@ impl DFlash2 {
             let input_norm = push_aligned(&mut blob, get_tensor(&p("input_layernorm.weight"), &[h])?);
             let post_norm = push_aligned(&mut blob, get_tensor(&p("post_attention_layernorm.weight"), &[h])?);
             let attn_base = push_aligned(&mut blob, get_tensor(&p("attention_conv.base_kernel"), &[2, conv_ks as usize, h])?);
-            let (attn_kproj, ts_attn_kproj) = push_mat(&mut blob, get_tensor(&p("attention_conv.kernel_projection.weight"), &[dyn_dim, h])?, dyn_dim, h)?;
+            let (attn_kproj, ts_attn_kproj) = push_linear(&mut blob, &p("attention_conv.kernel_projection"), dyn_dim, h)?;
             let mlp_base = push_aligned(&mut blob, get_tensor(&p("mlp_conv.base_kernel"), &[2, conv_ks as usize, h])?);
-            let (mlp_kproj, ts_mlp_kproj) = push_mat(&mut blob, get_tensor(&p("mlp_conv.kernel_projection.weight"), &[dyn_dim, h])?, dyn_dim, h)?;
-            let (q_proj, ts_q_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.q_proj.weight"), &[q_dim, h])?, q_dim, h)?;
-            let (k_proj, ts_k_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.k_proj.weight"), &[kv_dim, h])?, kv_dim, h)?;
-            let (v_proj, ts_v_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.v_proj.weight"), &[kv_dim, h])?, kv_dim, h)?;
-            let (o_proj, ts_o_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.o_proj.weight"), &[h, q_dim])?, h, q_dim)?;
+            let (mlp_kproj, ts_mlp_kproj) = push_linear(&mut blob, &p("mlp_conv.kernel_projection"), dyn_dim, h)?;
+            let (q_proj, ts_q_proj) = push_linear(&mut blob, &p("self_attn.q_proj"), q_dim, h)?;
+            let (k_proj, ts_k_proj) = push_linear(&mut blob, &p("self_attn.k_proj"), kv_dim, h)?;
+            let (v_proj, ts_v_proj) = push_linear(&mut blob, &p("self_attn.v_proj"), kv_dim, h)?;
+            let (o_proj, ts_o_proj) = push_linear(&mut blob, &p("self_attn.o_proj"), h, q_dim)?;
             let q_norm = push_aligned(&mut blob, get_tensor(&p("self_attn.q_norm.weight"), &[hd as usize])?);
             let k_norm = push_aligned(&mut blob, get_tensor(&p("self_attn.k_norm.weight"), &[hd as usize])?);
-            let (gate_proj, ts_gate_proj) = push_mat(&mut blob, get_tensor(&p("mlp.gate_proj.weight"), &[inter, h])?, inter, h)?;
-            let (up_proj, ts_up_proj) = push_mat(&mut blob, get_tensor(&p("mlp.up_proj.weight"), &[inter, h])?, inter, h)?;
-            let (down_proj, ts_down_proj) = push_mat(&mut blob, get_tensor(&p("mlp.down_proj.weight"), &[h, inter])?, h, inter)?;
+            let (gate_proj, ts_gate_proj) = push_linear(&mut blob, &p("mlp.gate_proj"), inter, h)?;
+            let (up_proj, ts_up_proj) = push_linear(&mut blob, &p("mlp.up_proj"), inter, h)?;
+            let (down_proj, ts_down_proj) = push_linear(&mut blob, &p("mlp.down_proj"), h, inter)?;
             layers.push(NativeLayerOffsets {
                 input_norm, post_norm, attn_base, attn_kproj, mlp_base, mlp_kproj,
                 q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj,
@@ -1220,7 +1299,7 @@ impl DFlash2 {
             mask_embedding,
             softcap,
             softcap_after,
-            is_inkling_target,
+            is_inkling_target: is_inkling_target || is_muse_target,
             _file: file,
             prefetched_pages: RefCell::new(vec![0u64; mmap.len().div_ceil(16_384).div_ceil(64)]),
             mmap,
@@ -1560,8 +1639,8 @@ impl DFlash2 {
 
         // If more than 8 context rows are pending (e.g., after prompt prefill),
         // ingest the leading chunks first, leaving the tail (<= 8 rows) fused into the draft step.
-        if remaining > 8 {
-            let bulk = remaining - 8;
+        if remaining > 16 {
+            let bulk = remaining - 16;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {
@@ -1704,7 +1783,7 @@ impl DFlash2 {
             }
         }
 
-        let mut probs = [0.0f32; 8];
+        let mut probs = [0.0f32; 16];
         let (mut tokens, n_probs) = if self.use_selector {
             self.select_candidates(
                 anchor,
@@ -1725,7 +1804,7 @@ impl DFlash2 {
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if offset_rows == 0 {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+            let clamped = (elapsed_ms as f32).clamp(0.3, 40.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
         }
@@ -1799,8 +1878,8 @@ impl DFlash2 {
         let mut remaining = session.pending.len() / concat_dim;
         let mut offset_rows = 0usize;
 
-        if remaining > 8 {
-            let bulk = remaining - 8;
+        if remaining > 16 {
+            let bulk = remaining - 16;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {
@@ -1961,7 +2040,7 @@ impl DFlash2 {
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if offset_rows == 0 {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+            let clamped = (elapsed_ms as f32).clamp(0.3, 40.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
         }
@@ -2372,7 +2451,7 @@ impl DFlash2 {
         }
     }
 
-    fn select_unary(&self, drafts: usize, topk_ids: &[u32], topk_vals: &[f32], probs: &mut [f32; 8]) -> (Vec<u32>, usize) {
+    fn select_unary(&self, drafts: usize, topk_ids: &[u32], topk_vals: &[f32], probs: &mut [f32; 16]) -> (Vec<u32>, usize) {
         let k = self.cfg.selector_top_k as usize;
         let mut out = Vec::with_capacity(drafts);
         let mut cum_prob = 1.0f32;
@@ -2407,7 +2486,7 @@ impl DFlash2 {
         topk_ids: &[u32],
         topk_vals: &[f32],
         ph: &mut [f32],
-        probs: &mut [f32; 8],
+        probs: &mut [f32; 16],
     ) -> Result<(Vec<u32>, usize), String> {
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;

@@ -2,6 +2,7 @@ use crate::{
     Checkpoint,
     inkling2::{Inkling2, Inkling2PromptSnap},
     mistral5::{Mistral5, Mistral5PromptSnap},
+    muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
     neutrino2::Neutrino2,
     qwen4::{Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
@@ -12,6 +13,7 @@ use std::sync::Arc;
 pub(crate) enum PromptSnapshot {
     Inkling2(Inkling2PromptSnap),
     Mistral5(Mistral5PromptSnap),
+    MuseGlimmer(MuseGlimmerPromptSnap),
     Qwen4(Qwen4PromptSnap),
     Qwen35(Qwen35PromptSnap),
 }
@@ -21,6 +23,7 @@ impl PromptSnapshot {
         match self {
             Self::Inkling2(s) => s.pos,
             Self::Mistral5(s) => s.pos,
+            Self::MuseGlimmer(s) => s.pos,
             Self::Qwen4(s) => s.pos,
             Self::Qwen35(s) => s.pos,
         }
@@ -58,6 +61,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 
 enum State {
     Inkling2(Inkling2),
+    MuseGlimmer(MuseGlimmer),
     Neutrino2(Neutrino2),
     Qwen35(Qwen35),
     Qwen4(Qwen4),
@@ -109,16 +113,28 @@ impl Checkpoint {
                 "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" => {
                     State::Inkling2(Inkling2::new(self)?)
                 }
+                "muse_glimmer" | "muse_glimmer_text" => {
+                    State::MuseGlimmer(MuseGlimmer::new(self)?)
+                }
                 _ => return Err(format!("unsupported text model_type: {kind}")),
             }
         };
         let vocab = match &state {
             State::Inkling2(s) => s.vocab_size(),
+            State::MuseGlimmer(s) => s.vocab_size(),
             State::Neutrino2(s) => s.vocab_size(),
             _ => vocab,
         };
         let limit = match &mut state {
             State::Inkling2(s) => {
+                if let Some(req) = max_model_len {
+                    s.set_context_limit(req);
+                    s.context_limit()
+                } else {
+                    model_max.min(s.context_limit())
+                }
+            }
+            State::MuseGlimmer(s) => {
                 if let Some(req) = max_model_len {
                     s.set_context_limit(req);
                     s.context_limit()
@@ -184,6 +200,7 @@ impl Decoder<'_> {
         match &mut self.state {
             State::Inkling2(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Inkling2),
             State::Mistral5(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Mistral5),
+            State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
             State::Neutrino2(_) => None,
@@ -195,6 +212,7 @@ impl Decoder<'_> {
         let ok = match (&mut self.state, snap) {
             (State::Inkling2(s), PromptSnapshot::Inkling2(is)) => s.restore_prompt_snapshot(self.checkpoint, is),
             (State::Mistral5(s), PromptSnapshot::Mistral5(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
+            (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
             (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
             (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
             _ => false,
@@ -214,6 +232,7 @@ impl Decoder<'_> {
         }
         let cloned_state = match &mut self.state {
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
+            State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
             State::Mistral5(_) | State::Qwen35(_) | State::Neutrino2(_) => return None,
         };
@@ -246,6 +265,13 @@ impl Decoder<'_> {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
             let State::Inkling2(s) = &mut self.state else { unreachable!() };
+            let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true)?;
+            return self.finish_projection(end, logits);
+        }
+        if matches!(self.state, State::MuseGlimmer(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
             let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true)?;
             return self.finish_projection(end, logits);
         }
@@ -313,6 +339,16 @@ impl Decoder<'_> {
             let start = end - tokens.len();
             let submitted = tokens.len() - 1;
             let State::Inkling2(s) = &mut self.state else { unreachable!() };
+            let (ids, replayed, captured) =
+                s.verify_tree_capturing(c, tokens, parents, start, capture_layers)?;
+            self.finish_advance(start + ids.len());
+            return Ok((ids, submitted, replayed, captured));
+        }
+        if matches!(self.state, State::MuseGlimmer(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let submitted = tokens.len() - 1;
+            let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
             let (ids, replayed, captured) =
                 s.verify_tree_capturing(c, tokens, parents, start, capture_layers)?;
             self.finish_advance(start + ids.len());
@@ -416,6 +452,7 @@ impl Decoder<'_> {
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
             State::Inkling2(s) => s.can_verify(),
+            State::MuseGlimmer(s) => s.can_verify(),
             State::Neutrino2(_) => true,
             State::Qwen4(s) => s.can_verify(),
             State::Mistral5(s) => s.can_verify(),
@@ -424,7 +461,7 @@ impl Decoder<'_> {
     }
 
     pub(crate) fn supports_tree_verify(&self) -> bool {
-        matches!(self.state, State::Qwen4(_) | State::Inkling2(_))
+        matches!(self.state, State::Qwen4(_) | State::Inkling2(_) | State::MuseGlimmer(_))
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
@@ -484,6 +521,23 @@ impl Decoder<'_> {
                 let start = end - tokens.len();
                 let submitted = tokens.len() - 1;
                 let State::Inkling2(s) = &mut decoder.state else {
+                    return Err("mixed verification model types".into());
+                };
+                let (ids, replayed, captured) =
+                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                decoder.finish_advance(start + ids.len());
+                Ok((ids, submitted, replayed, captured))
+            }).collect();
+        }
+        if matches!(first.state, State::MuseGlimmer(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                let end = decoder.begin_chunk(tokens)?;
+                let start = end - tokens.len();
+                let submitted = tokens.len() - 1;
+                let State::MuseGlimmer(s) = &mut decoder.state else {
                     return Err("mixed verification model types".into());
                 };
                 let (ids, replayed, captured) =
@@ -628,7 +682,7 @@ impl Decoder<'_> {
 
     pub(crate) fn head(&self) -> &str {
         match &self.state {
-            State::Inkling2(_) => "language_model.lm_head",
+            State::Inkling2(_) | State::MuseGlimmer(_) => "language_model.lm_head",
             State::Neutrino2(_) => "neutrino2.lm_head",
             State::Qwen35(s) => s.head.as_str(),
             State::Qwen4(s) => s.head,
@@ -663,6 +717,14 @@ impl Decoder<'_> {
             self.finish_advance(end);
             return Ok(());
         }
+        if matches!(self.state, State::MuseGlimmer(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
+            s.advance_tokens(self.checkpoint, tokens, start)?;
+            self.finish_advance(end);
+            return Ok(());
+        }
         let (end, _) = self.forward_chunk(tokens)?;
         self.finish_advance(end);
         Ok(())
@@ -678,7 +740,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
-            State::Inkling2(_) | State::Neutrino2(_) | State::Qwen35(_) => (),
+            State::Inkling2(_) | State::MuseGlimmer(_) | State::Neutrino2(_) | State::Qwen35(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
         }
@@ -729,8 +791,22 @@ impl Decoder<'_> {
             )?;
             return Ok((end, Vec::new(), captured, pre_tok));
         }
+        if matches!(self.state, State::MuseGlimmer(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
+            let (_, pre_tok, captured) = s.forward_tokens_capturing(
+                self.checkpoint,
+                tokens,
+                start,
+                false,
+                emit_greedy,
+                capture_layers,
+            )?;
+            return Ok((end, Vec::new(), captured, pre_tok));
+        }
         if capture_layers.is_some() {
-            return Err("DFlash2 target capture requires Qwen4 or Inkling2".into());
+            return Err("DFlash2 target capture requires Qwen4, Inkling2, or MuseGlimmer".into());
         }
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();

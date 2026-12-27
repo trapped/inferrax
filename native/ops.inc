@@ -908,7 +908,8 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
     if (no_aff4_hyb < 0) no_aff4_hyb = (getenv("EMLX_OPS_NO_AFF4_HYB") != NULL) ? 1 : 0;
     static int use_aff4_nax_opt = -1;
     if (use_aff4_nax_opt < 0) use_aff4_nax_opt = (getenv("EMLX_OPS_USE_AFF4_NAX") != NULL) ? 1 : 0;
-    if (!use_nax && count <= 16u && u4_g64 && s.cols <= 4096u && job->rows > 0u &&
+    bool can_streaming_aff4 = (s.cols <= 4096u || (x_h != nil && x_sum != nil) || count >= 2u);
+    if (!use_nax && count <= 16u && u4_g64 && s.cols <= 32768u && can_streaming_aff4 && job->rows > 0u &&
         st->affine4_multi_decode != nil && wb.gpuAddress != 0 && y_buf.gpuAddress != 0 && x_f32.gpuAddress != 0) {
         bool xh_fits = (x_h != nil && x_sum != nil &&
                         x_h.gpuAddress != 0 && x_sum.gpuAddress != 0 &&
@@ -1025,11 +1026,28 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
                 [enc setBytes:&mp length:sizeof(mp) atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(mp.total_tg_x, 1u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else {
+            } else if (s.cols <= 4096u) {
                 [enc setComputePipelineState:use_batch ? st->affine4_multi_batch : st->affine4_multi_decode];
                 [enc setBytes:&mp length:sizeof(mp) atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(mp.total_tg_x, use_batch ? 1u : chunk, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                // Non-streamed single-token cols > 4096 cannot use affine4_multi_decode SRAM.
+                s.lane_tile = (uint32_t)job->rows;
+                [enc setBuffer:x_f32 offset:x_f32_off + done * s.cols * 4u atIndex:0];
+                [enc setBuffer:wb offset:w_off atIndex:1];
+                [enc setBuffer:y_buf offset:y_off + done * job->rows * 4u atIndex:2];
+                [enc setBytes:&s length:sizeof(s) atIndex:3];
+                [enc setBuffer:wb offset:s_off atIndex:4];
+                [enc setBuffer:wb offset:b_off atIndex:5];
+                bool pairs = (job->rows >= 1024 && (job->rows % 2u) == 0u);
+                bool quads = (pairs && chunk >= 2 && job->rows > 32768 && (job->rows % 4u) == 0u);
+                id<MTLComputePipelineState> lpso = linear->pipelines[quads ? (AffineQuads + (chunk - 1))
+                                                                           : ((pairs ? AffinePairs : AffineLanes) + (chunk - 1))];
+                size_t row_div = quads ? 4 : (pairs ? 2 : 1);
+                [enc setComputePipelineState:lpso];
+                [enc dispatchThreads:MTLSizeMake((job->rows / row_div) * SimdWidth, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
             }
         }
         return true;
@@ -1464,7 +1482,8 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpQkNormRope:
             HZ_IN(0); HZ_OUT(0);
-            if (c->p.qk_rope.has_norm) HZ_IN(1);
+            if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
+            if ((c->flags & 1u) != 0u) HZ_IN(2);
             break;
         case OpsOpSwigluMul:
             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -1868,7 +1887,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> ybufs[8] = {nil};
                     if (can_fuse) {
                         uint32_t cols0 = extra_projs[start_idx].layout.cols;
-                        if (cols0 == 0u || cols0 > 4096u || (cols0 & 63u) != 0u) can_fuse = false;
+                        if (cols0 == 0u || cols0 > 32768u || (cols0 & 63u) != 0u) can_fuse = false;
                         mp.count = c->count;
                         mp.cols = cols0;
                         mp.n_projs = np;
@@ -1931,6 +1950,9 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         use_hyb_32 = (!no_aff4_hyb_pm && c->count >= 1u && !has_conv_flag && xh_fits && st->affine4_multi_hyb_16x32 != nil);
                         use_hyb_aff4 = use_hyb_32 || (!no_aff4_hyb_pm && c->count >= 1u && !has_conv_flag && xh_fits && st->affine4_multi_hyb_16x64 != nil);
                         use_nax_aff4 = (use_hyb_aff4 || (use_aff4_nax_pm != 0 && xh_fits && st->affine4_multi_batch_nax != nil));
+                        if (cols0 > 4096u && !use_nax_aff4 && !(c->count >= 2u && (xh_fits || st->affine4_multi_batch != nil))) {
+                            can_fuse = false;
+                        }
                         if (can_fuse && (c->flags & 4u) != 0u && c->count == 1u) {
                             id<MTLBuffer> cw = ops_buf(c->b[3]);
                             id<MTLBuffer> cs = ops_buf(c->b[4]);
@@ -3302,18 +3324,21 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> wvals = ops_buf(c->b[2]);
                     id<MTLBuffer> wb = nil;
                     size_t w_off = 0, s_off = 0, b_off = 0;
+                    id<MTLBuffer> lg_scratch = ops_buf(c->b[3]);
+                    uint32_t xh_bytes = (c->proj.layout.cols * 2u + 255u) & ~255u;
+                    uint32_t xs_bytes = (c->proj.layout.cols / 64u) * 4u;
+                    bool can_batch_head = (st->affine4_batch_head_nax != nil || st->affine4_batch_head != nil) &&
+                                          lg_scratch != nil &&
+                                          c->b[3].off + xh_bytes + xs_bytes <= lg_scratch.length;
                     bool can_fused = (st->affine4_greedy_head != nil && xf != nil && wids != nil && wvals != nil &&
                                       c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
                                       c->proj.layout.group == 64u && c->proj.layout.format == 2u &&
-                                      c->proj.layout.cols > 0u && c->proj.layout.cols <= 4096u &&
+                                      c->proj.layout.cols > 0u &&
+                                      (c->proj.layout.cols <= 4096u || (c->proj.layout.cols <= 32768u && can_batch_head)) &&
                                       (c->proj.layout.cols & 63u) == 0u && c->proj.rows >= lp.unpadded_vocab &&
                                       m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
                     if (can_fused) {
-                        id<MTLBuffer> lg_scratch = ops_buf(c->b[3]);
-                        uint32_t xh_bytes = (c->proj.layout.cols * 2u + 255u) & ~255u;
-                        uint32_t xs_bytes = (c->proj.layout.cols / 64u) * 4u;
-                        if ((st->affine4_batch_head_nax != nil || st->affine4_batch_head != nil) && lg_scratch != nil &&
-                            c->b[3].off + xh_bytes + xs_bytes <= lg_scratch.length) {
+                        if (can_batch_head) {
                             uint32_t G = c->proj.layout.cols / 64u;
                             uint32_t dims[2] = {1u, c->proj.layout.cols};
                             [enc setComputePipelineState:st->ops_f32_to_half_sum];
@@ -3419,10 +3444,13 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 case OpsOpQkNormRope: {
                     id<MTLBuffer> xb = ops_buf(c->b[0]);
                     id<MTLBuffer> gb = ops_buf(c->b[1]) ?: xb;
+                    id<MTLBuffer> tm = ((c->flags & 1u) != 0u && c->b[2].buf) ? ops_buf(c->b[2]) : nil;
                     [enc setComputePipelineState:st->qk_norm_rope];
                     [enc setBuffer:xb offset:c->b[0].off atIndex:0];
                     [enc setBuffer:gb offset:c->b[1].buf ? c->b[1].off : 0 atIndex:1];
                     [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
+                    if (tm) [enc setBuffer:tm offset:c->b[2].off atIndex:3];
+                    else    [enc setBytes:&kOpsZeroTreeMeta length:sizeof(kOpsZeroTreeMeta) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     break;
@@ -3478,7 +3506,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                      bp.count >= 1u && bp.count <= 16u &&
                                      c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
                                      c->proj.layout.group == 64u && c->proj.layout.format == 2u &&
-                                     bp.cols > 0u && bp.cols <= 4096u && (bp.cols & 63u) == 0u &&
+                                     bp.cols > 0u && bp.cols <= 32768u && (bp.cols & 63u) == 0u &&
                                      c->proj.rows >= bp.unpadded_vocab &&
                                      m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
                     if (can_aff4) {
