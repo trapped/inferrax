@@ -44,6 +44,10 @@ pub enum QuantFormat {
     NvFp4 = 10,
     /// Signed 4-bit symmetric weights with per-row FP32 scale (4.00 bpw; 90-TOPS W4A8 INT8xINT4->INT32 NAX).
     Int4Row = 11,
+    /// Unsigned 3-bit affine weights with BF16 scale and bias per 64 elements (3.50 bpw).
+    Int3Affine = 12,
+    /// Unsigned 2-bit affine weights with BF16 scale and bias per 64 elements (2.50 bpw).
+    Int2Affine = 13,
 }
 
 /// Dynamic activation quantization policy for Metal 4.1 NAX matmuls.
@@ -113,7 +117,7 @@ pub struct QuantLayout {
 
 impl QuantFormat {
     /// All supported formats in canonical order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Fp16,
         Self::Bf16,
         Self::Int8Affine,
@@ -126,6 +130,8 @@ impl QuantFormat {
         Self::NvFp8,
         Self::NvFp4,
         Self::Int4Row,
+        Self::Int3Affine,
+        Self::Int2Affine,
     ];
 
     /// Parse a human-readable CLI/config format name.
@@ -138,13 +144,15 @@ impl QuantFormat {
             "mxint8" | "mx-int8" => Ok(Self::MxInt8),
             "int4" | "q4" | "int4-g64" | "int4_affine" | "int4-affine" => Ok(Self::Int4Affine),
             "int4-row" | "int4_row" | "int4-sym" | "i4row" => Ok(Self::Int4Row),
+            "int3" | "q3" | "int3-g64" | "int3_affine" | "int3-affine" => Ok(Self::Int3Affine),
+            "int2" | "q2" | "int2-g64" | "int2_affine" | "int2-affine" => Ok(Self::Int2Affine),
             "mxint4" | "mx-int4" => Ok(Self::MxInt4),
             "mxfp8" | "mx-fp8" => Ok(Self::MxFp8),
             "mxfp4" | "mx-fp4" => Ok(Self::MxFp4),
             "nvfp8" | "nv-fp8" | "fp8" => Ok(Self::NvFp8),
             "nvfp4" | "nv-fp4" => Ok(Self::NvFp4),
             other => Err(format!(
-                "unknown quant format '{other}' (expected fp16, bf16, q8/int8, int8-row, mxint8, q4/int4, int4-row, mxint4, mxfp8, mxfp4, nvfp8, nvfp4)"
+                "unknown quant format '{other}' (expected fp16, bf16, q8/int8, int8-row, mxint8, q4/int4, int4-row, q3/int3-g64, q2/int2-g64, mxint4, mxfp8, mxfp4, nvfp8, nvfp4)"
             )),
         }
     }
@@ -163,6 +171,8 @@ impl QuantFormat {
             Self::NvFp8 => "nvfp8",
             Self::NvFp4 => "nvfp4",
             Self::Int4Row => "int4-row",
+            Self::Int3Affine => "int3-g64",
+            Self::Int2Affine => "int2-g64",
         }
     }
 
@@ -175,6 +185,8 @@ impl QuantFormat {
             Self::Int4Affine | Self::NvFp4 => 4.5,
             Self::MxInt4 | Self::MxFp4 => 4.25,
             Self::Int4Row => 4.0,
+            Self::Int3Affine => 3.5,
+            Self::Int2Affine => 2.5,
         }
     }
 
@@ -183,6 +195,8 @@ impl QuantFormat {
             Self::Fp16 | Self::Bf16 => 16,
             Self::Int8Affine | Self::Int8Row | Self::MxInt8 | Self::MxFp8 | Self::NvFp8 => 8,
             Self::Int4Affine | Self::Int4Row | Self::MxInt4 | Self::MxFp4 | Self::NvFp4 => 4,
+            Self::Int3Affine => 3,
+            Self::Int2Affine => 2,
         }
     }
 
@@ -190,7 +204,7 @@ impl QuantFormat {
         match self {
             Self::Fp16 | Self::Bf16 | Self::Int8Row | Self::NvFp8 => 16,
             Self::MxInt8 | Self::MxInt4 | Self::MxFp8 | Self::MxFp4 | Self::NvFp4 | Self::Int4Row => 32,
-            Self::Int8Affine | Self::Int4Affine => 64,
+            Self::Int8Affine | Self::Int4Affine | Self::Int3Affine | Self::Int2Affine => 64,
         }
     }
 
@@ -200,13 +214,16 @@ impl QuantFormat {
             Self::Fp16 | Self::Bf16 | Self::Int8Row | Self::NvFp8 | Self::Int4Row => 0,
             Self::NvFp4 => 16,
             Self::MxInt8 | Self::MxInt4 | Self::MxFp8 | Self::MxFp4 => 32,
-            Self::Int8Affine | Self::Int4Affine => 64,
+            Self::Int8Affine | Self::Int4Affine | Self::Int3Affine | Self::Int2Affine => 64,
         }
     }
 
     /// Whether Metal 4.1 NAX `matmul2d` supports this format directly without threadgroup dequantization.
     pub const fn has_native_nax(self) -> bool {
-        !matches!(self, Self::Int8Affine | Self::Int4Affine | Self::NvFp4)
+        !matches!(
+            self,
+            Self::Int8Affine | Self::Int4Affine | Self::NvFp4 | Self::Int3Affine | Self::Int2Affine
+        )
     }
 
     /// Compute 256-byte-aligned single-buffer layout for `[rows, cols]`.
@@ -271,6 +288,26 @@ impl QuantFormat {
                 rows.checked_mul(cols / 2).ok_or("quantized matrix byte size overflow")?,
                 rows.checked_mul(4).ok_or("quantized scales byte size overflow")?,
                 0,
+            ),
+            Self::Int3Affine => (
+                rows.checked_mul((cols / 8) * 3)
+                    .ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized scales byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized biases byte size overflow")?,
+            ),
+            Self::Int2Affine => (
+                rows.checked_mul(cols / 4)
+                    .ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized scales byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized biases byte size overflow")?,
             ),
         };
         let scales_offset = align256_checked(data_bytes)?;
@@ -742,6 +779,23 @@ impl QuantMatrix {
                     }
                 }
             }
+            QuantFormat::Int3Affine | QuantFormat::Int2Affine => {
+                let data_row_bytes = layout.data_bytes / rows;
+                let sc_row_bytes = layout.scales_bytes / rows;
+                let bi_row_bytes = layout.biases_bytes / rows;
+                let (data, rest) = bytes.split_at_mut(layout.scales_offset);
+                let (scales, biases) = rest.split_at_mut(layout.biases_offset - layout.scales_offset);
+                for r in 0..rows {
+                    quantize_row_into(
+                        format,
+                        &weights[r * cols..(r + 1) * cols],
+                        1.0,
+                        &mut data[r * data_row_bytes..(r + 1) * data_row_bytes],
+                        &mut scales[r * sc_row_bytes..(r + 1) * sc_row_bytes],
+                        &mut biases[r * bi_row_bytes..(r + 1) * bi_row_bytes],
+                    );
+                }
+            }
         }
 
         Ok(Self { format, rows, cols, layout, tensor_scale, bytes })
@@ -962,6 +1016,38 @@ impl QuantMatrix {
                     let hi = ((pk >> 4) as i8) << 4 >> 4;
                     out[c] = (lo as f32) * s;
                     out[c + 1] = (hi as f32) * s;
+                }
+            }
+            QuantFormat::Int3Affine => {
+                let groups = cols / 64;
+                let row_b = &b[row * (cols / 8) * 3..(row + 1) * (cols / 8) * 3];
+                for g in 0..groups {
+                    let gi = (row * groups + g) * 2;
+                    let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                    let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                    for j in 0..8 {
+                        let gb = &row_b[g * 24 + j * 3..g * 24 + j * 3 + 3];
+                        let v = (gb[0] as u32) | ((gb[1] as u32) << 8) | ((gb[2] as u32) << 16);
+                        for k in 0..8 {
+                            out[g * 64 + j * 8 + k] = (((v >> (k * 3)) & 7) as f32) * s + bias;
+                        }
+                    }
+                }
+            }
+            QuantFormat::Int2Affine => {
+                let groups = cols / 64;
+                let row_b = &b[row * (cols / 4)..(row + 1) * (cols / 4)];
+                for g in 0..groups {
+                    let gi = (row * groups + g) * 2;
+                    let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                    let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                    for j in 0..16 {
+                        let pk = row_b[g * 16 + j];
+                        out[g * 64 + j * 4] = ((pk & 3) as f32) * s + bias;
+                        out[g * 64 + j * 4 + 1] = (((pk >> 2) & 3) as f32) * s + bias;
+                        out[g * 64 + j * 4 + 2] = (((pk >> 4) & 3) as f32) * s + bias;
+                        out[g * 64 + j * 4 + 3] = (((pk >> 6) & 3) as f32) * s + bias;
+                    }
                 }
             }
         }
@@ -1330,6 +1416,47 @@ impl QuantMatrix {
                     }
                 }
             }
+            QuantFormat::Int3Affine => {
+                let groups = self.cols / 64;
+                let row_stride = (self.cols / 8) * 3;
+                for r in 0..self.rows {
+                    let row_b = &b[r * row_stride..(r + 1) * row_stride];
+                    let base = r * self.cols;
+                    for g in 0..groups {
+                        let gi = (r * groups + g) * 2;
+                        let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                        let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                        for j in 0..8 {
+                            let gb = &row_b[g * 24 + j * 3..g * 24 + j * 3 + 3];
+                            let v = (gb[0] as u32) | ((gb[1] as u32) << 8) | ((gb[2] as u32) << 16);
+                            for k in 0..8 {
+                                out[base + g * 64 + j * 8 + k] =
+                                    (((v >> (k * 3)) & 7) as f32) * s + bias;
+                            }
+                        }
+                    }
+                }
+            }
+            QuantFormat::Int2Affine => {
+                let groups = self.cols / 64;
+                let row_stride = self.cols / 4;
+                for r in 0..self.rows {
+                    let row_b = &b[r * row_stride..(r + 1) * row_stride];
+                    let base = r * self.cols;
+                    for g in 0..groups {
+                        let gi = (r * groups + g) * 2;
+                        let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                        let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                        for j in 0..16 {
+                            let pk = row_b[g * 16 + j];
+                            out[base + g * 64 + j * 4] = ((pk & 3) as f32) * s + bias;
+                            out[base + g * 64 + j * 4 + 1] = (((pk >> 2) & 3) as f32) * s + bias;
+                            out[base + g * 64 + j * 4 + 2] = (((pk >> 4) & 3) as f32) * s + bias;
+                            out[base + g * 64 + j * 4 + 3] = (((pk >> 6) & 3) as f32) * s + bias;
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -1354,6 +1481,80 @@ impl QuantMatrix {
     pub const fn tensor_scale(&self) -> f32 { self.tensor_scale }
     pub fn as_bytes(&self) -> &[u8] { &self.bytes }
     pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+}
+
+/// MSE-optimal asymmetric affine quantization for 64-element groups (2-bit / 3-bit).
+/// Searches symmetric range shrinkage alpha in [0.65..1.00] followed by 1 step of
+/// closed-form least-squares (scale, bias) refinement rounded to BF16.
+fn quantize_affine_g64_mse(slice: &[f32], qmax: u8, out_q: &mut [u8; 64]) -> (u16, u16) {
+    let (mut lo, mut hi) = (slice[0], slice[0]);
+    for &v in &slice[1..] {
+        if v < lo { lo = v; }
+        if v > hi { hi = v; }
+    }
+    if !(hi > lo) {
+        out_q.fill(0);
+        return (0u16, f32_to_bf16(lo));
+    }
+    let qmax_f = qmax as f32;
+    let mid = 0.5 * (lo + hi);
+    let half_full = 0.5 * (hi - lo);
+    const ALPHAS: [f32; 7] = [0.65, 0.72, 0.78, 0.84, 0.90, 0.95, 1.00];
+    let mut best_err = f32::INFINITY;
+    let mut best_sb = f32_to_bf16((hi - lo) / qmax_f);
+    let mut best_bb = f32_to_bf16(lo);
+    let mut best_q = [0u8; 64];
+    let mut cur_q = [0u8; 64];
+
+    for &alpha in &ALPHAS {
+        let half = half_full * alpha;
+        let sc0 = (2.0 * half) / qmax_f;
+        if sc0 <= 0.0 {
+            continue;
+        }
+        let inv0 = 1.0 / sc0;
+        let bi0 = mid - half;
+        let (mut sq, mut sq2, mut sw, mut sqw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for (j, &w) in slice.iter().enumerate() {
+            let q = ((w - bi0) * inv0).round().clamp(0.0, qmax_f);
+            cur_q[j] = q as u8;
+            sq += q;
+            sq2 += q * q;
+            sw += w;
+            sqw += q * w;
+        }
+        let denom = 64.0 * sq2 - sq * sq;
+        let (s_ls, b_ls) = if denom > 1e-12 {
+            let s = ((64.0 * sqw - sq * sw) / denom).max(0.0);
+            (s, (sw - s * sq) / 64.0)
+        } else {
+            (sc0, bi0)
+        };
+        let sb = f32_to_bf16(s_ls);
+        let bb = f32_to_bf16(b_ls);
+        let sf = bf16_to_f32(sb);
+        let bf = bf16_to_f32(bb);
+        let inv = if sf > 0.0 { 1.0 / sf } else { 0.0 };
+        let mut err = 0.0f32;
+        for (j, &w) in slice.iter().enumerate() {
+            let q = if sf > 0.0 {
+                ((w - bf) * inv).round().clamp(0.0, qmax_f)
+            } else {
+                0.0
+            };
+            cur_q[j] = q as u8;
+            let d = w - (q * sf + bf);
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sb = sb;
+            best_bb = bb;
+            best_q = cur_q;
+        }
+    }
+    *out_q = best_q;
+    (best_sb, best_bb)
 }
 
 /// Quantize one row of FP32 weights into destination data/scale/bias slices.
@@ -1516,6 +1717,46 @@ fn quantize_row_into(
                     let q0 = f32_to_fp4_e2m1(slice[j] * eff_inv);
                     let q1 = f32_to_fp4_e2m1(slice[j + 1] * eff_inv);
                     data[(g * 16 + j) >> 1] = q0 | (q1 << 4);
+                }
+            }
+        }
+        QuantFormat::Int3Affine => {
+            let mut q = [0u8; 64];
+            for g in 0..(cols / 64) {
+                let slice = &row[g * 64..(g + 1) * 64];
+                let (sb, bb) = quantize_affine_g64_mse(slice, 7, &mut q);
+                scales[g * 2..g * 2 + 2].copy_from_slice(&sb.to_le_bytes());
+                biases[g * 2..g * 2 + 2].copy_from_slice(&bb.to_le_bytes());
+                let dst_g = &mut data[g * 24..g * 24 + 24];
+                for j in 0..8 {
+                    let qj = &q[j * 8..j * 8 + 8];
+                    let v = (qj[0] as u32)
+                        | ((qj[1] as u32) << 3)
+                        | ((qj[2] as u32) << 6)
+                        | ((qj[3] as u32) << 9)
+                        | ((qj[4] as u32) << 12)
+                        | ((qj[5] as u32) << 15)
+                        | ((qj[6] as u32) << 18)
+                        | ((qj[7] as u32) << 21);
+                    dst_g[j * 3] = v as u8;
+                    dst_g[j * 3 + 1] = (v >> 8) as u8;
+                    dst_g[j * 3 + 2] = (v >> 16) as u8;
+                }
+            }
+        }
+        QuantFormat::Int2Affine => {
+            let mut q = [0u8; 64];
+            for g in 0..(cols / 64) {
+                let slice = &row[g * 64..(g + 1) * 64];
+                let (sb, bb) = quantize_affine_g64_mse(slice, 3, &mut q);
+                scales[g * 2..g * 2 + 2].copy_from_slice(&sb.to_le_bytes());
+                biases[g * 2..g * 2 + 2].copy_from_slice(&bb.to_le_bytes());
+                let dst_g = &mut data[g * 16..g * 16 + 16];
+                for j in 0..16 {
+                    dst_g[j] = q[j * 4]
+                        | (q[j * 4 + 1] << 2)
+                        | (q[j * 4 + 2] << 4)
+                        | (q[j * 4 + 3] << 6);
                 }
             }
         }
@@ -1927,6 +2168,9 @@ mod tests {
         let w_sk = deterministic_data(rows_sk * cols_sk, 0xaaaa1111, 0.04, true);
         let x_sk = deterministic_data(m_sk * cols_sk, 0xbbbb2222, 0.5, false);
         for fmt in QuantFormat::ALL {
+            if matches!(fmt, QuantFormat::Int3Affine | QuantFormat::Int2Affine) {
+                continue;
+            }
             let qm = QuantMatrix::from_f32(fmt, rows_sk, cols_sk, &w_sk).unwrap();
             let gpu = engine.upload(&qm).unwrap();
             let ref_y = cpu_matmul(&x_sk, &qm.dequantize_f32(), m_sk, rows_sk, cols_sk);
@@ -2136,6 +2380,73 @@ mod tests {
                 let err = rel_rmse(&got_y, &ref_y);
                 assert!(err < 1e-3, "{fmt:?} M={m_test} outlier rel_rmse={err:.6}");
             }
+        }
+    }
+
+    #[test]
+    fn int3_and_int2_affine_match_cpu_oracle_across_all_regimes() {
+        let engine = QuantEngine::new().unwrap();
+        let w_sqnr = deterministic_data(128 * 512, 0xabcdef01, 0.04, true);
+        let sqnr = |fmt| QuantMatrix::from_f32(fmt, 128, 512, &w_sqnr).unwrap().sqnr_db(&w_sqnr);
+        let s4 = sqnr(QuantFormat::Int4Affine);
+        let s3 = sqnr(QuantFormat::Int3Affine);
+        let s2 = sqnr(QuantFormat::Int2Affine);
+        assert!(s4 > s3 && s3 > s2, "expected SQNR Int4 ({s4:.2}) > Int3 ({s3:.2}) > Int2 ({s2:.2})");
+
+        // MuseGlimmer-aligned cols=6656 with tail rows=530 and q512-aligned rows=1024
+        // across SIMT (M=1,2,4), Apple9 SGM (M=5,8,9,16), and M3 64x64 (M=33).
+        let cols = 6656usize;
+        let max_m = 33usize;
+        let x_all = deterministic_data(max_m * cols, 0x51a2b3c4, 0.25, false);
+        for &rows in &[530usize, 1024usize] {
+            let w_f32 = deterministic_data(rows * cols, 0x13579bdf + rows as u64, 0.03, true);
+            for fmt in [QuantFormat::Int3Affine, QuantFormat::Int2Affine] {
+                let qm = QuantMatrix::from_f32(fmt, rows, cols, &w_f32).unwrap();
+                let w_deq = qm.dequantize_f32();
+                // Verify per-row dequant matches full-matrix dequant bit-exact
+                let mut row_buf = Vec::new();
+                QuantMatrix::dequantize_row_from_packed(
+                    fmt, rows, cols, qm.as_bytes(), qm.tensor_scale(), rows - 1, &mut row_buf,
+                ).unwrap();
+                assert_eq!(&row_buf[..], &w_deq[(rows - 1) * cols..]);
+
+                let gpu = engine.upload(&qm).unwrap();
+                for &m in &[1usize, 2, 4, 5, 8, 9, 16, 33] {
+                    let ref_y = cpu_matmul(&x_all[..m * cols], &w_deq, m, rows, cols);
+                    let got_y = engine.matmul(&gpu, &x_all[..m * cols], m).unwrap();
+                    let err = rel_rmse(&got_y, &ref_y);
+                    let max_abs = got_y
+                        .iter()
+                        .zip(&ref_y)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err < 0.005 && max_abs < 3e-2,
+                        "{fmt:?} [{rows}x{cols}] M={m} rel_rmse={err:.5} max_abs={max_abs:.5}"
+                    );
+                }
+            }
+        }
+
+        // Verify streaming from_checkpoint_matrix conversion from MLX 4-bit affine g64.
+        let (rows, cols) = (128usize, 256usize);
+        let src_w = deterministic_data(rows * cols, 0x2468ace0, 0.04, true);
+        let q4 = QuantMatrix::from_f32(QuantFormat::Int4Affine, rows, cols, &src_w).unwrap();
+        let l4 = q4.layout();
+        let affine = crate::linear::Affine {
+            bits: 4,
+            group: 64,
+            dtype: safetensors::Dtype::BF16,
+            scales: &q4.as_bytes()[l4.scales_offset..l4.scales_offset + l4.scales_bytes],
+            biases: &q4.as_bytes()[l4.biases_offset..l4.biases_offset + l4.biases_bytes],
+        };
+        let q4_deq = q4.dequantize_f32();
+        for fmt in [QuantFormat::Int3Affine, QuantFormat::Int2Affine] {
+            let from_ckpt = QuantMatrix::from_checkpoint_matrix(
+                fmt, rows, cols, safetensors::Dtype::U32, &q4.as_bytes()[..l4.data_bytes], Some(affine),
+            ).unwrap();
+            let direct = QuantMatrix::from_f32(fmt, rows, cols, &q4_deq).unwrap();
+            assert_eq!(from_ckpt.as_bytes(), direct.as_bytes(), "{fmt:?} ckpt roundtrip mismatch");
         }
     }
 

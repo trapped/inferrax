@@ -1446,6 +1446,8 @@ impl Checkpoint {
                             | QuantFormat::MxFp4
                             | QuantFormat::NvFp4
                             | QuantFormat::Int4Row
+                            | QuantFormat::Int3Affine
+                            | QuantFormat::Int2Affine
                     );
                     tq != rq.format
                         && !(is_lm_head && is_4bit && !self.quant_lm_head)
@@ -1552,6 +1554,8 @@ impl Checkpoint {
                         | QuantFormat::MxFp4
                         | QuantFormat::NvFp4
                         | QuantFormat::Int4Row
+                        | QuantFormat::Int3Affine
+                        | QuantFormat::Int2Affine
                 );
                 !is_tiny_router_or_gate
                     && !is_qwen4_resident_shared

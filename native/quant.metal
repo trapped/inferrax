@@ -137,6 +137,27 @@ inline half4 quant_decode_u4_u16(ushort packed) {
                  half((packed >> 12) & 15u));
 }
 
+inline half4 quant_decode_u2_u8(uint b) {
+    return half4(half(b & 3u),
+                 half((b >> 2) & 3u),
+                 half((b >> 4) & 3u),
+                 half((b >> 6) & 3u));
+}
+
+inline half4 quant_decode_u3_lo4(uint v24) {
+    return half4(half(v24 & 7u),
+                 half((v24 >> 3) & 7u),
+                 half((v24 >> 6) & 7u),
+                 half((v24 >> 9) & 7u));
+}
+
+inline half4 quant_decode_u3_hi4(uint v24) {
+    return half4(half((v24 >> 12) & 7u),
+                 half((v24 >> 15) & 7u),
+                 half((v24 >> 18) & 7u),
+                 half((v24 >> 21) & 7u));
+}
+
 inline half quant_decode_fp8_e4m3(uchar b) {
     return kQuantFp8E4M3[b];
 }
@@ -200,12 +221,14 @@ template <int FMT>
 inline ulong quant_row_stride_bytes(uint K) {
     if constexpr (FMT == 0 || FMT == 1) return ulong(K) * 2ul;
     else if constexpr (FMT == 5 || FMT == 6 || FMT == 8 || FMT == 10 || FMT == 11) return ulong(K) >> 1;
+    else if constexpr (FMT == 12) return (ulong(K) >> 3) * 3ul;
+    else if constexpr (FMT == 13) return ulong(K) >> 2;
     else return ulong(K);
 }
 
 template <int FMT>
 inline ulong quant_scale_row_stride_bytes(uint K) {
-    if constexpr (FMT == 2 || FMT == 5) return ulong(K >> 6) * 2ul;
+    if constexpr (FMT == 2 || FMT == 5 || FMT == 12 || FMT == 13) return ulong(K >> 6) * 2ul;
     else if constexpr (FMT == 4 || FMT == 6 || FMT == 7 || FMT == 8) return ulong(K >> 5);
     else if constexpr (FMT == 10) return ulong(K >> 4);
     else return 0ul;
@@ -217,6 +240,13 @@ inline uint4 quant_fetch8(device const uchar *w_row, uint g) {
         return reinterpret_cast<device const uint4 *>(w_row)[g];
     } else if constexpr (FMT == 5 || FMT == 6 || FMT == 8 || FMT == 10 || FMT == 11) {
         uint pk = reinterpret_cast<device const uint *>(w_row)[g];
+        return uint4(pk, 0u, 0u, 0u);
+    } else if constexpr (FMT == 12) {
+        ulong off = ulong(g) * 3ul;
+        uint v24 = uint(w_row[off]) | (uint(w_row[off + 1ul]) << 8) | (uint(w_row[off + 2ul]) << 16);
+        return uint4(v24, 0u, 0u, 0u);
+    } else if constexpr (FMT == 13) {
+        uint pk = uint(reinterpret_cast<device const ushort *>(w_row)[g]);
         return uint4(pk, 0u, 0u, 0u);
     } else {
         uint2 pk = reinterpret_cast<device const uint2 *>(w_row)[g];
@@ -271,6 +301,18 @@ inline void quant_unpack8_f32(uint4 raw, device const uchar *s_row, device const
         float sc = float(quant_decode_fp8_e4m3(s_row[g >> 1]));
         lo = float4(quant_decode_fp4_u16(ushort(raw.x))) * sc;
         hi = float4(quant_decode_fp4_u16(ushort(raw.x >> 16))) * sc;
+    } else if constexpr (FMT == 12) {
+        uint bg = g >> 3;
+        float sc = float(reinterpret_cast<device const bfloat *>(s_row)[bg]);
+        float bi = float(reinterpret_cast<device const bfloat *>(b_row)[bg]);
+        lo = float4(quant_decode_u3_lo4(raw.x)) * sc + bi;
+        hi = float4(quant_decode_u3_hi4(raw.x)) * sc + bi;
+    } else if constexpr (FMT == 13) {
+        uint bg = g >> 3;
+        float sc = float(reinterpret_cast<device const bfloat *>(s_row)[bg]);
+        float bi = float(reinterpret_cast<device const bfloat *>(b_row)[bg]);
+        lo = float4(quant_decode_u2_u8(raw.x & 0xffu)) * sc + bi;
+        hi = float4(quant_decode_u2_u8((raw.x >> 8) & 0xffu)) * sc + bi;
     } else {
         lo = float4(quant_decode_i4_u16(ushort(raw.x)));
         hi = float4(quant_decode_i4_u16(ushort(raw.x >> 16)));
@@ -559,6 +601,79 @@ inline void quant_simt_quads512_impl(device const uchar *A,
                 }
             }
         }
+    } else if constexpr (FMT == 12 || FMT == 13) {
+        // Int3Affine / Int2Affine g64: 2-byte aligned ushort3 (3-bit) or 4-byte uint (2-bit)
+        // + shared sx across 4 rows!
+        ulong p_stride = ulong(K) >> 6;
+        auto s0 = reinterpret_cast<device const bfloat *>(S) + ulong(row0) * p_stride;
+        auto b0 = reinterpret_cast<device const bfloat *>(B) + ulong(row0) * p_stride;
+        uint lg = lane >> 2;
+        ulong w3_stride = ulong(K >> 4) * 3ul; // ushort count per row for 3-bit
+        ulong w2_stride = ulong(K >> 4);       // uint count per row for 2-bit
+        auto w3_base = reinterpret_cast<device const ushort *>(W + ulong(row0) * ((ulong(K) >> 3) * 3ul));
+        auto w2_base = reinterpret_cast<device const uint *>(W + ulong(row0) * (ulong(K) >> 2));
+
+        for (uint col = 0u; col < K; col += 512u) {
+            uint gi = (col >> 6) + lg;
+            ulong k_off = ulong(col) + ulong(lane) * 16ul;
+            float scs[4] = {
+                float(s0[gi]),
+                float(s0[p_stride + gi]),
+                float(s0[2u * p_stride + gi]),
+                float(s0[3u * p_stride + gi])
+            };
+            float bis[4] = {
+                float(b0[gi]),
+                float(b0[p_stride + gi]),
+                float(b0[2u * p_stride + gi]),
+                float(b0[3u * p_stride + gi])
+            };
+            float sx[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                uint mr = min(m0 + i, p.M - 1);
+                ulong ao = ulong(mr) * K + k_off;
+                float4 xa = quant_load_x_f4(A, ao);
+                float4 xb = quant_load_x_f4(A, ao + 4);
+                float4 xc = quant_load_x_f4(A, ao + 8);
+                float4 xd = quant_load_x_f4(A, ao + 12);
+                sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                      + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+            }
+            uint wi2 = (col >> 4) + lane;
+            uint wi3 = wi2 * 3u;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 4; ++r) {
+                half4 wa, wb, wc, wd;
+                if constexpr (FMT == 12) {
+                    device const ushort *pw = w3_base + ulong(r) * w3_stride + wi3;
+                    ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
+                    uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
+                    uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
+                    wa = quant_decode_u3_lo4(lo24);
+                    wb = quant_decode_u3_hi4(lo24);
+                    wc = quant_decode_u3_lo4(hi24);
+                    wd = quant_decode_u3_hi4(hi24);
+                } else {
+                    uint pk = w2_base[ulong(r) * w2_stride + wi2];
+                    wa = quant_decode_u2_u8(pk & 0xffu);
+                    wb = quant_decode_u2_u8((pk >> 8) & 0xffu);
+                    wc = quant_decode_u2_u8((pk >> 16) & 0xffu);
+                    wd = quant_decode_u2_u8(pk >> 24);
+                }
+                float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                    uint mr = min(m0 + i, p.M - 1);
+                    ulong ao = ulong(mr) * K + k_off;
+                    float d = dot(fa, quant_load_x_f4(A, ao))
+                            + dot(fb, quant_load_x_f4(A, ao + 4))
+                            + dot(fc, quant_load_x_f4(A, ao + 8))
+                            + dot(fd, quant_load_x_f4(A, ao + 12));
+                    acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                }
+            }
+        }
     } else if constexpr (FMT == 2 || FMT == 3 || FMT == 4 || FMT == 7 || FMT == 9) {
         // 8-bit formats (Int8Affine, Int8Row, MxInt8, MxFp8, NvFp8):
         // 512B coalesced uint4 weight loads + full FP32 dot + hoisted decode across M = 2..4!
@@ -779,6 +894,8 @@ DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_mxfp4,    8)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_nvfp8,    9)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_nvfp4,   10)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_int4_row,11)
+DEF_QUANT_SIMT_Q512_AFFINE(quant_simt_q512_int3_g64,12)
+DEF_QUANT_SIMT_Q512_AFFINE(quant_simt_q512_int2_g64,13)
 
 #define DEF_QUANT_SIMT_DENSE(NAME, FMT) \
 kernel void NAME(device const uchar *A [[buffer(0)]], \
@@ -831,6 +948,8 @@ DEF_QUANT_SIMT_SCALED(quant_simt_mxfp4,    8)
 DEF_QUANT_SIMT_SCALED(quant_simt_nvfp8,    9)
 DEF_QUANT_SIMT_SCALED(quant_simt_nvfp4,   10)
 DEF_QUANT_SIMT_SCALED(quant_simt_int4_row,11)
+DEF_QUANT_SIMT_AFFINE(quant_simt_int3_g64,12)
+DEF_QUANT_SIMT_AFFINE(quant_simt_int2_g64,13)
 
 // 4-SIMD-per-row (128 threads) parallel K-reduction SIMT primitive for narrow
 // matrices (rows <= 512, K % 1024 == 0, M = 1..8): 4x more active SIMDs than
@@ -959,6 +1078,8 @@ DEF_QUANT_SIMT_K4_SCALED(quant_simt_k4_mxfp4,    8)
 DEF_QUANT_SIMT_K4_SCALED(quant_simt_k4_nvfp8,    9)
 DEF_QUANT_SIMT_K4_SCALED(quant_simt_k4_nvfp4,   10)
 DEF_QUANT_SIMT_K4_SCALED(quant_simt_k4_int4_row,11)
+DEF_QUANT_SIMT_K4_AFFINE(quant_simt_k4_int3_g64,12)
+DEF_QUANT_SIMT_K4_AFFINE(quant_simt_k4_int2_g64,13)
 
 // Model-agnostic fused multi-projection SIMT primitive (up to 12 targets sharing X,
 // e.g. Q+K+V or 5-layer context K+V in ONE GPU dispatch with zero Split-K barriers).
@@ -1072,6 +1193,8 @@ DEF_QUANT_SIMT_MULTI(quant_simt_multi_mxfp4,    8)
 DEF_QUANT_SIMT_MULTI(quant_simt_multi_nvfp8,    9)
 DEF_QUANT_SIMT_MULTI(quant_simt_multi_nvfp4,   10)
 DEF_QUANT_SIMT_MULTI(quant_simt_multi_int4_row,11)
+DEF_QUANT_SIMT_MULTI(quant_simt_multi_int3_g64,12)
+DEF_QUANT_SIMT_MULTI(quant_simt_multi_int2_g64,13)
 
 // ============================================================================
 // 2. FUSED SwiGLU SIMT KERNELS (M = 1..3 fallback & NVFP4; M >= 4 uses NAX!)
@@ -2462,6 +2585,30 @@ inline void quant_m3_load_w(device const uchar *W, device const uchar *S, device
         dst4[1] = quant_decode_i4_u16(pk.y);
         dst4[2] = quant_decode_i4_u16(pk.z);
         dst4[3] = quant_decode_i4_u16(pk.w);
+    } else if constexpr (FMT == 12) {
+        uint g = kg >> 6;
+        uint G = K >> 6;
+        half sc = half(reinterpret_cast<device const bfloat *>(S)[ulong(row_g) * G + g]);
+        half bi = half(reinterpret_cast<device const bfloat *>(B)[ulong(row_g) * G + g]);
+        ulong boff = ulong(row_g) * ((ulong(K) >> 3) * 3ul) + (ulong(kg) >> 4) * 6ul;
+        device const ushort *pw = reinterpret_cast<device const ushort *>(W + boff);
+        ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
+        uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
+        uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
+        dst4[0] = fma(quant_decode_u3_lo4(lo24), sc, bi);
+        dst4[1] = fma(quant_decode_u3_hi4(lo24), sc, bi);
+        dst4[2] = fma(quant_decode_u3_lo4(hi24), sc, bi);
+        dst4[3] = fma(quant_decode_u3_hi4(hi24), sc, bi);
+    } else if constexpr (FMT == 13) {
+        uint g = kg >> 6;
+        uint G = K >> 6;
+        half sc = half(reinterpret_cast<device const bfloat *>(S)[ulong(row_g) * G + g]);
+        half bi = half(reinterpret_cast<device const bfloat *>(B)[ulong(row_g) * G + g]);
+        uint pk = *reinterpret_cast<device const uint *>(W + ulong(row_g) * (ulong(K) >> 2) + (ulong(kg) >> 2));
+        dst4[0] = fma(quant_decode_u2_u8(pk & 0xffu), sc, bi);
+        dst4[1] = fma(quant_decode_u2_u8((pk >> 8) & 0xffu), sc, bi);
+        dst4[2] = fma(quant_decode_u2_u8((pk >> 16) & 0xffu), sc, bi);
+        dst4[3] = fma(quant_decode_u2_u8(pk >> 24), sc, bi);
     }
 }
 
@@ -2598,4 +2745,148 @@ DEF_QUANT_M3_SCALED(quant_m3_mxfp4,    8)
 DEF_QUANT_M3_SCALED(quant_m3_nvfp8,    9)
 DEF_QUANT_M3_SCALED(quant_m3_nvfp4,   10)
 DEF_QUANT_M3_SCALED(quant_m3_int4_row,11)
+DEF_QUANT_M3_AFFINE(quant_m3_int3_g64,12)
+DEF_QUANT_M3_AFFINE(quant_m3_int2_g64,13)
+
+// Low-SRAM single-buffered Apple9 simdgroup_matrix kernels for M = 5..31
+// (5 KB for BM=8, 6 KB for BM=16, BK=64, BN=32, 4 simdgroups = 128 threads).
+// Inline F32->F16 A load; reuses W_tg as float staging in epilogue.
+template <int FMT, uint BM_ROWS>
+inline void quant_sgm_affine_impl(device const uchar *A, device const uchar *W,
+                                  device const uchar *S, device const uchar *B,
+                                  device uchar *C, constant QuantMatParams &p,
+                                  threadgroup half *X_tg, threadgroup half *W_tg,
+                                  uint2 tgid, uint tid, uint sg) {
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * BM_ROWS;
+    if (n0 >= p.N || m0 >= p.M) return;
+    uint m_len = min(BM_ROWS, p.M - m0);
+    uint n_len = min(32u, p.N - n0);
+    uint K = p.K;
+    uint G = K >> 6;
+    constexpr uint TM = BM_ROWS / 8u;
+
+    simdgroup_float8x8 acc[TM];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < TM; ++i) {
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint wr = tid >> 2;          // 0..31
+    uint wc = (tid & 3u) * 16u;  // 0,16,32,48
+    uint row_g = min(n0 + wr, p.N - 1u);
+    device const bfloat *s_row = reinterpret_cast<device const bfloat *>(S) + ulong(row_g) * G;
+    device const bfloat *b_row = reinterpret_cast<device const bfloat *>(B) + ulong(row_g) * G;
+    threadgroup half4 *w_dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + wr * 64u + wc);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        // Load X_tg[BM_ROWS][64] (128 threads)
+        if constexpr (BM_ROWS == 8u) {
+            uint xr = tid >> 4;          // 0..7
+            uint xc = (tid & 15u) * 4u;  // 0..60
+            threadgroup half4 *xd = reinterpret_cast<threadgroup half4 *>(X_tg + xr * 64u + xc);
+            if (xr < m_len) {
+                ulong off = ulong(m0 + xr) * K + k0 + xc;
+                *xd = p.x_f16
+                    ? *reinterpret_cast<device const half4 *>(reinterpret_cast<device const half *>(A) + off)
+                    : half4(*reinterpret_cast<device const float4 *>(reinterpret_cast<device const float *>(A) + off));
+            } else {
+                *xd = half4(0.0h);
+            }
+        } else {
+            uint xr = tid >> 3;          // 0..15
+            uint xc = (tid & 7u) * 8u;   // 0..56
+            threadgroup half4 *xd = reinterpret_cast<threadgroup half4 *>(X_tg + xr * 64u + xc);
+            if (xr < m_len) {
+                ulong off = ulong(m0 + xr) * K + k0 + xc;
+                if (p.x_f16) {
+                    device const half4 *xs = reinterpret_cast<device const half4 *>(reinterpret_cast<device const half *>(A) + off);
+                    xd[0] = xs[0];
+                    xd[1] = xs[1];
+                } else {
+                    device const float4 *xs = reinterpret_cast<device const float4 *>(reinterpret_cast<device const float *>(A) + off);
+                    xd[0] = half4(xs[0]);
+                    xd[1] = half4(xs[1]);
+                }
+            } else {
+                xd[0] = half4(0.0h);
+                xd[1] = half4(0.0h);
+            }
+        }
+        // Load & dequant W_tg[32][64] (128 threads, 16 weights/thread)
+        uint g = k0 >> 6;
+        half sc = half(s_row[g]);
+        half bi = half(b_row[g]);
+        if constexpr (FMT == 12) {
+            ulong boff = ulong(row_g) * ((ulong(K) >> 3) * 3ul) + (ulong(k0 + wc) >> 4) * 6ul;
+            device const ushort *pw = reinterpret_cast<device const ushort *>(W + boff);
+            ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
+            uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
+            uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
+            w_dst4[0] = fma(quant_decode_u3_lo4(lo24), sc, bi);
+            w_dst4[1] = fma(quant_decode_u3_hi4(lo24), sc, bi);
+            w_dst4[2] = fma(quant_decode_u3_lo4(hi24), sc, bi);
+            w_dst4[3] = fma(quant_decode_u3_hi4(hi24), sc, bi);
+        } else {
+            ulong boff = ulong(row_g) * (ulong(K) >> 2) + (ulong(k0 + wc) >> 2);
+            uint pk = *reinterpret_cast<device const uint *>(W + boff);
+            w_dst4[0] = fma(quant_decode_u2_u8(pk & 0xffu), sc, bi);
+            w_dst4[1] = fma(quant_decode_u2_u8((pk >> 8) & 0xffu), sc, bi);
+            w_dst4[2] = fma(quant_decode_u2_u8((pk >> 16) & 0xffu), sc, bi);
+            w_dst4[3] = fma(quant_decode_u2_u8(pk >> 24), sc, bi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_n = sg * 8u;
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mb;
+            simdgroup_load(mb, W_tg + sg_n * 64u + kk, 64, ulong2(0), true);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < TM; ++i) {
+                simdgroup_half8x8 ma;
+                simdgroup_load(ma, X_tg + (i * 8u) * 64u + kk, 64);
+                simdgroup_multiply_accumulate(acc[i], ma, mb, acc[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *sg_out = reinterpret_cast<threadgroup float *>(W_tg) + sg * (TM * 64u);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < TM; ++i) {
+        simdgroup_store(acc[i], sg_out + i * 64u, 8);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint lane = tid & 31u;
+    uint r_off = lane >> 2;
+    uint c_off = (lane & 3u) * 2u;
+    uint col0 = sg * 8u + c_off;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < TM; ++i) {
+        uint row = i * 8u + r_off;
+        if (row < m_len) {
+            float v0 = sg_out[i * 64u + r_off * 8u + c_off];
+            float v1 = sg_out[i * 64u + r_off * 8u + c_off + 1u];
+            if (col0 < n_len) quant_store_y(C, ulong(m0 + row) * p.N + n0 + col0, v0, p.out_f16);
+            if (col0 + 1u < n_len) quant_store_y(C, ulong(m0 + row) * p.N + n0 + col0 + 1u, v1, p.out_f16);
+        }
+    }
+}
+
+#define DEF_QUANT_SGM_AFFINE(NAME, FMT, BM_ROWS) \
+kernel void NAME(device const uchar *A [[buffer(0)]], device const uchar *W [[buffer(1)]], \
+                 device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]], \
+                 device uchar *C [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup half X_tg[(BM_ROWS) * 64]; \
+    threadgroup half W_tg[32 * 64]; \
+    quant_sgm_affine_impl<FMT, BM_ROWS>(A, W, S, B, C, p, X_tg, W_tg, tgid, tid, sg); \
+}
+
+DEF_QUANT_SGM_AFFINE(quant_sgm_int3_g64_8x32,  12, 8)
+DEF_QUANT_SGM_AFFINE(quant_sgm_int3_g64_16x32, 12, 16)
+DEF_QUANT_SGM_AFFINE(quant_sgm_int2_g64_8x32,  13, 8)
+DEF_QUANT_SGM_AFFINE(quant_sgm_int2_g64_16x32, 13, 16)
 #endif // __METAL_VERSION__ >= 310

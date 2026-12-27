@@ -16,6 +16,8 @@ typedef enum {
     QuantFmtNvFp8      = 9,
     QuantFmtNvFp4      = 10,
     QuantFmtInt4Row    = 11,
+    QuantFmtInt3Affine = 12,
+    QuantFmtInt2Affine = 13,
 } QuantFormatCode;
 
 typedef enum {
@@ -99,6 +101,18 @@ static inline bool quant_layout_offsets(uint32_t fmt, uint32_t rows, uint32_t co
             data_bytes = r * (c / 2);
             sc_bytes = r * 4;
             break;
+        case QuantFmtInt3Affine:
+            if (c % 64 != 0) return false;
+            data_bytes = r * ((c / 8) * 3);
+            sc_bytes = r * (c / 64) * 2;
+            bi_bytes = sc_bytes;
+            break;
+        case QuantFmtInt2Affine:
+            if (c % 64 != 0) return false;
+            data_bytes = r * (c / 4);
+            sc_bytes = r * (c / 64) * 2;
+            bi_bytes = sc_bytes;
+            break;
         default:
             return false;
     }
@@ -150,6 +164,8 @@ static void quant_prewarm(EmlxLinear *linear, uint32_t fmt) {
         case QuantFmtNvFp8:      simt = @"quant_simt_nvfp8";    simt_q512 = @"quant_simt_q512_nvfp8";    simt_k4 = @"quant_simt_k4_nvfp8";    multi = @"quant_simt_multi_nvfp8";    nax = @"quant_nax_nvfp8_16x64";       swig = @"quant_nax_swiglu_nvfp8_16x64";    swig_sk = @"quant_nax_swiglu_nvfp8_sk_16x64";    swig_simt = @"quant_swiglu_nvfp8";    break;
         case QuantFmtNvFp4:      simt = @"quant_simt_nvfp4";    simt_q512 = @"quant_simt_q512_nvfp4";    simt_k4 = @"quant_simt_k4_nvfp4";    multi = @"quant_simt_multi_nvfp4";    nax = @"quant_nax_nvfp4_hyb_16x64";   swig_simt = @"quant_swiglu_nvfp4";         break;
         case QuantFmtInt4Row:    simt = @"quant_simt_int4_row"; simt_q512 = @"quant_simt_q512_int4_row"; simt_k4 = @"quant_simt_k4_int4_row"; multi = @"quant_simt_multi_int4_row"; nax = @"quant_nax_int4_row_16x64";    swig_simt = @"quant_swiglu_int4_row";      break;
+        case QuantFmtInt3Affine: simt = @"quant_simt_int3_g64"; simt_q512 = @"quant_simt_q512_int3_g64"; simt_k4 = @"quant_simt_k4_int3_g64"; multi = @"quant_simt_multi_int3_g64"; (void)quant_get_pso(linear, @"quant_sgm_int3_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int3_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int3_g64", 0, false); break;
+        case QuantFmtInt2Affine: simt = @"quant_simt_int2_g64"; simt_q512 = @"quant_simt_q512_int2_g64"; simt_k4 = @"quant_simt_k4_int2_g64"; multi = @"quant_simt_multi_int2_g64"; (void)quant_get_pso(linear, @"quant_sgm_int2_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int2_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int2_g64", 0, false); break;
         default: break;
     }
     (void)quant_get_pso(linear, @"quant_cast_f32_to_f16", 0, false);
@@ -479,7 +495,8 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
             if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
                 [enc setBuffer:dst_buf offset:dst_off atIndex:2];
                 [enc setBytes:&p length:sizeof(p) atIndex:3];
-            } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+            } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine ||
+                       fmt == QuantFmtInt3Affine || fmt == QuantFmtInt2Affine) {
                 [enc setBuffer:w_buf offset:sc_off atIndex:2];
                 [enc setBuffer:w_buf offset:bi_off atIndex:3];
                 [enc setBuffer:dst_buf offset:dst_off atIndex:4];
@@ -520,6 +537,30 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 
 simt_fallback:
     if (force_mode == 2) return false;
+    // Low-SRAM single-buffered Apple9 simdgroup_matrix (5-6 KB SRAM, BK=64, BN=32)
+    // for Int3Affine / Int2Affine across M = 5..31.
+    if (!linear->has_native_nax && stop_addr == 0u && clamp_scale == 0.0f &&
+        (fmt == QuantFmtInt3Affine || fmt == QuantFmtInt2Affine) &&
+        inputs >= 5u && inputs < 32u && (cols % 64u) == 0u) {
+        uint32_t bm_sgm = (inputs <= 8u) ? 8u : 16u;
+        NSString *sname = (fmt == QuantFmtInt3Affine)
+            ? (bm_sgm == 8u ? @"quant_sgm_int3_g64_8x32" : @"quant_sgm_int3_g64_16x32")
+            : (bm_sgm == 8u ? @"quant_sgm_int2_g64_8x32" : @"quant_sgm_int2_g64_16x32");
+        id<MTLComputePipelineState> p_sgm = quant_get_pso(linear, sname, 0, false);
+        if (p_sgm) {
+            QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
+            [enc setComputePipelineState:p_sgm];
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:w_buf offset:w_off atIndex:1];
+            [enc setBuffer:w_buf offset:sc_off atIndex:2];
+            [enc setBuffer:w_buf offset:bi_off atIndex:3];
+            [enc setBuffer:y_buf offset:y_off atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 31u) / 32u, (inputs + bm_sgm - 1u) / bm_sgm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        }
+    }
     // Non-NAX (Apple M1-M4) hardware simdgroup_matrix 64x64 fallback (e.g. MxInt8 on macOS <27.3
     // or Metal <4.1). Only use at M >= 32 so M=16 stays on faster SIMT / tensor_ops 16x64 tiles.
     if (!linear->has_native_nax && stop_addr == 0u && clamp_scale == 0.0f &&
@@ -538,6 +579,8 @@ simt_fallback:
             case QuantFmtNvFp8:      m3name = @"quant_m3_nvfp8"; break;
             case QuantFmtNvFp4:      m3name = @"quant_m3_nvfp4"; break;
             case QuantFmtInt4Row:    m3name = @"quant_m3_int4_row"; break;
+            case QuantFmtInt3Affine: m3name = @"quant_m3_int3_g64"; break;
+            case QuantFmtInt2Affine: m3name = @"quant_m3_int2_g64"; break;
             default: break;
         }
         if (m3name) {
@@ -550,7 +593,8 @@ simt_fallback:
                 if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
                     [enc setBuffer:y_buf offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+                } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine ||
+                           fmt == QuantFmtInt3Affine || fmt == QuantFmtInt2Affine) {
                     [enc setBuffer:w_buf offset:sc_off atIndex:2];
                     [enc setBuffer:w_buf offset:bi_off atIndex:3];
                     [enc setBuffer:y_buf offset:y_off atIndex:4];
@@ -588,6 +632,8 @@ simt_fallback:
                 case QuantFmtNvFp8:      kname = @"quant_simt_k4_nvfp8"; break;
                 case QuantFmtNvFp4:      kname = @"quant_simt_k4_nvfp4"; break;
                 case QuantFmtInt4Row:    kname = @"quant_simt_k4_int4_row"; break;
+                case QuantFmtInt3Affine: kname = @"quant_simt_k4_int3_g64"; break;
+                case QuantFmtInt2Affine: kname = @"quant_simt_k4_int2_g64"; break;
                 default: use_k4 = false; break;
             }
         } else if (use_q512) {
@@ -604,6 +650,8 @@ simt_fallback:
                 case QuantFmtNvFp8:      kname = @"quant_simt_q512_nvfp8"; break;
                 case QuantFmtNvFp4:      kname = @"quant_simt_q512_nvfp4"; break;
                 case QuantFmtInt4Row:    kname = @"quant_simt_q512_int4_row"; break;
+                case QuantFmtInt3Affine: kname = @"quant_simt_q512_int3_g64"; break;
+                case QuantFmtInt2Affine: kname = @"quant_simt_q512_int2_g64"; break;
                 default: use_q512 = false; break;
             }
         }
@@ -621,6 +669,8 @@ simt_fallback:
                 case QuantFmtNvFp8:      kname = @"quant_simt_nvfp8"; break;
                 case QuantFmtNvFp4:      kname = @"quant_simt_nvfp4"; break;
                 case QuantFmtInt4Row:    kname = @"quant_simt_int4_row"; break;
+                case QuantFmtInt3Affine: kname = @"quant_simt_int3_g64"; break;
+                case QuantFmtInt2Affine: kname = @"quant_simt_int2_g64"; break;
                 default: return false;
             }
         }
@@ -633,7 +683,8 @@ simt_fallback:
         if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
             [enc setBuffer:y_buf offset:y_off atIndex:2];
             [enc setBytes:&p length:sizeof(p) atIndex:3];
-        } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+        } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine ||
+                   fmt == QuantFmtInt3Affine || fmt == QuantFmtInt2Affine) {
             [enc setBuffer:w_buf offset:sc_off atIndex:2];
             [enc setBuffer:w_buf offset:bi_off atIndex:3];
             [enc setBuffer:y_buf offset:y_off atIndex:4];
@@ -722,6 +773,8 @@ static bool encode_quant_multi(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
         case QuantFmtNvFp8:      kname = @"quant_simt_multi_nvfp8"; break;
         case QuantFmtNvFp4:      kname = @"quant_simt_multi_nvfp4"; break;
         case QuantFmtInt4Row:    kname = @"quant_simt_multi_int4_row"; break;
+        case QuantFmtInt3Affine: kname = @"quant_simt_multi_int3_g64"; break;
+        case QuantFmtInt2Affine: kname = @"quant_simt_multi_int2_g64"; break;
         default: return false;
     }
     QuantMultiShape ms = {0};

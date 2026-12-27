@@ -2052,6 +2052,8 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
             | QuantFormat::MxFp4
             | QuantFormat::NvFp4
             | QuantFormat::Int4Row
+            | QuantFormat::Int3Affine
+            | QuantFormat::Int2Affine
     );
     let min_cols = opts.min_cols.max(fmt.cols_alignment());
     !is_tiny_or_special

@@ -1315,7 +1315,8 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             }
             if ((c->flags & 2u) != 0u) { HZ_IN(4); HZ_IN(5); }
             HZ_OUT(3);
-            if (c->proj.layout.quant_fmt != 0u && c->count >= 8u) force = true;
+            if (c->proj.layout.quant_fmt != 0u && c->proj.layout.quant_fmt != 13u &&
+                c->proj.layout.quant_fmt != 14u && c->count >= 8u) force = true;
             break;
         case OpsOpProjectMulti: {
             uint32_t np = c->aux_u32 & 0xFFu;
@@ -1332,7 +1333,9 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
                         HZ_OUT_PTR(extra_bufs[bi + 3u].buf);
                     }
                     if (c->count >= 8u && extra_projs && (size_t)start_idx + k < extra_count &&
-                        extra_projs[start_idx + k].layout.quant_fmt != 0u) {
+                        extra_projs[start_idx + k].layout.quant_fmt != 0u &&
+                        extra_projs[start_idx + k].layout.quant_fmt != 13u &&
+                        extra_projs[start_idx + k].layout.quant_fmt != 14u) {
                         force = true;
                     }
                 }
@@ -1347,7 +1350,9 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
                 for (uint32_t k = 0u; k < np && k < 6u; ++k) {
                     HZ_OUT(3u + k);
                     if (c->count >= 8u && extra_projs && (size_t)start_idx + k < extra_count &&
-                        extra_projs[start_idx + k].layout.quant_fmt != 0u) {
+                        extra_projs[start_idx + k].layout.quant_fmt != 0u &&
+                        extra_projs[start_idx + k].layout.quant_fmt != 13u &&
+                        extra_projs[start_idx + k].layout.quant_fmt != 14u) {
                         force = true;
                     }
                 }
@@ -2217,7 +2222,10 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         bool prev_quant_scratch = false;
                         for (uint32_t k = 0u; k < np; ++k) {
                             const Projection *pj = &extra_projs[start_idx + k];
-                            bool uses_qscratch = (pj->layout.quant_fmt != 0u && c->count >= 8u);
+                            bool uses_qscratch = (pj->layout.quant_fmt != 0u &&
+                                                  pj->layout.quant_fmt != 13u &&
+                                                  pj->layout.quant_fmt != 14u &&
+                                                  c->count >= 8u);
                             if (is_conc && uses_qscratch && prev_quant_scratch) {
                                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             }
@@ -3395,13 +3403,25 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                           lg_scratch != nil &&
                                           c->b[3].off + xh_bytes + xs_bytes <= lg_scratch.length;
                     bool prefer_batch_head = (st->affine4_batch_head_nax != nil || c->proj.layout.cols > 8192u) && can_batch_head;
+                    bool bind_aff4_ok = false;
+                    if (c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
+                        c->proj.layout.group == 64u && c->proj.layout.format == 2u) {
+                        bind_aff4_ok = m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off);
+                    } else if (c->proj.layout.quant_fmt == (uint32_t)(QuantFmtInt4Affine + 1) && c->proj.packed) {
+                        size_t sc_rel = 0, bi_rel = 0;
+                        if (quant_layout_offsets(QuantFmtInt4Affine, (uint32_t)c->proj.rows, c->proj.layout.cols, &sc_rel, &bi_rel, NULL)) {
+                            wb = (__bridge id<MTLBuffer>)c->proj.packed;
+                            w_off = c->proj.packed_offset;
+                            s_off = w_off + sc_rel;
+                            b_off = w_off + bi_rel;
+                            bind_aff4_ok = (wb != nil);
+                        }
+                    }
                     bool can_fused = (st->affine4_greedy_head != nil && xf != nil && wids != nil && wvals != nil &&
-                                      c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
-                                      c->proj.layout.group == 64u && c->proj.layout.format == 2u &&
                                       c->proj.layout.cols > 0u &&
                                       (c->proj.layout.cols <= 8192u || (c->proj.layout.cols <= 32768u && can_batch_head)) &&
                                       (c->proj.layout.cols & 63u) == 0u && c->proj.rows >= lp.unpadded_vocab &&
-                                      m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
+                                      bind_aff4_ok);
                     if (can_fused) {
                         if (prefer_batch_head) {
                             uint32_t G = c->proj.layout.cols / 64u;
@@ -3567,13 +3587,25 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> lfb = ops_buf(c->b[6]);
                     id<MTLBuffer> wb = nil;
                     size_t w_off = 0, s_off = 0, b_off = 0;
+                    bool bind_aff4_bh = false;
+                    if (c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
+                        c->proj.layout.group == 64u && c->proj.layout.format == 2u) {
+                        bind_aff4_bh = m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off);
+                    } else if (c->proj.layout.quant_fmt == (uint32_t)(QuantFmtInt4Affine + 1) && c->proj.packed) {
+                        size_t sc_rel = 0, bi_rel = 0;
+                        if (quant_layout_offsets(QuantFmtInt4Affine, (uint32_t)c->proj.rows, c->proj.layout.cols, &sc_rel, &bi_rel, NULL)) {
+                            wb = (__bridge id<MTLBuffer>)c->proj.packed;
+                            w_off = c->proj.packed_offset;
+                            s_off = w_off + sc_rel;
+                            b_off = w_off + bi_rel;
+                            bind_aff4_bh = (wb != nil);
+                        }
+                    }
                     bool can_aff4 = (st->affine4_batch_head != nil && xf && xh && xs &&
                                      bp.count >= 1u && bp.count <= 16u &&
-                                     c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
-                                     c->proj.layout.group == 64u && c->proj.layout.format == 2u &&
                                      bp.cols > 0u && bp.cols <= 32768u && (bp.cols & 63u) == 0u &&
                                      c->proj.rows >= bp.unpadded_vocab &&
-                                     m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
+                                     bind_aff4_bh);
                     if (can_aff4) {
                         uint32_t G = bp.cols / 64u;
                         uint32_t dims[2] = {bp.count, bp.cols};
