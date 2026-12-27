@@ -2492,3 +2492,152 @@ kernel void dflash_u4_head_hyb_16x64(device half *x_h [[buffer(0)]],
     acc.store(tY);
 }
 #endif
+
+// Low-SRAM Apple9 simdgroup_matrix head for DFlash2 (drafts = 2..15).
+// Exact 5 KB (BM=8) / 6 KB (BM=16) SRAM, BK=64, BN=32, NSG=4, 128-bit ushort4+half4 loads -> ~2x faster than hyb_16x64 on M4 Max.
+struct DFlashU4SgmParams {
+    uint cols, rows, m, splits;
+    float silu_scale;
+};
+
+static inline void dflash_u4_sgm_load_w32x64_reg(device const uchar *W,
+                                                 device const ushort *S,
+                                                 device const ushort *B,
+                                                 uint rg, uint k0, uint K, uint chunk,
+                                                 thread ushort4 &pk, thread half &sc, thread half &bi) {
+    uint G = K >> 6;
+    uint g = k0 >> 6;
+    sc = half(dflash_bf16(S[ulong(rg) * G + g]));
+    bi = half(dflash_bf16(B[ulong(rg) * G + g]));
+    device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
+    pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
+}
+
+static inline void dflash_u4_sgm_dequant_w32x64(threadgroup half *W_tg, uint r_loc, uint chunk,
+                                                ushort4 pk, half sc, half bi) {
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+    dst4[0] = fma(half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u), sc, bi);
+    dst4[1] = fma(half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u), sc, bi);
+    dst4[2] = fma(half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u), sc, bi);
+    dst4[3] = fma(half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u), sc, bi);
+}
+
+template <int BM>
+inline void dflash_u4_head_sgm_impl(device const half *x_h,
+                                    device const uchar *w_u4,
+                                    device const ushort *scales,
+                                    device const ushort *biases,
+                                    device float *y,
+                                    constant DFlashU4SgmParams &p,
+                                    threadgroup half *W_tg,
+                                    threadgroup half *X_tg,
+                                    uint tgid, uint tid, uint sg) {
+    uint n0 = tgid * 32u;
+    uint n = p.m;
+    if (n0 >= p.rows || n == 0u || n > uint(BM)) return;
+    uint n_rem = min(32u, p.rows - n0);
+    uint K = p.cols;
+    uint r_loc = tid >> 2;
+    uint chunk = tid & 3u;
+    uint rg = min(n0 + r_loc, p.rows - 1u);
+    uint xr0 = tid >> 4;
+    uint xc4 = (tid & 15u) << 2;
+
+    ushort4 pk_cur, pk_nxt;
+    half sc_cur, bi_cur, sc_nxt, bi_nxt;
+    half4 x0_cur, x0_nxt, x1_cur, x1_nxt;
+
+    dflash_u4_sgm_load_w32x64_reg(w_u4, scales, biases, rg, 0u, K, chunk, pk_cur, sc_cur, bi_cur);
+    x0_cur = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + xc4) : half4(0.0h);
+    if constexpr (BM == 16) {
+        x1_cur = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + xc4) : half4(0.0h);
+    }
+    dflash_u4_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_cur, sc_cur, bi_cur);
+    *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_cur;
+    if constexpr (BM == 16) {
+        *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_cur;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1;
+    if constexpr (BM == 16) acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sg_w_off = (sg * 8u) * 64u;
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        uint nk = k0 + 64u;
+        bool has_next = (nk < K);
+        if (has_next) {
+            dflash_u4_sgm_load_w32x64_reg(w_u4, scales, biases, rg, nk, K, chunk, pk_nxt, sc_nxt, bi_nxt);
+            x0_nxt = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + nk + xc4) : half4(0.0h);
+            if constexpr (BM == 16) {
+                x1_nxt = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + nk + xc4) : half4(0.0h);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> A0, B;
+            simdgroup_load(A0, X_tg + kk, 64, ulong2(0, 0), false);
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+            if constexpr (BM == 16) {
+                simdgroup_matrix<half, 8, 8> A1;
+                simdgroup_load(A1, X_tg + 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+            }
+        }
+        if (has_next) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dflash_u4_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_nxt, sc_nxt, bi_nxt);
+            *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_nxt;
+            if constexpr (BM == 16) {
+                *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_nxt;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (n == uint(BM) && n_rem == 32u) {
+        simdgroup_store(acc0, y + n0 + sg * 8u, ulong(p.rows), ulong2(0, 0), false);
+        if constexpr (BM == 16) simdgroup_store(acc1, y + ulong(8u) * p.rows + n0 + sg * 8u, ulong(p.rows), ulong2(0, 0), false);
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+    simdgroup_store(acc0, Y_tg + sg * 8u, 32, ulong2(0, 0), false);
+    if constexpr (BM == 16) simdgroup_store(acc1, Y_tg + 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_out = n * n_rem;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint mr = idx / n_rem;
+        uint cc = idx - mr * n_rem;
+        y[ulong(mr) * p.rows + n0 + cc] = Y_tg[mr * 32u + cc];
+    }
+}
+
+kernel void dflash_u4_head_sgm_8x32(device half *x_h [[buffer(0)]],
+                                    device const uchar *w_u4 [[buffer(1)]],
+                                    device const ushort *scales [[buffer(2)]],
+                                    device const ushort *biases [[buffer(3)]],
+                                    device float *y [[buffer(4)]],
+                                    constant DFlashU4SgmParams &p [[buffer(5)]],
+                                    uint tgid [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 1 KB float Y_tg)
+    threadgroup half X_tg[8 * 64];  // 1 KB -> 5 KB total
+    dflash_u4_head_sgm_impl<8>(x_h, w_u4, scales, biases, y, p, W_tg, X_tg, tgid, tid, sg);
+}
+
+kernel void dflash_u4_head_sgm_16x32(device half *x_h [[buffer(0)]],
+                                     device const uchar *w_u4 [[buffer(1)]],
+                                     device const ushort *scales [[buffer(2)]],
+                                     device const ushort *biases [[buffer(3)]],
+                                     device float *y [[buffer(4)]],
+                                     constant DFlashU4SgmParams &p [[buffer(5)]],
+                                     uint tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 2 KB float Y_tg)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total
+    dflash_u4_head_sgm_impl<16>(x_h, w_u4, scales, biases, y, p, W_tg, X_tg, tgid, tid, sg);
+}

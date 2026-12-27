@@ -882,14 +882,14 @@ impl MuseGlimmer {
         let part_ml = self.scratch.part_ml.as_buf();
         let part_o = self.scratch.part_o.as_buf();
 
-        // 1) Weightless input embedding RMSNorm.
+        // 1) Weightless input embedding RMSNorm + layer 0 pre-attention CenteredRMSNorm.
         self.tape.rms_norm(x_cur, None, None, x_cur, count, h, eps, 0.0);
+        if let Some(first_layer) = self.layers.first() {
+            self.tape.rms_norm(x_cur, None, Some(first_layer.input_norm.as_buf()), x_norm, count, h, eps, 0.0);
+        }
 
         for (li, layer) in self.layers.iter().enumerate() {
             let vc = &self.caches[li];
-
-            // Pre-attention CenteredRMSNorm (1 + w pre-added on upload).
-            self.tape.rms_norm(x_cur, None, Some(layer.input_norm.as_buf()), x_norm, count, h, eps, 0.0);
 
             if use_nax {
                 self.tape.prep_half_sum(x_norm, xh, xs, count, h);
@@ -996,29 +996,17 @@ impl MuseGlimmer {
                 fused_attn_xh,
             );
 
-            // Post-attention CenteredRMSNorm + residual add.
-            self.tape.rms_norm(
+            // Fused post-attention CenteredRMSNorm + residual add + pre-feedforward CenteredRMSNorm.
+            self.tape.norm_resid_norm(
                 attn_proj_out,
-                None,
-                Some(layer.post_attn_norm.as_buf()),
-                attn_proj_out,
+                x_cur,
+                layer.post_attn_norm.as_buf(),
+                Some(layer.pre_ffn_norm.as_buf()),
+                Some(mlp_in),
                 count,
                 h,
                 post_eps,
-                0.0,
-            );
-            self.tape.add_resid(x_cur, attn_proj_out, count * h);
-
-            // Pre-feedforward CenteredRMSNorm + SwiGLU MLP.
-            self.tape.rms_norm(
-                x_cur,
-                None,
-                Some(layer.pre_ffn_norm.as_buf()),
-                mlp_in,
-                count,
-                h,
                 eps,
-                0.0,
             );
             if use_nax {
                 self.tape.prep_half_sum(mlp_in, xh, xs, count, h);
@@ -1040,18 +1028,19 @@ impl MuseGlimmer {
             }
             self.tape.project(layer.mlp_down, mlp_gate_out, xh, xs, mlp_out, count, use_nax);
 
-            // Post-feedforward CenteredRMSNorm + residual add.
-            self.tape.rms_norm(
+            // Fused post-feedforward CenteredRMSNorm + residual add + next layer pre-attention CenteredRMSNorm.
+            let next_input_norm = self.layers.get(li + 1).map(|nl| nl.input_norm.as_buf());
+            self.tape.norm_resid_norm(
                 mlp_out,
-                None,
-                Some(layer.post_ffn_norm.as_buf()),
-                mlp_out,
+                x_cur,
+                layer.post_ffn_norm.as_buf(),
+                next_input_norm,
+                next_input_norm.map(|_| x_norm),
                 count,
                 h,
                 post_eps,
-                0.0,
+                eps,
             );
-            self.tape.add_resid(x_cur, mlp_out, count * h);
 
             // Optional DFlash2 hidden capture AFTER layer `li`.
             if let Some(taps_buf) = taps_buf_opt {

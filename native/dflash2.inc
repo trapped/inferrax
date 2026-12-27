@@ -633,6 +633,37 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
         return;
     }
     if (packed4 && drafts >= 2 && linear->u4_nax_half_128_xsum == nil &&
+        linear->u4_nax_half_128 == nil && linear->library != nil) {
+        NSString *sgm_name = (drafts <= 8) ? @"dflash_u4_head_sgm_8x32" : @"dflash_u4_head_sgm_16x32";
+        id<MTLComputePipelineState> sgm_pso = nil;
+        @synchronized(linear->quant_psos) {
+            sgm_pso = linear->quant_psos[sgm_name];
+            if (!sgm_pso) {
+                id<MTLFunction> fn = [linear->library newFunctionWithName:sgm_name];
+                if (fn) {
+                    sgm_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+                    if (sgm_pso) linear->quant_psos[sgm_name] = sgm_pso;
+                }
+            }
+        }
+        if (sgm_pso) {
+            id<MTLBuffer> weights = (__bridge id<MTLBuffer>)lm_head->packed;
+            struct { uint32_t cols, rows, m, splits; float silu_scale; } np = {
+                s.cols, (uint32_t)count, (uint32_t)drafts, 1u, 0.0f
+            };
+            [encoder setComputePipelineState:sgm_pso];
+            [encoder setBuffer:x_h_buf offset:x_h_off atIndex:0];
+            [encoder setBuffer:weights offset:slice.weights atIndex:1];
+            [encoder setBuffer:weights offset:slice.scales atIndex:2];
+            [encoder setBuffer:weights offset:slice.biases atIndex:3];
+            [encoder setBuffer:linear->staging offset:slice.result atIndex:4];
+            [encoder setBytes:&np length:sizeof(np) atIndex:5];
+            [encoder dispatchThreadgroups:MTLSizeMake((count + 31) / 32, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+    }
+    if (packed4 && drafts >= 2 && linear->u4_nax_half_128_xsum == nil &&
         linear->u4_nax_half_128 == nil && linear->has_metal40 && linear->nax_library != nil) {
         id<MTLComputePipelineState> hyb_pso = nil;
         @synchronized(linear->quant_psos) {

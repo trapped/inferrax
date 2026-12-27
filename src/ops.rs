@@ -454,6 +454,7 @@ const OP_N2_HEAD_SCATTER_GREEDY_MULTI: u32 = 44;
 const OP_N2_RMS_ROT_Q: u32 = 45;
 const OP_N2_DRAFT_ARGMAX: u32 = 46;
 const OP_N2_DRAFT_EMBED_NORM: u32 = 47;
+const OP_NORM_RESID_NORM: u32 = 48;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -540,6 +541,41 @@ impl OpsTape {
                 has_resid: u32::from(resid.is_some()),
                 eps,
                 norm_offset,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused post-norm + in-place residual add (`resid += rms_norm(branch, post_eps) * w_post`)
+    /// + optional next pre-norm (`out = rms_norm(resid, pre_eps) * w_pre`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_resid_norm(
+        &mut self,
+        branch: OpsBuf,
+        resid: OpsBuf,
+        w_post: OpsBuf,
+        w_pre: Option<OpsBuf>,
+        out: Option<OpsBuf>,
+        count: usize,
+        dim: usize,
+        post_eps: f32,
+        pre_eps: f32,
+    ) {
+        let has_next = w_pre.is_some() && out.is_some();
+        let mut c = Self::blank(OP_NORM_RESID_NORM);
+        c.b[0] = branch;
+        c.b[1] = resid;
+        c.b[2] = w_post;
+        c.b[3] = w_pre.unwrap_or(OpsBuf::NULL);
+        c.b[4] = out.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams {
+                count: count as u32,
+                dim: dim as u32,
+                has_gamma: u32::from(has_next),
+                has_resid: 0,
+                eps: post_eps,
+                norm_offset: pre_eps,
             },
         };
         self.cmds.push(c);
@@ -4478,7 +4514,7 @@ mod tests {
         let gpu = Linear::new().unwrap();
         let (count, n_heads, hd, base_pos, eps) = (4usize, 3usize, 128usize, 17usize, 1e-5f32);
         let total = count * n_heads * hd;
-        let x: Vec<f32> = (0..total).map(|i| ((i as f32 * 0.37).sin() * 2.1)).collect();
+        let x: Vec<f32> = (0..total).map(|i| (i as f32 * 0.37).sin() * 2.1).collect();
 
         // 1) Weightless NoPE (rope_theta = 0.0)
         let b_nope = upload_f32(&gpu, &x);
@@ -4699,6 +4735,196 @@ mod tests {
             }
             assert_eq!(bi, oracle_ids[t], "lm_head_batch t={t} id mismatch: got {bi} ({bv}) vs {} ({})", oracle_ids[t], oracle_vals[t]);
             assert!((bv - oracle_vals[t]).abs() < 2e-2, "lm_head_batch t={t} val diff={}", (bv - oracle_vals[t]).abs());
+        }
+    }
+
+    #[test]
+    fn ops_affine4_multi_sgm_and_head_parity() {
+        let Ok(gpu) = crate::linear::Linear::new() else { return };
+        let cols = 6656usize;
+        let rows = 530usize; // intentionally not a multiple of 32 or 64
+        let g = cols / 64;
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let b = v.to_bits();
+            let round = 0x7fffu32 + ((b >> 16) & 1);
+            (b.wrapping_add(round) >> 16) as u16
+        };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits((u as u32) << 16) };
+
+        let mut codes = vec![0u8; rows * (cols / 2)];
+        let mut scales = vec![0u8; rows * g * 2];
+        let mut biases = vec![0u8; rows * g * 2];
+        for r in 0..rows {
+            for gr in 0..g {
+                let sc = f32_to_bf16(0.015 + ((r * 13 + gr * 7) % 23) as f32 * 0.002);
+                let bi = f32_to_bf16(-0.18 + ((r * 5 + gr * 11) % 19) as f32 * 0.018);
+                let off = (r * g + gr) * 2;
+                scales[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+                biases[off..off + 2].copy_from_slice(&bi.to_le_bytes());
+                let cbase = r * (cols / 2) + gr * 32;
+                for i in 0..32 {
+                    let lo = ((r * 3 + gr * 5 + i * 7) & 15) as u8;
+                    let hi = ((r * 11 + gr * 2 + i * 13) & 15) as u8;
+                    codes[cbase + i] = lo | (hi << 4);
+                }
+            }
+        }
+        let aff = crate::linear::Affine {
+            bits: 4, group: 64, dtype: safetensors::Dtype::BF16, scales: &scales, biases: &biases,
+        };
+        let packed = gpu.pack(cols, &codes, Some(aff), 64 << 20).unwrap();
+        let mat = crate::checkpoint::Matrix {
+            width: cols, rows, dtype: safetensors::Dtype::U32, data: &codes,
+            affine: Some(aff), quant: None, native_quant: None, packed: Some(&packed),
+        };
+        let proj = NativeProjection::matrix(&mat).unwrap();
+
+        let max_m = 16usize;
+        let mut x = vec![0.0f32; max_m * cols];
+        for t in 0..max_m {
+            for c in 0..cols {
+                x[t * cols + c] = (((t * 173 + c * 29) as f32) * 0.011).cos() * 0.45;
+            }
+        }
+        let mut oracle = vec![0.0f32; max_m * rows];
+        for t in 0..max_m {
+            let xt = &x[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let mut acc = 0.0f64;
+                for gr in 0..g {
+                    let si = (r * g + gr) * 2;
+                    let sc = bf16_to_f32(u16::from_le_bytes([scales[si], scales[si + 1]])) as f64;
+                    let bi = bf16_to_f32(u16::from_le_bytes([biases[si], biases[si + 1]])) as f64;
+                    let base = r * (cols / 2) + gr * 32;
+                    for i in 0..32 {
+                        let byte = codes[base + i];
+                        let w0 = (byte & 15) as f64 * sc + bi;
+                        let w1 = (byte >> 4) as f64 * sc + bi;
+                        acc += w0 * xt[gr * 64 + 2 * i] as f64 + w1 * xt[gr * 64 + 2 * i + 1] as f64;
+                    }
+                }
+                oracle[t * rows + r] = acc as f32;
+            }
+        }
+
+        let b_x = upload_f32(&gpu, &x);
+        let b_xh = OpsBuffer::new(&gpu, max_m * cols * 2, false).unwrap();
+        let b_xs = OpsBuffer::new(&gpu, max_m * g * 4, false).unwrap();
+        let b_y0 = OpsBuffer::new(&gpu, max_m * rows * 4, true).unwrap();
+        let b_y1 = OpsBuffer::new(&gpu, max_m * rows * 4, true).unwrap();
+        let n_tiles = rows.div_ceil(512);
+        let b_wids = OpsBuffer::new(&gpu, max_m * n_tiles * 4, true).unwrap();
+        let b_wvals = OpsBuffer::new(&gpu, max_m * n_tiles * 4, true).unwrap();
+        let b_lg = OpsBuffer::new(&gpu, rows.max(cols) * 4, true).unwrap();
+
+        for &m in &[2usize, 4, 8, 9, 13, 16] {
+            let mut tape = OpsTape::default();
+            tape.project_multi(
+                &[(proj, b_y0.as_buf()), (proj, b_y1.as_buf())],
+                b_x.as_buf(),
+                b_xh.as_buf(),
+                b_xs.as_buf(),
+                m,
+                false,
+            );
+            tape.execute(&gpu, &[]).unwrap();
+            let got0 = b_y0.as_slice::<f32>(m * rows);
+            let got1 = b_y1.as_slice::<f32>(m * rows);
+            let d0 = max_abs_diff(got0, &oracle[..m * rows]);
+            let d1 = max_abs_diff(got1, &oracle[..m * rows]);
+            assert!(d0 < 3e-2, "sgm project_multi m={m} proj0 max_diff={d0}");
+            assert!(d1 < 3e-2, "sgm project_multi m={m} proj1 max_diff={d1}");
+
+            tape.clear();
+            tape.lm_head_batch(
+                proj,
+                b_x.as_buf(),
+                b_xh.as_buf(),
+                b_xs.as_buf(),
+                Some(b_wids.as_buf()),
+                Some(b_wvals.as_buf()),
+                None,
+                b_lg.as_buf(),
+                m,
+                cols,
+                rows,
+                rows,
+                false,
+                20.0,
+                n_tiles,
+            );
+            tape.execute(&gpu, &[]).unwrap();
+            let wids = b_wids.as_slice::<u32>(m * n_tiles);
+            let wvals = b_wvals.as_slice::<f32>(m * n_tiles);
+            for t in 0..m {
+                let (mut ov, mut oi) = (f32::NEG_INFINITY, 0u32);
+                for r in 0..rows {
+                    let v = (oracle[t * rows + r] / 20.0).clamp(-20.0, 20.0).tanh() * 20.0;
+                    if v > ov || (v == ov && (r as u32) < oi) { ov = v; oi = r as u32; }
+                }
+                let (mut bv, mut bi) = (f32::NEG_INFINITY, 0u32);
+                for (&id, &v) in wids[t * n_tiles..(t + 1) * n_tiles].iter().zip(wvals[t * n_tiles..(t + 1) * n_tiles].iter()) {
+                    if v > bv || (v == bv && id < bi) { bv = v; bi = id; }
+                }
+                assert_eq!(bi, oi, "sgm lm_head_batch m={m} t={t} id got {bi} ({bv}) vs {oi} ({ov})");
+                assert!((bv - ov).abs() < 2e-2, "sgm lm_head_batch m={m} t={t} val diff={}", (bv - ov).abs());
+            }
+        }
+    }
+
+    #[test]
+    fn ops_norm_resid_norm_parity() {
+        let Ok(gpu) = crate::linear::Linear::new() else { return };
+        for &(count, dim, has_next) in &[(1usize, 6656usize, true), (8, 6656, true), (5, 259, false)] {
+            let branch: Vec<f32> = (0..count * dim).map(|i| (i as f32 * 0.13).sin() * 0.7).collect();
+            let resid0: Vec<f32> = (0..count * dim).map(|i| (i as f32 * 0.07).cos() * 0.5).collect();
+            let w_post: Vec<f32> = (0..dim).map(|i| 0.8 + ((i % 17) as f32) * 0.03).collect();
+            let w_pre: Vec<f32> = (0..dim).map(|i| 0.6 + ((i % 13) as f32) * 0.04).collect();
+            let (post_eps, pre_eps) = (1e-8f32, 1e-5f32);
+
+            let b_br = upload_f32(&gpu, &branch);
+            let b_r = upload_f32(&gpu, &resid0);
+            let b_wp = upload_f32(&gpu, &w_post);
+            let b_wn = upload_f32(&gpu, &w_pre);
+            let b_out = OpsBuffer::new(&gpu, count * dim * 4, true).unwrap();
+
+            let mut tape = OpsTape::default();
+            tape.norm_resid_norm(
+                b_br.as_buf(),
+                b_r.as_buf(),
+                b_wp.as_buf(),
+                has_next.then_some(b_wn.as_buf()),
+                has_next.then_some(b_out.as_buf()),
+                count,
+                dim,
+                post_eps,
+                pre_eps,
+            );
+            tape.execute(&gpu, &[]).unwrap();
+
+            let mut ref_r = resid0.clone();
+            let mut ref_o = vec![0.0f32; count * dim];
+            for t in 0..count {
+                let off = t * dim;
+                let s_b: f32 = branch[off..off + dim].iter().map(|v| v * v).sum();
+                let inv_b = 1.0 / (s_b / dim as f32 + post_eps).sqrt();
+                for i in 0..dim {
+                    ref_r[off + i] += branch[off + i] * inv_b * w_post[i];
+                }
+                if has_next {
+                    let s_h: f32 = ref_r[off..off + dim].iter().map(|v| v * v).sum();
+                    let inv_h = 1.0 / (s_h / dim as f32 + pre_eps).sqrt();
+                    for i in 0..dim {
+                        ref_o[off + i] = ref_r[off + i] * inv_h * w_pre[i];
+                    }
+                }
+            }
+            let dr = max_abs_diff(b_r.as_slice::<f32>(count * dim), &ref_r);
+            assert!(dr < 1e-5, "norm_resid_norm resid diff={dr} (c={count} d={dim} next={has_next})");
+            if has_next {
+                let do_ = max_abs_diff(b_out.as_slice::<f32>(count * dim), &ref_o);
+                assert!(do_ < 1e-5, "norm_resid_norm out diff={do_} (c={count} d={dim})");
+            }
         }
     }
 }

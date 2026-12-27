@@ -960,6 +960,161 @@ kernel void ops_affine4_multi_hyb_16x16(constant OpsMultiAff4Params &p [[buffer(
 }
 #endif
 
+// Low-SRAM Apple9 simdgroup_matrix<half,8,8> multi-projection Affine 4-bit g64 kernels (count = 2..16).
+// Uses BM=8/16, BN=32, BK=64, NSG=4 (128 threads, 5 KB / 6 KB SRAM -> max occupancy on M4 Max),
+// 1-pass coalesced ushort4 weight loads, register prefetch overlapping DRAM with MMAs,
+// and reuses W_tg for tail output staging. Exact across odd rows and non-multiple-of-8 M.
+inline void ops_sgm_load_w32x64_reg(device const uchar *W,
+                                    device const ushort *S,
+                                    device const ushort *B,
+                                    uint rg, uint k0, uint K, uint chunk,
+                                    thread ushort4 &pk, thread half &sc, thread half &bi) {
+    uint G = K >> 6;
+    uint g = k0 >> 6;
+    sc = half(unpack_bf16_1(S[ulong(rg) * G + g]));
+    bi = half(unpack_bf16_1(B[ulong(rg) * G + g]));
+    device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
+    pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
+}
+
+inline void ops_sgm_dequant_w32x64(threadgroup half *W_tg, uint r_loc, uint chunk,
+                                   ushort4 pk, half sc, half bi) {
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+    dst4[0] = fma(half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u), sc, bi);
+    dst4[1] = fma(half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u), sc, bi);
+    dst4[2] = fma(half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u), sc, bi);
+    dst4[3] = fma(half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u), sc, bi);
+}
+
+template <int BM>
+inline void ops_aff4_multi_sgm_impl(constant OpsMultiAff4Params &p,
+                                    threadgroup half *W_tg,
+                                    threadgroup half *X_tg,
+                                    uint tgid, uint tid, uint sg) {
+    uint n = p.count;
+    if (n == 0u || n > uint(BM) || tgid >= p.total_tg_x) return;
+    uint pidx = 0u;
+    uint prev_tg = 0u;
+    for (uint k = 0u; k < p.n_projs; ++k) {
+        if (tgid < p.tg_end[k]) { pidx = k; break; }
+        prev_tg = p.tg_end[k];
+    }
+    uint p_rows = p.rows[pidx];
+    uint n0 = (tgid - prev_tg) * 32u;
+    if (n0 >= p_rows) return;
+    uint n_rem = min(32u, p_rows - n0);
+    uint K = p.cols;
+    uint st = p.stream_idx[pidx];
+    device const half *xh_base = reinterpret_cast<device const half *>(p.xh_addr) + ulong(st) * n * K;
+    device float *y_base = reinterpret_cast<device float *>(p.y_addr[pidx]);
+    device const uchar *W = reinterpret_cast<device const uchar *>(p.w_addr[pidx]);
+    device const ushort *S = reinterpret_cast<device const ushort *>(p.s_addr[pidx]);
+    device const ushort *B = reinterpret_cast<device const ushort *>(p.b_addr[pidx]);
+
+    uint r_loc = tid >> 2; // 0..31
+    uint chunk = tid & 3u; // 0..3
+    uint rg = min(n0 + r_loc, p_rows - 1u);
+
+    uint xr0 = tid >> 4;         // 0..7
+    uint xc4 = (tid & 15u) << 2; // 0..60 step 4
+
+    ushort4 pk_cur, pk_nxt;
+    half sc_cur, bi_cur, sc_nxt, bi_nxt;
+    half4 x0_cur, x0_nxt, x1_cur, x1_nxt;
+
+    ops_sgm_load_w32x64_reg(W, S, B, rg, 0u, K, chunk, pk_cur, sc_cur, bi_cur);
+    x0_cur = (xr0 < n) ? *reinterpret_cast<device const half4 *>(xh_base + ulong(xr0) * K + xc4) : half4(0.0h);
+    if constexpr (BM == 16) {
+        x1_cur = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(xh_base + ulong(xr0 + 8u) * K + xc4) : half4(0.0h);
+    }
+
+    ops_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_cur, sc_cur, bi_cur);
+    *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_cur;
+    if constexpr (BM == 16) {
+        *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_cur;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1;
+    if constexpr (BM == 16) {
+        acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint sg_w_off = (sg * 8u) * 64u;
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        uint nk = k0 + 64u;
+        bool has_next = (nk < K);
+        if (has_next) {
+            ops_sgm_load_w32x64_reg(W, S, B, rg, nk, K, chunk, pk_nxt, sc_nxt, bi_nxt);
+            x0_nxt = (xr0 < n) ? *reinterpret_cast<device const half4 *>(xh_base + ulong(xr0) * K + nk + xc4) : half4(0.0h);
+            if constexpr (BM == 16) {
+                x1_nxt = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(xh_base + ulong(xr0 + 8u) * K + nk + xc4) : half4(0.0h);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> A0, B;
+            simdgroup_load(A0, X_tg + kk, 64, ulong2(0, 0), false);
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+            if constexpr (BM == 16) {
+                simdgroup_matrix<half, 8, 8> A1;
+                simdgroup_load(A1, X_tg + 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+            }
+        }
+        if (has_next) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ops_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_nxt, sc_nxt, bi_nxt);
+            *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_nxt;
+            if constexpr (BM == 16) {
+                *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_nxt;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (n == uint(BM) && n_rem == 32u) {
+        simdgroup_store(acc0, y_base + n0 + sg * 8u, ulong(p_rows), ulong2(0, 0), false);
+        if constexpr (BM == 16) {
+            simdgroup_store(acc1, y_base + ulong(8u) * p_rows + n0 + sg * 8u, ulong(p_rows), ulong2(0, 0), false);
+        }
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+    simdgroup_store(acc0, Y_tg + sg * 8u, 32, ulong2(0, 0), false);
+    if constexpr (BM == 16) {
+        simdgroup_store(acc1, Y_tg + 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_out = n * n_rem;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint mr = idx / n_rem;
+        uint cc = idx - mr * n_rem;
+        y_base[ulong(mr) * p_rows + n0 + cc] = Y_tg[mr * 32u + cc];
+    }
+}
+
+kernel void ops_affine4_multi_sgm_8x32(constant OpsMultiAff4Params &p [[buffer(0)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 1 KB float Y_tg at epilogue)
+    threadgroup half X_tg[8 * 64];  // 1 KB -> 5 KB total SRAM!
+    ops_aff4_multi_sgm_impl<8>(p, W_tg, X_tg, tgid, tid, sg);
+}
+
+kernel void ops_affine4_multi_sgm_16x32(constant OpsMultiAff4Params &p [[buffer(0)]],
+                                        uint tgid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 2 KB float Y_tg at epilogue)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total SRAM!
+    ops_aff4_multi_sgm_impl<16>(p, W_tg, X_tg, tgid, tid, sg);
+}
+
 // High-BW fused multi-projection decode (v3) for up to 8 Affine 4-bit g64 matrices with per-proj inputs:
 // Exact `ops_affine4_greedy_head` 440+ GB/s recipe: stages `x` ONCE into threadgroup half4 SRAM
 // (with optional on-the-fly RMSNorm via gamma + norm_sq!) amortized across 32 rows/TG (4 SIMDs x 4 pairs of 2 rows),
@@ -2183,6 +2338,102 @@ kernel void ops_rms_norm(device const float *x [[buffer(0)]],
         float v = (p.has_resid != 0u) ? resid[base + i] : x[base + i];
         float g = (p.has_gamma != 0u) ? (gamma[i] + p.norm_offset) : 1.0f;
         out[base + i] = v * inv * g;
+    }
+}
+
+// Fused post-norm + in-place residual add + optional next pre-norm (eliminates 208 dispatches/step on Muse-Glimmer).
+// Reuses OpsNormParams: has_gamma = has_next, eps = post_eps, norm_offset = pre_eps.
+kernel void ops_norm_resid_norm(device const float *branch [[buffer(0)]],
+                                device float *resid [[buffer(1)]],
+                                device const float *w_post [[buffer(2)]],
+                                device const float *w_pre [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                constant OpsNormParams &p [[buffer(5)]],
+                                uint tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    if (tgid >= p.count) return;
+    if ((p.dim & 3u) == 0u) {
+        uint dim4 = p.dim >> 2;
+        ulong base4 = ulong(tgid) * dim4;
+        device const float4 *b4 = reinterpret_cast<device const float4 *>(branch) + base4;
+        device float4 *r4 = reinterpret_cast<device float4 *>(resid) + base4;
+        device const float4 *wp4 = reinterpret_cast<device const float4 *>(w_post);
+        device const float4 *wn4 = reinterpret_cast<device const float4 *>(w_pre);
+        device float4 *o4 = reinterpret_cast<device float4 *>(out) + base4;
+
+        float sum_b = 0.0f;
+        for (uint i = tid; i < dim4; i += 256u) {
+            float4 bv = b4[i];
+            sum_b += dot(bv, bv);
+        }
+        sum_b = simd_sum(sum_b);
+        if (lane == 0u) sm[sg] = sum_b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float total = simd_sum(lane < 8u ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = rsqrt(total / float(p.dim) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_post = sm[0];
+
+        float sum_h = 0.0f;
+        for (uint i = tid; i < dim4; i += 256u) {
+            float4 v = r4[i] + b4[i] * inv_post * wp4[i];
+            r4[i] = v;
+            sum_h += dot(v, v);
+        }
+        if (p.has_gamma == 0u) return;
+
+        sum_h = simd_sum(sum_h);
+        if (lane == 0u) sm[sg] = sum_h;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float total = simd_sum(lane < 8u ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = rsqrt(total / float(p.dim) + p.norm_offset);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_pre = sm[0];
+        for (uint i = tid; i < dim4; i += 256u) {
+            o4[i] = r4[i] * inv_pre * wn4[i];
+        }
+        return;
+    }
+    ulong base = ulong(tgid) * p.dim;
+    float sum_b = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float bv = branch[base + i];
+        sum_b += bv * bv;
+    }
+    sum_b = simd_sum(sum_b);
+    if (lane == 0u) sm[sg] = sum_b;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float total = simd_sum(lane < 8u ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = rsqrt(total / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_post = sm[0];
+    float sum_h = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float v = resid[base + i] + branch[base + i] * inv_post * w_post[i];
+        resid[base + i] = v;
+        sum_h += v * v;
+    }
+    if (p.has_gamma == 0u) return;
+    sum_h = simd_sum(sum_h);
+    if (lane == 0u) sm[sg] = sum_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float total = simd_sum(lane < 8u ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = rsqrt(total / float(p.dim) + p.norm_offset);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_pre = sm[0];
+    for (uint i = tid; i < p.dim; i += 256u) {
+        out[base + i] = resid[base + i] * inv_pre * w_pre[i];
     }
 }
 
@@ -13580,6 +13831,190 @@ kernel void ops_affine4_batch_head(device const half *x_h [[buffer(0)]],
             win_ids[ulong(sg) * p.n_tiles + tgid] = id;
         }
     }
+}
+
+// Low-SRAM Apple9 simdgroup_matrix<half,8,8> batched Affine 4-bit g64 LM Head (M = 2..16).
+// BM=8/16, BN=32, BK=64, NSG=4 (5 KB / 6 KB SRAM -> 4x higher occupancy vs 20 KB hyb_16x64!).
+template <int BM>
+inline void ops_aff4_bh_sgm_impl(device const half *x_h,
+                                 device const uchar *w_base,
+                                 device const ushort *s_base,
+                                 device const ushort *b_base,
+                                 device uint *win_ids,
+                                 device float *win_vals,
+                                 device half *logits_f16,
+                                 constant OpsBatchHeadParams &p,
+                                 threadgroup half *W_tg,
+                                 threadgroup half *X_tg,
+                                 uint tgid, uint tid, uint lane, uint sg) {
+    uint n = p.count;
+    if (n == 0u || n > uint(BM)) return;
+    uint K = p.cols;
+    uint r_loc = tid >> 2;
+    uint chunk = tid & 3u;
+    uint xr0 = tid >> 4;
+    uint xc4 = (tid & 15u) << 2;
+    uint sg_w_off = (sg * 8u) * 64u;
+    constexpr int MAX_SI = (BM == 16) ? 4 : 2;
+    float bv[MAX_SI];
+    uint bi[MAX_SI];
+    #pragma clang loop unroll(full)
+    for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+        bv[s_i] = -1e30f;
+        bi[s_i] = 0xFFFFFFFFu;
+    }
+
+    uint tile_start = tgid * 512u;
+    for (uint sub = 0u; sub < 16u; ++sub) {
+        uint n0 = tile_start + sub * 32u;
+        if (n0 >= p.unpadded_vocab) break;
+        uint n_rem = min(32u, p.unpadded_vocab - n0);
+        uint rg = min(n0 + r_loc, p.unpadded_vocab - 1u);
+
+        ushort4 pk_cur, pk_nxt;
+        half sc_cur, bi_cur, sc_nxt, bi_nxt;
+        half4 x0_cur, x0_nxt, x1_cur, x1_nxt;
+
+        ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg, 0u, K, chunk, pk_cur, sc_cur, bi_cur);
+        x0_cur = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + xc4) : half4(0.0h);
+        if constexpr (BM == 16) {
+            x1_cur = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + xc4) : half4(0.0h);
+        }
+        ops_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_cur, sc_cur, bi_cur);
+        *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_cur;
+        if constexpr (BM == 16) {
+            *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_cur;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1;
+        if constexpr (BM == 16) {
+            acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+        for (uint k0 = 0u; k0 < K; k0 += 64u) {
+            uint nk = k0 + 64u;
+            bool has_next = (nk < K);
+            if (has_next) {
+                ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg, nk, K, chunk, pk_nxt, sc_nxt, bi_nxt);
+                x0_nxt = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + nk + xc4) : half4(0.0h);
+                if constexpr (BM == 16) {
+                    x1_nxt = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + nk + xc4) : half4(0.0h);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> A0, B;
+                simdgroup_load(A0, X_tg + kk, 64, ulong2(0, 0), false);
+                simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+                if constexpr (BM == 16) {
+                    simdgroup_matrix<half, 8, 8> A1;
+                    simdgroup_load(A1, X_tg + 8u * 64u + kk, 64, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+                }
+            }
+            if (has_next) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                ops_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_nxt, sc_nxt, bi_nxt);
+                *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_nxt;
+                if constexpr (BM == 16) {
+                    *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_nxt;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+        simdgroup_store(acc0, Y_tg + sg * 8u, 32, ulong2(0, 0), false);
+        if constexpr (BM == 16) {
+            simdgroup_store(acc1, Y_tg + 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (p.write_f16 != 0u) {
+            uint total_out = n * n_rem;
+            for (uint idx = tid; idx < total_out; idx += 128u) {
+                uint mr = idx / n_rem;
+                uint cc = idx - mr * n_rem;
+                logits_f16[ulong(mr) * p.unpadded_vocab + n0 + cc] =
+                    half(clamp(Y_tg[mr * 32u + cc], -65504.0f, 65504.0f));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+                uint tk = sg + uint(s_i) * 4u;
+                if (tk < n && lane < n_rem) {
+                    float v = Y_tg[tk * 32u + lane];
+                    if (p.softcap > 0.0f) v = ops_tanh(v / p.softcap) * p.softcap;
+                    uint r_id = n0 + lane;
+                    if (v > bv[s_i] || (v == bv[s_i] && r_id < bi[s_i])) { bv[s_i] = v; bi[s_i] = r_id; }
+                }
+            }
+        }
+        if (sub + 1u < 16u && n0 + 32u < p.unpadded_vocab) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (p.write_f16 != 0u) return;
+    #pragma clang loop unroll(full)
+    for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+        uint tk = sg + uint(s_i) * 4u;
+        if (tk < n) {
+            float v = bv[s_i];
+            uint id = bi[s_i];
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                float ov = simd_shuffle_down(v, off);
+                uint oi = simd_shuffle_down(id, off);
+                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+            }
+            if (lane == 0u) {
+                win_vals[ulong(tk) * p.n_tiles + tgid] = v;
+                win_ids[ulong(tk) * p.n_tiles + tgid] = id;
+            }
+        }
+    }
+}
+
+kernel void ops_affine4_batch_head_sgm_8x32(device half *x_h [[buffer(0)]],
+                                            device const float *x_sum [[buffer(1)]],
+                                            device const uchar *w_base [[buffer(2)]],
+                                            device const ushort *s_base [[buffer(3)]],
+                                            device const ushort *b_base [[buffer(4)]],
+                                            device uint *win_ids [[buffer(5)]],
+                                            device float *win_vals [[buffer(6)]],
+                                            device half *logits_f16 [[buffer(7)]],
+                                            constant OpsBatchHeadParams &p [[buffer(8)]],
+                                            uint tgid [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    (void)x_sum;
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 1 KB float Y_tg)
+    threadgroup half X_tg[8 * 64];  // 1 KB -> 5 KB total
+    ops_aff4_bh_sgm_impl<8>(x_h, w_base, s_base, b_base, win_ids, win_vals, logits_f16, p, W_tg, X_tg, tgid, tid, lane, sg);
+}
+
+kernel void ops_affine4_batch_head_sgm_16x32(device half *x_h [[buffer(0)]],
+                                             device const float *x_sum [[buffer(1)]],
+                                             device const uchar *w_base [[buffer(2)]],
+                                             device const ushort *s_base [[buffer(3)]],
+                                             device const ushort *b_base [[buffer(4)]],
+                                             device uint *win_ids [[buffer(5)]],
+                                             device float *win_vals [[buffer(6)]],
+                                             device half *logits_f16 [[buffer(7)]],
+                                             constant OpsBatchHeadParams &p [[buffer(8)]],
+                                             uint tgid [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    (void)x_sum;
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 2 KB float Y_tg)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total
+    ops_aff4_bh_sgm_impl<16>(x_h, w_base, s_base, b_base, win_ids, win_vals, logits_f16, p, W_tg, X_tg, tgid, tid, lane, sg);
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
