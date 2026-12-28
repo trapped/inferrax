@@ -360,6 +360,43 @@ pub(crate) struct OpsTreeKvParams {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsBatchRowMeta {
+    pub seq_idx: u32,
+    pub pos: u32,
+    pub k_lo: u32,
+    pub k_hi: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsBatchKvDesc {
+    pub k_cache_addr: u64,
+    pub v_cache_addr: u64,
+    pub k_scales_addr: u64,
+    pub v_scales_addr: u64,
+    pub kv_cap: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsBatchAttnParams {
+    pub total_rows: u32,
+    pub n_seq: u32,
+    pub nq: u32,
+    pub nk: u32,
+    pub head_dim: u32,
+    pub sliding: u32,
+    pub kv_mode: u32,
+    pub has_gate: u32,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub scale: f32,
+    pub pad0: f32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union OpsParamsUnion {
     pub norm: OpsNormParams,
@@ -378,6 +415,7 @@ pub(crate) union OpsParamsUnion {
     pub dspark: OpsDsparkStepParams,
     pub tree_kv: OpsTreeKvParams,
     pub n2: OpsN2Params,
+    pub batch_attn: OpsBatchAttnParams,
 }
 
 #[repr(C)]
@@ -455,6 +493,7 @@ const OP_N2_RMS_ROT_Q: u32 = 45;
 const OP_N2_DRAFT_ARGMAX: u32 = 46;
 const OP_N2_DRAFT_EMBED_NORM: u32 = 47;
 const OP_NORM_RESID_NORM: u32 = 48;
+const OP_BATCH_ATTN_STAGE: u32 = 49;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -578,6 +617,36 @@ impl OpsTape {
                 norm_offset: pre_eps,
             },
         };
+        self.cmds.push(c);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_attn_stage(
+        &mut self,
+        q_buf: OpsBuf,
+        k_buf: OpsBuf,
+        v_buf: OpsBuf,
+        gate_buf: Option<OpsBuf>,
+        row_meta: OpsBuf,
+        kv_desc: OpsBuf,
+        out_buf: OpsBuf,
+        params: OpsBatchAttnParams,
+        kv_resources: &[OpsBuf],
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.extend_from_slice(kv_resources);
+        let mut c = Self::blank(OP_BATCH_ATTN_STAGE);
+        c.count = params.total_rows;
+        c.aux_u32 = kv_resources.len() as u32;
+        c.bytes = bstart as u64;
+        c.b[0] = q_buf;
+        c.b[1] = k_buf;
+        c.b[2] = v_buf;
+        c.b[3] = gate_buf.unwrap_or(OpsBuf::NULL);
+        c.b[4] = row_meta;
+        c.b[5] = kv_desc;
+        c.b[6] = out_buf;
+        c.p = OpsParamsUnion { batch_attn: params };
         self.cmds.push(c);
     }
 

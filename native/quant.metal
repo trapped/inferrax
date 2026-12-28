@@ -2842,7 +2842,7 @@ inline void quant_sgm_affine_impl(device const uchar *A, device const uchar *W,
             } else {
                 *xd = half4(0.0h);
             }
-        } else {
+        } else if constexpr (BM_ROWS == 16u) {
             uint xr = tid >> 3;          // 0..15
             uint xc = (tid & 7u) * 8u;   // 0..56
             threadgroup half4 *xd = reinterpret_cast<threadgroup half4 *>(X_tg + xr * 64u + xc);
@@ -2860,6 +2860,23 @@ inline void quant_sgm_affine_impl(device const uchar *A, device const uchar *W,
             } else {
                 xd[0] = half4(0.0h);
                 xd[1] = half4(0.0h);
+            }
+        } else {
+            // BM_ROWS == 32u: 128 threads -> 32 rows x 4 chunks of 16 elems (4 x half4/thread).
+            uint xr = tid >> 2;          // 0..31
+            uint xc = (tid & 3u) * 16u;  // 0,16,32,48
+            threadgroup half4 *xd = reinterpret_cast<threadgroup half4 *>(X_tg + xr * 64u + xc);
+            if (xr < m_len) {
+                ulong off = ulong(m0 + xr) * K + k0 + xc;
+                if (p.x_f16) {
+                    device const half4 *xs = reinterpret_cast<device const half4 *>(reinterpret_cast<device const half *>(A) + off);
+                    xd[0] = xs[0]; xd[1] = xs[1]; xd[2] = xs[2]; xd[3] = xs[3];
+                } else {
+                    device const float4 *xs = reinterpret_cast<device const float4 *>(reinterpret_cast<device const float *>(A) + off);
+                    xd[0] = half4(xs[0]); xd[1] = half4(xs[1]); xd[2] = half4(xs[2]); xd[3] = half4(xs[3]);
+                }
+            } else {
+                xd[0] = half4(0.0h); xd[1] = half4(0.0h); xd[2] = half4(0.0h); xd[3] = half4(0.0h);
             }
         }
         // Load & dequant W_tg[32][64] (128 threads, 16 weights/thread)
@@ -2936,6 +2953,8 @@ kernel void NAME(device const uchar *A [[buffer(0)]], device const uchar *W [[bu
 
 DEF_QUANT_SGM_AFFINE(quant_sgm_int3_g64_8x32,  12, 8)
 DEF_QUANT_SGM_AFFINE(quant_sgm_int3_g64_16x32, 12, 16)
+DEF_QUANT_SGM_AFFINE(quant_sgm_int3_g64_32x32, 12, 32)
 DEF_QUANT_SGM_AFFINE(quant_sgm_int2_g64_8x32,  13, 8)
 DEF_QUANT_SGM_AFFINE(quant_sgm_int2_g64_16x32, 13, 16)
+DEF_QUANT_SGM_AFFINE(quant_sgm_int2_g64_32x32, 13, 32)
 #endif // __METAL_VERSION__ >= 310

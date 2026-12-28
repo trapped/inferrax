@@ -164,8 +164,8 @@ static void quant_prewarm(EmlxLinear *linear, uint32_t fmt) {
         case QuantFmtNvFp8:      simt = @"quant_simt_nvfp8";    simt_q512 = @"quant_simt_q512_nvfp8";    simt_k4 = @"quant_simt_k4_nvfp8";    multi = @"quant_simt_multi_nvfp8";    nax = @"quant_nax_nvfp8_16x64";       swig = @"quant_nax_swiglu_nvfp8_16x64";    swig_sk = @"quant_nax_swiglu_nvfp8_sk_16x64";    swig_simt = @"quant_swiglu_nvfp8";    break;
         case QuantFmtNvFp4:      simt = @"quant_simt_nvfp4";    simt_q512 = @"quant_simt_q512_nvfp4";    simt_k4 = @"quant_simt_k4_nvfp4";    multi = @"quant_simt_multi_nvfp4";    nax = @"quant_nax_nvfp4_hyb_16x64";   swig_simt = @"quant_swiglu_nvfp4";         break;
         case QuantFmtInt4Row:    simt = @"quant_simt_int4_row"; simt_q512 = @"quant_simt_q512_int4_row"; simt_k4 = @"quant_simt_k4_int4_row"; multi = @"quant_simt_multi_int4_row"; nax = @"quant_nax_int4_row_16x64";    swig_simt = @"quant_swiglu_int4_row";      break;
-        case QuantFmtInt3Affine: simt = @"quant_simt_int3_g64"; simt_q512 = @"quant_simt_q512_int3_g64"; simt_k4 = @"quant_simt_k4_int3_g64"; multi = @"quant_simt_multi_int3_g64"; (void)quant_get_pso(linear, @"quant_sgm_int3_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int3_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int3_g64", 0, false); break;
-        case QuantFmtInt2Affine: simt = @"quant_simt_int2_g64"; simt_q512 = @"quant_simt_q512_int2_g64"; simt_k4 = @"quant_simt_k4_int2_g64"; multi = @"quant_simt_multi_int2_g64"; (void)quant_get_pso(linear, @"quant_sgm_int2_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int2_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int2_g64", 0, false); break;
+        case QuantFmtInt3Affine: simt = @"quant_simt_int3_g64"; simt_q512 = @"quant_simt_q512_int3_g64"; simt_k4 = @"quant_simt_k4_int3_g64"; multi = @"quant_simt_multi_int3_g64"; (void)quant_get_pso(linear, @"quant_sgm_int3_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int3_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int3_g64_32x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int3_g64", 0, false); break;
+        case QuantFmtInt2Affine: simt = @"quant_simt_int2_g64"; simt_q512 = @"quant_simt_q512_int2_g64"; simt_k4 = @"quant_simt_k4_int2_g64"; multi = @"quant_simt_multi_int2_g64"; (void)quant_get_pso(linear, @"quant_sgm_int2_g64_8x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int2_g64_16x32", 0, false); (void)quant_get_pso(linear, @"quant_sgm_int2_g64_32x32", 0, false); (void)quant_get_pso(linear, @"quant_m3_int2_g64", 0, false); break;
         default: break;
     }
     (void)quant_get_pso(linear, @"quant_cast_f32_to_f16", 0, false);
@@ -537,15 +537,20 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 
 simt_fallback:
     if (force_mode == 2) return false;
-    // Low-SRAM single-buffered Apple9 simdgroup_matrix (5-6 KB SRAM, BK=64, BN=32)
-    // for Int3Affine / Int2Affine across M = 5..31.
+    // Low-SRAM single-buffered Apple9 simdgroup_matrix (5-8 KB SRAM, BK=64, BN=32)
+    // for Int3Affine / Int2Affine across M = 5..32 (1.99x faster than 64x64 at M=32!).
+    // Set EMLX_QUANT_SGM32_ALL=1 to test 32x32 tiling at M >= 33 vs quant_m3 64x64.
+    static int sgm32_all = -1;
+    if (sgm32_all < 0) sgm32_all = (getenv("EMLX_QUANT_SGM32_ALL") != NULL) ? 1 : 0;
     if (!linear->has_native_nax && stop_addr == 0u && clamp_scale == 0.0f &&
         (fmt == QuantFmtInt3Affine || fmt == QuantFmtInt2Affine) &&
-        inputs >= 5u && inputs < 32u && (cols % 64u) == 0u) {
-        uint32_t bm_sgm = (inputs <= 8u) ? 8u : 16u;
+        inputs >= 5u && (inputs <= 32u || sgm32_all != 0) && (cols % 64u) == 0u) {
+        uint32_t bm_sgm = (inputs <= 8u) ? 8u : ((inputs <= 16u) ? 16u : 32u);
         NSString *sname = (fmt == QuantFmtInt3Affine)
-            ? (bm_sgm == 8u ? @"quant_sgm_int3_g64_8x32" : @"quant_sgm_int3_g64_16x32")
-            : (bm_sgm == 8u ? @"quant_sgm_int2_g64_8x32" : @"quant_sgm_int2_g64_16x32");
+            ? (bm_sgm == 8u ? @"quant_sgm_int3_g64_8x32" :
+               bm_sgm == 16u ? @"quant_sgm_int3_g64_16x32" : @"quant_sgm_int3_g64_32x32")
+            : (bm_sgm == 8u ? @"quant_sgm_int2_g64_8x32" :
+               bm_sgm == 16u ? @"quant_sgm_int2_g64_16x32" : @"quant_sgm_int2_g64_32x32");
         id<MTLComputePipelineState> p_sgm = quant_get_pso(linear, sname, 0, false);
         if (p_sgm) {
             QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
