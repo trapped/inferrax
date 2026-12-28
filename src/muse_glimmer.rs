@@ -292,8 +292,8 @@ impl Scratch {
             part_o: OpsBuffer::new(gpu, 16 * cfg.nq * part_splits * cfg.hd * 4, false)?,
             tree_meta: OpsBuffer::new(gpu, std::mem::size_of::<OpsTreeMeta>().max(256), true)?,
             logits: OpsBuffer::new(gpu, cfg.vocab.max(h) * 4, true)?,
-            win_ids: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
-            win_vals: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
+            win_ids: OpsBuffer::new(gpu, cap.max(16) * n_tiles * 4, true)?,
+            win_vals: OpsBuffer::new(gpu, cap.max(16) * n_tiles * 4, true)?,
         })
     }
 
@@ -1241,5 +1241,642 @@ impl MuseGlimmer {
             return None;
         }
         Some(cloned)
+    }
+
+    /// True multi-stream batched forward pass for `MuseGlimmer`: concatenates all
+    /// sequences' tokens along `M` so every linear projection (`Q/K/V/Gate`, `O`,
+    /// `MLP Gate/Up/Down`, `lm_head`) reads weights ONCE across the entire batch in
+    /// ONE Metal tape submission, while keeping each sequence's KV cache & RoPE exact.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn forward_batch_capturing(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize, bool)],
+        verify_all: bool,
+        capture_layers: Option<&[usize]>,
+    ) -> Result<Vec<(Vec<u32>, Vec<Vec<f32>>)>, String> {
+        let Some((first_row, rest_rows)) = rows.split_first_mut() else {
+            return Ok(Vec::new());
+        };
+        let gpu = c.gpu()?;
+        let n_seq = 1 + rest_rows.len();
+        let mut spans: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(n_seq);
+        let mut total_rows = 0usize;
+        let mut max_kv_end = 0usize;
+        let limit = first_row.0.limit;
+        let num_layers = first_row.0.cfg.num_layers;
+
+        // Validate shapes, flush any pending tree KV compacts, and grow per-sequence KV caches.
+        {
+            if first_row.1.is_empty() || first_row.2 + first_row.1.len() > limit {
+                return Err("muse_glimmer batch: sequence 0 empty or exceeds context limit".into());
+            }
+            first_row.0.flush_pending_tree_accept(gpu)?;
+            let end0 = first_row.2 + first_row.1.len();
+            for vc in &mut first_row.0.caches {
+                let old_cap = vc.kv_cap;
+                vc.ensure_cap(gpu, end0, first_row.2)?;
+                if vc.kv_cap != old_cap {
+                    first_row.0.tree_kv_dirty = true;
+                }
+            }
+            spans.push((0, first_row.1.len(), first_row.2, first_row.3));
+            total_rows += first_row.1.len();
+            max_kv_end = max_kv_end.max(end0);
+        }
+        for (si, (seq, toks, start, emit)) in rest_rows.iter_mut().enumerate() {
+            if toks.is_empty() || *start + toks.len() > limit {
+                return Err(format!(
+                    "muse_glimmer batch: sequence {} empty or exceeds context limit",
+                    si + 1
+                ));
+            }
+            seq.flush_pending_tree_accept(gpu)?;
+            let end_s = *start + toks.len();
+            for vc in &mut seq.caches {
+                let old_cap = vc.kv_cap;
+                vc.ensure_cap(gpu, end_s, *start)?;
+                if vc.kv_cap != old_cap {
+                    seq.tree_kv_dirty = true;
+                }
+            }
+            spans.push((total_rows, toks.len(), *start, *emit));
+            total_rows += toks.len();
+            max_kv_end = max_kv_end.max(end_s);
+        }
+
+        let first = &mut *first_row.0;
+        let h = first.cfg.hidden;
+        let inter = first.cfg.inter;
+        let nq = first.cfg.nq;
+        let nk = first.cfg.nk;
+        let hd = first.cfg.hd;
+        let q_dim = nq * hd;
+        let kv_dim = nk * hd;
+        let eps = first.cfg.eps;
+        let post_eps = first.cfg.post_norm_eps;
+        let attn_scale = (hd as f32).powf(-0.5) * first.cfg.qk_scale_factor;
+        let use_nax = total_rows > 16;
+        let block_bytes = total_rows * h * 4;
+
+        let need_splits = max_kv_end.div_ceil(128).clamp(SPLIT_K_PARTS as usize, 128);
+        first.scratch.ensure_part_splits(gpu, &first.cfg, need_splits)?;
+        first.ensure_scratch(gpu, total_rows)?;
+        let tap_ids: Vec<usize> = capture_layers.map_or_else(Vec::new, |e| e.to_vec());
+        if !tap_ids.is_empty() {
+            first.ensure_external_taps(gpu, tap_ids.len())?;
+        }
+        let taps_buf_opt = (!tap_ids.is_empty()).then(|| first.taps.as_ref().unwrap().as_buf());
+
+        // Pack all tokens' embeddings contiguously into first.scratch.x_cur.
+        first.emb_scratch.clear();
+        first.emb_scratch.reserve(total_rows * h);
+        for &tok in first_row.1 {
+            c.row_into(&first.embed_name, tok as usize, &mut first.emb_scratch)?;
+        }
+        for (_, toks, _, _) in rest_rows.iter() {
+            for &tok in *toks {
+                c.row_into(&first.embed_name, tok as usize, &mut first.emb_scratch)?;
+            }
+        }
+        first
+            .scratch
+            .x_cur
+            .as_mut_slice::<f32>(total_rows * h)
+            .copy_from_slice(&first.emb_scratch);
+
+        first.tape.clear();
+        let x_cur = first.scratch.x_cur.as_buf();
+        let x_norm = first.scratch.x_norm.as_buf();
+        let xh = first.scratch.x_h.as_buf();
+        let xs = first.scratch.x_sum.as_buf();
+        let attn_q = first.scratch.attn_q.as_buf();
+        let attn_k = first.scratch.attn_k.as_buf();
+        let attn_v = first.scratch.attn_v.as_buf();
+        let attn_gate = first.scratch.attn_gate.as_buf();
+        let attn_out = first.scratch.attn_out.as_buf();
+        let attn_proj_out = first.scratch.attn_proj_out.as_buf();
+        let mlp_in = first.scratch.mlp_in.as_buf();
+        let mlp_gate_out = first.scratch.mlp_gate_out.as_buf();
+        let mlp_up_out = first.scratch.mlp_up_out.as_buf();
+        let mlp_out = first.scratch.mlp_out.as_buf();
+        let part_ml = first.scratch.part_ml.as_buf();
+        let part_o = first.scratch.part_o.as_buf();
+
+        first.tape.rms_norm(x_cur, None, None, x_cur, total_rows, h, eps, 0.0);
+        if let Some(first_layer) = first.layers.first() {
+            first.tape.rms_norm(
+                x_cur,
+                None,
+                Some(first_layer.input_norm.as_buf()),
+                x_norm,
+                total_rows,
+                h,
+                eps,
+                0.0,
+            );
+        }
+
+        for li in 0..num_layers {
+            let layer = &first.layers[li];
+            if use_nax {
+                first.tape.prep_half_sum(x_norm, xh, xs, total_rows, h);
+            }
+            first.tape.project_multi(
+                &[
+                    (layer.q_proj, attn_q),
+                    (layer.k_proj, attn_k),
+                    (layer.v_proj, attn_v),
+                    (layer.gate_proj, attn_gate),
+                ],
+                x_norm,
+                xh,
+                xs,
+                total_rows,
+                use_nax,
+            );
+
+            // Per-sequence RoPE, KV write, and attention into each sequence's independent cache.
+            for (si, &(r_off, r_len, base_pos, _)) in spans.iter().enumerate() {
+                let vc = if si == 0 {
+                    &first.caches[li]
+                } else {
+                    &rest_rows[si - 1].0.caches[li]
+                };
+                let q_s = attn_q.at(r_off * q_dim * 4);
+                let k_s = attn_k.at(r_off * kv_dim * 4);
+                let v_s = attn_v.at(r_off * kv_dim * 4);
+                let g_s = attn_gate.at(r_off * q_dim * 4);
+                let o_s = attn_out.at(r_off * q_dim * 4);
+                first.tape.qk_norm_rope_ex(
+                    q_s,
+                    None,
+                    true,
+                    None,
+                    r_len,
+                    nq,
+                    hd,
+                    base_pos,
+                    eps,
+                    layer.rope_theta,
+                );
+                first.tape.qk_norm_rope_ex(
+                    k_s,
+                    None,
+                    true,
+                    None,
+                    r_len,
+                    nk,
+                    hd,
+                    base_pos,
+                    eps,
+                    layer.rope_theta,
+                );
+                let attn_p = OpsAttnParams {
+                    count: r_len as u32,
+                    base_pos: base_pos as u32,
+                    nq: nq as u32,
+                    nk: nk as u32,
+                    head_dim: hd as u32,
+                    kv_cap: vc.kv_cap as u32,
+                    sliding: layer.sliding as u32,
+                    d_rel: 0,
+                    rel_extent: 0,
+                    has_sink: 0,
+                    has_gate: 1,
+                    kv_int8: first.kv_mode,
+                    scale: attn_scale,
+                    splits: SPLIT_K_PARTS,
+                    k_clip_thresh: 0.0,
+                    v_norm_eps: 0.0,
+                };
+                first.tape.kv_write(
+                    k_s,
+                    v_s,
+                    vc.k_cache.as_buf(),
+                    vc.v_cache.as_buf(),
+                    vc.k_scales.as_ref().map(OpsBuffer::as_buf),
+                    vc.v_scales.as_ref().map(OpsBuffer::as_buf),
+                    attn_p,
+                );
+                first.tape.attn_flash_tree_with_xh(
+                    q_s,
+                    vc.k_cache.as_buf(),
+                    vc.v_cache.as_buf(),
+                    vc.k_scales.as_ref().map(OpsBuffer::as_buf),
+                    vc.v_scales.as_ref().map(OpsBuffer::as_buf),
+                    None,
+                    None,
+                    None,
+                    Some(g_s),
+                    o_s,
+                    None,
+                    Some(part_ml),
+                    Some(part_o),
+                    None,
+                    attn_p,
+                );
+            }
+
+            if use_nax {
+                first.tape.prep_half_sum(attn_out, xh, xs, total_rows, q_dim);
+            }
+            first.tape.project_with_prepped_xh(
+                layer.o_proj,
+                attn_out,
+                xh,
+                xs,
+                attn_proj_out,
+                total_rows,
+                use_nax,
+                false,
+            );
+            first.tape.norm_resid_norm(
+                attn_proj_out,
+                x_cur,
+                layer.post_attn_norm.as_buf(),
+                Some(layer.pre_ffn_norm.as_buf()),
+                Some(mlp_in),
+                total_rows,
+                h,
+                post_eps,
+                eps,
+            );
+            if use_nax {
+                first.tape.prep_half_sum(mlp_in, xh, xs, total_rows, h);
+            }
+            first.tape.project_multi(
+                &[
+                    (layer.mlp_gate, mlp_gate_out),
+                    (layer.mlp_up, mlp_up_out),
+                ],
+                mlp_in,
+                xh,
+                xs,
+                total_rows,
+                use_nax,
+            );
+            first.tape.swiglu_mul(mlp_gate_out, mlp_up_out, mlp_gate_out, total_rows * inter);
+            if use_nax {
+                first.tape.prep_half_sum(mlp_gate_out, xh, xs, total_rows, inter);
+            }
+            first.tape.project(layer.mlp_down, mlp_gate_out, xh, xs, mlp_out, total_rows, use_nax);
+            let next_input_norm = first.layers.get(li + 1).map(|nl| nl.input_norm.as_buf());
+            first.tape.norm_resid_norm(
+                mlp_out,
+                x_cur,
+                layer.post_ffn_norm.as_buf(),
+                next_input_norm,
+                next_input_norm.map(|_| x_norm),
+                total_rows,
+                h,
+                post_eps,
+                eps,
+            );
+
+            if let Some(taps_buf) = taps_buf_opt {
+                for (ti, &tid) in tap_ids.iter().enumerate() {
+                    if tid == li {
+                        first.tape.copy_buf(x_cur, taps_buf.at(ti * block_bytes), block_bytes);
+                    }
+                }
+            }
+        }
+
+        let n_tiles = first.cfg.unpadded_vocab.div_ceil(512);
+        let mut emit_rows: Vec<(usize, usize)> = Vec::new(); // (seq_idx, n_logit_rows)
+        let n_head_rows = if verify_all {
+            first.tape.rms_norm(
+                x_cur,
+                None,
+                Some(first.final_norm.as_buf()),
+                x_norm,
+                total_rows,
+                h,
+                eps,
+                0.0,
+            );
+            first.tape.lm_head_batch(
+                first.lm_head,
+                x_norm,
+                xh,
+                xs,
+                Some(first.scratch.win_ids.as_buf()),
+                Some(first.scratch.win_vals.as_buf()),
+                None,
+                first.scratch.logits.as_buf(),
+                total_rows,
+                h,
+                first.cfg.vocab,
+                first.cfg.unpadded_vocab,
+                false,
+                first.cfg.final_logit_softcap,
+                n_tiles,
+            );
+            for (si, &(_, r_len, _, _)) in spans.iter().enumerate() {
+                emit_rows.push((si, r_len));
+            }
+            total_rows
+        } else {
+            let emitting: Vec<(usize, usize, usize)> = spans
+                .iter()
+                .enumerate()
+                .filter_map(|(si, &(r_off, r_len, _, emit))| emit.then_some((si, r_off, r_len)))
+                .collect();
+            let n_emit = emitting.len();
+            if n_emit > 0 {
+                let all_single_emit = n_emit == n_seq && spans.iter().all(|s| s.1 == 1);
+                let head_in = if all_single_emit {
+                    x_cur
+                } else {
+                    for (ei, &(_, r_off, r_len)) in emitting.iter().enumerate() {
+                        first.tape.copy_buf(
+                            x_cur.at((r_off + r_len - 1) * h * 4),
+                            mlp_in.at(ei * h * 4),
+                            h * 4,
+                        );
+                    }
+                    mlp_in
+                };
+                first.tape.rms_norm(
+                    head_in,
+                    None,
+                    Some(first.final_norm.as_buf()),
+                    x_norm,
+                    n_emit,
+                    h,
+                    eps,
+                    0.0,
+                );
+                if n_emit == 1 {
+                    first.tape.lm_head_greedy(
+                        first.lm_head,
+                        x_norm,
+                        first.scratch.win_ids.as_buf(),
+                        first.scratch.win_vals.as_buf(),
+                        first.scratch.logits.as_buf(),
+                        first.cfg.vocab,
+                        first.cfg.unpadded_vocab,
+                        first.cfg.final_logit_softcap,
+                    );
+                } else {
+                    first.tape.lm_head_batch(
+                        first.lm_head,
+                        x_norm,
+                        xh,
+                        xs,
+                        Some(first.scratch.win_ids.as_buf()),
+                        Some(first.scratch.win_vals.as_buf()),
+                        None,
+                        first.scratch.logits.as_buf(),
+                        n_emit,
+                        h,
+                        first.cfg.vocab,
+                        first.cfg.unpadded_vocab,
+                        false,
+                        first.cfg.final_logit_softcap,
+                        n_tiles,
+                    );
+                }
+                for (si, _, _) in emitting {
+                    emit_rows.push((si, 1));
+                }
+            }
+            n_emit
+        };
+
+        first.tape.execute(gpu, &[])?;
+        first.tape.clear();
+
+        let mut results: Vec<(Vec<u32>, Vec<Vec<f32>>)> =
+            (0..n_seq).map(|_| (Vec::new(), Vec::new())).collect();
+
+        if n_head_rows > 0 {
+            let wids = first.scratch.win_ids.as_slice::<u32>(n_head_rows * n_tiles);
+            let wvals = first.scratch.win_vals.as_slice::<f32>(n_head_rows * n_tiles);
+            let mut cursor = 0usize;
+            for (si, n_r) in emit_rows {
+                let mut winners = Vec::with_capacity(n_r);
+                for _ in 0..n_r {
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut best_i = 0u32;
+                    let off = cursor * n_tiles;
+                    for (&id, &v) in wids[off..off + n_tiles]
+                        .iter()
+                        .zip(wvals[off..off + n_tiles].iter())
+                    {
+                        if v > best_v || (v == best_v && id < best_i) {
+                            best_v = v;
+                            best_i = id;
+                        }
+                    }
+                    winners.push(best_i);
+                    cursor += 1;
+                }
+                results[si].0 = winners;
+            }
+        }
+
+        if !tap_ids.is_empty() {
+            let n_taps = tap_ids.len();
+            let taps_sl = first.taps.as_ref().unwrap().as_slice::<f32>(n_taps * total_rows * h);
+            for (si, &(r_off, r_len, _, _)) in spans.iter().enumerate() {
+                let mut seq_caps = Vec::with_capacity(r_len);
+                for r in r_off..r_off + r_len {
+                    let mut cat = Vec::with_capacity(n_taps * h);
+                    for ti in 0..n_taps {
+                        let off = (ti * total_rows + r) * h;
+                        cat.extend_from_slice(&taps_sl[off..off + h]);
+                    }
+                    seq_caps.push(cat);
+                }
+                results[si].1 = seq_caps;
+            }
+        }
+
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn write_st(path: &Path, tensors: &[(&str, &[usize], Vec<f32>)]) {
+        let mut header = serde_json::Map::new();
+        let mut blob = Vec::new();
+        for (name, shape, data) in tensors {
+            let start = blob.len();
+            for &v in data {
+                blob.extend_from_slice(&crate::quant::f32_to_bf16(v).to_le_bytes());
+            }
+            let end = blob.len();
+            header.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let hbytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + hbytes.len() + blob.len());
+        out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hbytes);
+        out.extend_from_slice(&blob);
+        fs::write(path, out).unwrap();
+    }
+
+    fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((x >> 33) as f32) / (u32::MAX as f32) - 0.5;
+                u * scale * 2.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn muse_glimmer_batched_decode_matches_serial_bit_exact() {
+        let dir = std::env::temp_dir().join(format!("emlx_mg_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (h, inter, vocab, nq, nk, hd, nl) = (256usize, 512usize, 640usize, 8usize, 4usize, 32usize, 2usize);
+        let q_dim = nq * hd;
+        let kv_dim = nk * hd;
+        let cfg = serde_json::json!({
+            "architectures": ["MuseGlimmerForCausalLM"],
+            "model_type": "muse_glimmer",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": nl,
+            "vocab_size": vocab,
+            "unpadded_vocab_size": vocab,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "sliding_window": 32,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 1.0,
+            "output_multiplier": 0.5,
+            "final_logit_softcapping": 20.0,
+            "max_position_embeddings": 128,
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+        let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        owned.push(("language_model.model.embed_tokens.weight".into(), vec![vocab, h], det_vec(vocab * h, 1, 0.25)));
+        owned.push(("language_model.model.norm.weight".into(), vec![h], det_vec(h, 2, 0.05).into_iter().map(|v| 1.0 + v).collect()));
+        owned.push(("language_model.lm_head.weight".into(), vec![vocab, h], det_vec(vocab * h, 3, 0.25)));
+        for li in 0..nl {
+            let p = format!("language_model.model.layers.{li}");
+            let s = (li as u64 + 1) * 100;
+            for nm in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+                owned.push((format!("{p}.{nm}.weight"), vec![h], det_vec(h, s + nm.len() as u64, 0.05)));
+            }
+            owned.push((format!("{p}.self_attn.q_proj.weight"), vec![q_dim, h], det_vec(q_dim * h, s + 10, 0.2)));
+            owned.push((format!("{p}.self_attn.k_proj.weight"), vec![kv_dim, h], det_vec(kv_dim * h, s + 11, 0.2)));
+            owned.push((format!("{p}.self_attn.v_proj.weight"), vec![kv_dim, h], det_vec(kv_dim * h, s + 12, 0.2)));
+            owned.push((format!("{p}.self_attn.gate_proj.weight"), vec![q_dim, h], det_vec(q_dim * h, s + 13, 0.2)));
+            owned.push((format!("{p}.self_attn.o_proj.weight"), vec![h, q_dim], det_vec(h * q_dim, s + 14, 0.2)));
+            owned.push((format!("{p}.mlp.gate_proj.weight"), vec![inter, h], det_vec(inter * h, s + 20, 0.2)));
+            owned.push((format!("{p}.mlp.up_proj.weight"), vec![inter, h], det_vec(inter * h, s + 21, 0.2)));
+            owned.push((format!("{p}.mlp.down_proj.weight"), vec![h, inter], det_vec(h * inter, s + 22, 0.2)));
+        }
+        let refs: Vec<(&str, &[usize], Vec<f32>)> = owned
+            .iter()
+            .map(|(n, sh, v)| (n.as_str(), sh.as_slice(), v.clone()))
+            .collect();
+        write_st(&dir.join("model.safetensors"), &refs);
+
+        let prompts: [&[u32]; 4] = [&[1, 5], &[2, 7, 9], &[3, 4, 6, 8, 10], &[11, 12, 13, 14]];
+        for kv_mode in [KvCacheMode::Fp16, KvCacheMode::Int4] {
+            let mut ckpt = unsafe { Checkpoint::open(&dir) }.unwrap();
+            ckpt.set_shared_cache_bytes(64 << 20);
+            ckpt.set_kv_cache(kv_mode);
+
+            // Serial reference
+            let mut serial_out = Vec::new();
+            for pr in &prompts {
+                let mut m = MuseGlimmer::new(&ckpt).unwrap();
+                let mut seq = Vec::new();
+                let (_, ids, _) = m.forward_tokens_capturing(&ckpt, pr, 0, false, true, None).unwrap();
+                let mut last = ids.unwrap();
+                seq.push(last);
+                let mut pos = pr.len();
+                for _ in 0..4 {
+                    let (_, ids, _) = m.forward_tokens_capturing(&ckpt, &[last], pos, false, true, None).unwrap();
+                    last = ids.unwrap();
+                    seq.push(last);
+                    pos += 1;
+                }
+                serial_out.push(seq);
+            }
+
+            // Batched staggered prefill + 4 decode steps (1 Metal wait per step!)
+            let mut models: Vec<MuseGlimmer> = (0..4).map(|_| MuseGlimmer::new(&ckpt).unwrap()).collect();
+            let mut pos = [0usize; 4];
+            let mut batched_out: Vec<Vec<u32>> = vec![Vec::new(); 4];
+            let mut last = [0u32; 4];
+            {
+                let waits_before = ckpt.metal_waits();
+                let mut iter = models.iter_mut();
+                let m0 = iter.next().unwrap();
+                let m1 = iter.next().unwrap();
+                let m2 = iter.next().unwrap();
+                let m3 = iter.next().unwrap();
+                let mut batch = vec![
+                    (m0, prompts[0], 0usize, true),
+                    (m1, prompts[1], 0usize, true),
+                    (m2, prompts[2], 0usize, true),
+                    (m3, prompts[3], 0usize, true),
+                ];
+                let res = MuseGlimmer::forward_batch_capturing(&ckpt, &mut batch, false, None).unwrap();
+                assert_eq!(ckpt.metal_waits() - waits_before, 1, "expected 1 Metal wait for batched prefill");
+                for i in 0..4 {
+                    last[i] = res[i].0[0];
+                    batched_out[i].push(last[i]);
+                    pos[i] = prompts[i].len();
+                }
+            }
+            for step in 0..4 {
+                let waits_before = ckpt.metal_waits();
+                let t0 = [last[0]];
+                let t1 = [last[1]];
+                let t2 = [last[2]];
+                let t3 = [last[3]];
+                let mut iter = models.iter_mut();
+                let m0 = iter.next().unwrap();
+                let m1 = iter.next().unwrap();
+                let m2 = iter.next().unwrap();
+                let m3 = iter.next().unwrap();
+                let mut batch = vec![
+                    (m0, &t0[..], pos[0], true),
+                    (m1, &t1[..], pos[1], true),
+                    (m2, &t2[..], pos[2], true),
+                    (m3, &t3[..], pos[3], true),
+                ];
+                let res = MuseGlimmer::forward_batch_capturing(&ckpt, &mut batch, false, None).unwrap();
+                assert_eq!(
+                    ckpt.metal_waits() - waits_before,
+                    1,
+                    "expected 1 Metal wait at batched decode step {step}"
+                );
+                for i in 0..4 {
+                    last[i] = res[i].0[0];
+                    batched_out[i].push(last[i]);
+                    pos[i] += 1;
+                }
+            }
+            assert_eq!(batched_out, serial_out, "MuseGlimmer batched vs serial mismatch ({kv_mode:?})");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

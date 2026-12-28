@@ -834,7 +834,16 @@ impl<'a> Scheduler<'a> {
         let mut draft_offsets = vec![0];
         // Bound both row count and total logits (16 MiB of f32 output). A
         // partial prompt never contributes a row, nor is trunk state retried.
-        let group_size = (4_194_304 / self.vocab as usize).clamp(1, 8);
+        let is_mg = self
+            .sequences
+            .values()
+            .any(|s| s.decoder.as_ref().is_some_and(Decoder::is_muse_glimmer));
+        let group_size = if is_mg {
+            64
+        } else {
+            (4_194_304 / self.vocab as usize).clamp(1, 8)
+        };
+        let verify_cap = if is_mg { 64 } else { Qwen4::BATCH_ROWS };
         let mut first = 0;
         while first < plan.len() {
             // Keep verification windows intact. Unlike a prompt chunk, every
@@ -844,7 +853,7 @@ impl<'a> Scheduler<'a> {
             let mut positions = plan.scheduled[first] as usize;
             while last < plan.len() && last - first < group_size && plan.drafts(last).is_empty() != verify {
                 positions += plan.scheduled[last] as usize;
-                if verify && positions > Qwen4::BATCH_ROWS { break; }
+                if verify && positions > verify_cap { break; }
                 last += 1;
             }
             // Temporarily own the admitted decoders in plan order so no two

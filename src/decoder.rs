@@ -464,6 +464,10 @@ impl Decoder<'_> {
         matches!(self.state, State::Qwen4(_) | State::Inkling2(_) | State::MuseGlimmer(_))
     }
 
+    pub(crate) fn is_muse_glimmer(&self) -> bool {
+        matches!(self.state, State::MuseGlimmer(_))
+    }
+
     pub fn has_builtin_mtp(&self) -> bool {
         match &self.state {
             State::Inkling2(s) => s.has_mtp(),
@@ -530,6 +534,66 @@ impl Decoder<'_> {
             }).collect();
         }
         if matches!(first.state, State::MuseGlimmer(_)) {
+            if rows.len() >= 2 && rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::MuseGlimmer(_))) {
+                let mut results: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> =
+                    (0..rows.len()).map(|_| Err("unscheduled".into())).collect();
+                let mut idx = 0usize;
+                while idx < rows.len() {
+                    let wave_start = idx;
+                    let mut wave_tokens = 0usize;
+                    while idx < rows.len() && (idx == wave_start || wave_tokens + rows[idx].1.len() <= 64) {
+                        wave_tokens += rows[idx].1.len();
+                        idx += 1;
+                    }
+                    let slice = &mut rows[wave_start..idx];
+                    let mut metas: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(slice.len());
+                    for (decoder, tokens) in slice.iter_mut() {
+                        match decoder.begin_chunk(tokens) {
+                            Ok(end) => metas.push(Some((end, end - tokens.len(), tokens.len() - 1))),
+                            Err(e) => {
+                                metas.push(None);
+                                results[wave_start + metas.len() - 1] = Err(e);
+                            }
+                        }
+                    }
+                    let mut batch: Vec<(&mut MuseGlimmer, &[u32], usize, bool)> = Vec::new();
+                    let mut batch_map: Vec<usize> = Vec::new();
+                    for (k, ((decoder, tokens), meta)) in slice.iter_mut().zip(&metas).enumerate() {
+                        if let Some(&(_, start, _)) = meta.as_ref() {
+                            let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
+                            batch.push((s, *tokens, start, true));
+                            batch_map.push(k);
+                        }
+                    }
+                    match MuseGlimmer::forward_batch_capturing(c, &mut batch, true, capture_layers) {
+                        Ok(outs) => {
+                            drop(batch);
+                            for (k, (target_ids, mut captured)) in batch_map.into_iter().zip(outs) {
+                                let (_, start, submitted) = metas[k].unwrap();
+                                let (decoder, tokens) = &mut slice[k];
+                                let accepted = target_ids
+                                    .iter()
+                                    .zip(&tokens[1..])
+                                    .take_while(|(a, b)| a == b)
+                                    .count();
+                                let keep = accepted + 1;
+                                if capture_layers.is_some() {
+                                    captured.truncate(keep);
+                                }
+                                decoder.finish_advance(start + keep);
+                                results[wave_start + k] = Ok((target_ids[..keep].to_vec(), submitted, 0, captured));
+                            }
+                        }
+                        Err(e) => {
+                            drop(batch);
+                            for k in batch_map {
+                                results[wave_start + k] = Err(e.clone());
+                            }
+                        }
+                    }
+                }
+                return results;
+            }
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
@@ -830,6 +894,13 @@ impl Decoder<'_> {
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let checkpoint = first.checkpoint;
+        if rows.len() >= 2
+            && rows.iter().all(|(decoder, _)| {
+                std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::MuseGlimmer(_))
+            })
+        {
+            return Self::muse_glimmer_chunks_capturing(checkpoint, rows, capture_layers, emits);
+        }
         if rows.len() == 1 || !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {
@@ -838,6 +909,65 @@ impl Decoder<'_> {
             }).collect();
         }
         Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits)
+    }
+
+    fn muse_glimmer_chunks_capturing(
+        checkpoint: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32])],
+        capture_layers: Option<&[usize]>,
+        emits: &[bool],
+    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> {
+        let mut results: Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> =
+            (0..rows.len()).map(|_| Err("unscheduled".into())).collect();
+        let mut idx = 0usize;
+        while idx < rows.len() {
+            let wave_start = idx;
+            let mut wave_tokens = 0usize;
+            while idx < rows.len() && (idx == wave_start || wave_tokens + rows[idx].1.len() <= 64) {
+                wave_tokens += rows[idx].1.len();
+                idx += 1;
+            }
+            let slice = &mut rows[wave_start..idx];
+            let emit_slice = &emits[wave_start..idx];
+            let mut metas: Vec<Option<(usize, usize)>> = Vec::with_capacity(slice.len());
+            for (decoder, tokens) in slice.iter_mut() {
+                match decoder.begin_chunk(tokens) {
+                    Ok(end) => metas.push(Some((end, end - tokens.len()))),
+                    Err(e) => {
+                        metas.push(None);
+                        results[wave_start + metas.len() - 1] = Err(e);
+                    }
+                }
+            }
+            let mut batch: Vec<(&mut MuseGlimmer, &[u32], usize, bool)> = Vec::new();
+            let mut batch_map: Vec<usize> = Vec::new();
+            for (k, (((decoder, tokens), meta), &emit)) in slice.iter_mut().zip(&metas).zip(emit_slice).enumerate() {
+                if let Some(&(_, start)) = meta.as_ref() {
+                    let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
+                    batch.push((s, *tokens, start, emit));
+                    batch_map.push(k);
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            match MuseGlimmer::forward_batch_capturing(checkpoint, &mut batch, false, capture_layers) {
+                Ok(outs) => {
+                    drop(batch);
+                    for (k, (toks, captured)) in batch_map.into_iter().zip(outs) {
+                        let (end, _) = metas[k].unwrap();
+                        results[wave_start + k] = Ok((end, Vec::new(), captured, toks.into_iter().next()));
+                    }
+                }
+                Err(e) => {
+                    drop(batch);
+                    for k in batch_map {
+                        results[wave_start + k] = Err(e.clone());
+                    }
+                }
+            }
+        }
+        results
     }
 
     fn qwen4_chunks_capturing(
