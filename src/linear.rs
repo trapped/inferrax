@@ -1758,5 +1758,69 @@ mod tests {
                 assert!(max_abs < 1e-2, "silu={silu_scale} count={count} max_abs={max_abs}");
             }
         }
+        // Also cover narrow wide-K Split-K SGM (hc_down 256x8192) and tiled AffineLanesK4 (hc_inject 4x8192).
+        for (rows, cols, silu_scale, counts) in [
+            (256usize, 8192usize, 0.25_f32, &[16usize, 32, 64][..]),
+            (4usize, 8192usize, 0.0_f32, &[32usize, 64][..]),
+        ] {
+            let ng = cols / 64;
+            let codes: Vec<u8> = (0..rows * cols / 2)
+                .map(|i| ((i.wrapping_mul(31) + i / 17 + 3) & 0xff) as u8)
+                .collect();
+            let scales_f32: Vec<f32> = (0..rows * ng)
+                .map(|i| 0.015625 * (1.0 + (i % 5) as f32 * 0.25))
+                .collect();
+            let biases_f32: Vec<f32> = (0..rows * ng)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.015625)
+                .collect();
+            let scales = encoded(Dtype::BF16, &scales_f32);
+            let biases = encoded(Dtype::BF16, &biases_f32);
+            let affine = Some(Affine { bits: 4, group: 64, dtype: Dtype::BF16, scales: &scales, biases: &biases });
+            let packed = gpu.pack(cols, &codes, affine, 4 << 20).unwrap();
+            let m = crate::checkpoint::Matrix {
+                rows, width: cols, dtype: Dtype::U32, data: &codes, affine,
+                packed: Some(&packed), quant: None, native_quant: None,
+            };
+            let mut job = NativeProjection::matrix(&m).unwrap();
+            job.layout.silu_scale = silu_scale;
+            for &count in counts {
+                let x: Vec<f32> = (0..count * cols)
+                    .map(|i| ((i as f32 * 0.071).sin()) * 0.125)
+                    .collect();
+                let mut y = vec![0.0_f32; count * rows];
+                let mut err = [0_u8; 4096];
+                let ok = unsafe {
+                    emlx_linear_apply_direct(
+                        gpu.handle.as_ptr(), &job, x.as_ptr(), y.as_mut_ptr(),
+                        count, err.as_mut_ptr().cast(), err.len(),
+                    )
+                };
+                assert!(ok, "sk rows={rows} cols={cols} count={count}: {}", metal_error(&err));
+                let mut max_abs = 0.0_f32;
+                for t in [0usize, count / 2, count - 1] {
+                    for r in (0..rows).step_by(if rows > 16 { 17 } else { 1 }) {
+                        let mut acc = 0.0_f32;
+                        for g in 0..ng {
+                            let sc = scales_f32[r * ng + g];
+                            let bi = biases_f32[r * ng + g];
+                            for j in 0..64 {
+                                let c = g * 64 + j;
+                                let byte = codes[(r * cols + c) / 2];
+                                let q = if (c & 1) == 0 { byte & 15 } else { byte >> 4 };
+                                acc += x[t * cols + c] * (q as f32 * sc + bi);
+                            }
+                        }
+                        let expected = if silu_scale != 0.0 {
+                            let xs = acc * silu_scale;
+                            xs / (1.0 + (-xs).exp())
+                        } else {
+                            acc
+                        };
+                        max_abs = max_abs.max((y[t * rows + r] - expected).abs());
+                    }
+                }
+                assert!(max_abs < 1e-2, "sk rows={rows} cols={cols} count={count} max_abs={max_abs}");
+            }
+        }
     }
 }

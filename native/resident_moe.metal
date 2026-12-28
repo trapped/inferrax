@@ -323,12 +323,13 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
 
             bool use_nax_gu = (sg_gate.cfg & 8u) != 0u;
             bool use_nax_dn = (sg_gate.cfg & 32u) != 0u;
+            bool use_sgm_hi = (sg_gate.cfg & 64u) != 0u;
             uint gu_lo_x  = s.hidden / 4u;
             uint gu_mid_x = s.hidden / 8u;
-            uint gu_hi_x  = use_nax_gu ? (s.hidden / 64u) : (s.hidden / 4u);
+            uint gu_hi_x  = use_nax_gu ? (s.hidden / 64u) : (use_sgm_hi ? (s.hidden / 32u) : (s.hidden / 4u));
             uint dn_x     = s.width / 16u;
             uint dn_mid_x = use_nax_dn ? (s.width / 64u) : dn_x;
-            uint dn_hi_x  = use_nax_dn ? (s.width / 64u) : dn_x;
+            uint dn_hi_x  = use_nax_dn ? (s.width / 64u) : (use_sgm_hi ? (s.width / 32u) : dn_x);
 
             matches[0]  = u0_gu ? gu_lo_x  : 0u; matches[1]  = u0_gu;  matches[2]  = u0_gu ? 1u : 0u;
             matches[4]  = u1_gu ? gu_mid_x : 0u; matches[5]  = u1_gu;  matches[6]  = u1_gu ? 1u : 0u;
@@ -347,8 +348,10 @@ kernel void resident_bucket_256(constant ResidentMoE &s [[buffer(0)]],
                                 device const uint *ids [[buffer(1)]],
                                 device uint *matches [[buffer(2)]],
                                 constant uint &stop [[buffer(3)]],
-                                constant uint &count [[buffer(4)]],
+                                constant uint &cnt_mode [[buffer(4)]],
                                 uint tid [[thread_index_in_threadgroup]]) {
+    uint count = cnt_mode & 0xFFFFu;
+    bool sgm_hi = (cnt_mode & (1u << 16)) != 0u;
     threadgroup atomic_uint tg_cnt[256];
     threadgroup uint tg_off[257];
     threadgroup atomic_uint tg_cur[256];
@@ -447,14 +450,15 @@ kernel void resident_bucket_256(constant ResidentMoE &s [[buffer(0)]],
         }
         uint gu_lo_x  = s.hidden / 4u;
         uint gu_mid_x = s.hidden / 8u;
-        uint gu_hi_x  = s.hidden / 4u;
+        uint gu_hi_x  = sgm_hi ? (s.hidden / 32u) : (s.hidden / 4u);
         uint dn_x     = s.width / 16u;
+        uint dn_hi_x  = sgm_hi ? (s.width / 32u) : dn_x;
         matches[0]  = u0 ? gu_lo_x  : 0u; matches[1]  = u0; matches[2]  = u0 ? 1u : 0u;
         matches[4]  = u1 ? gu_mid_x : 0u; matches[5]  = u1; matches[6]  = u1 ? 1u : 0u;
         matches[8]  = u2 ? gu_hi_x  : 0u; matches[9]  = u2; matches[10] = u2 ? 1u : 0u;
         matches[12] = u0 ? dn_x     : 0u; matches[13] = u0; matches[14] = u0 ? 1u : 0u;
         matches[16] = u1 ? dn_x     : 0u; matches[17] = u1; matches[18] = u1 ? 1u : 0u;
-        matches[20] = u2 ? dn_x     : 0u; matches[21] = u2; matches[22] = u2 ? 1u : 0u;
+        matches[20] = u2 ? dn_hi_x  : 0u; matches[21] = u2; matches[22] = u2 ? 1u : 0u;
         matches[24] = 0u;                 matches[25] = 0u; matches[26] = 0u;
         matches[28] = 0u;                 matches[29] = 0u; matches[30] = 0u;
     }
@@ -462,6 +466,219 @@ kernel void resident_bucket_256(constant ResidentMoE &s [[buffer(0)]],
 
 // One threadgroup per token. Uses 256 threads (8 SIMDs) when experts == 256
 // for 8x parallel exp() and top-k, or 32 threads for smaller test widths.
+// Apple9 simdgroup_matrix Bucket 2 (cnt 5..16) gate+up (BM=16, BN=32, BK=64, 6 KB SRAM, 128 threads).
+// Shares X_tg across gate and up, and reuses W_tg simultaneously for FP32 gate+up epilogue.
+static inline void resident_sgm_load_dequant_w32x64(device const uint *base_u32,
+                                                    uint rows, uint K,
+                                                    uint n0, uint k0, uint r_loc, uint chunk,
+                                                    threadgroup half *W_tg) {
+    ulong elements = ulong(K) * ulong(rows);
+    device const uchar *w_u4 = reinterpret_cast<device const uchar *>(base_u32);
+    device const ushort *scales = reinterpret_cast<device const ushort *>(base_u32 + elements / 8u);
+    device const ushort *biases = scales + elements / 64u;
+    uint rg = min(n0 + r_loc, rows - 1u);
+    uint g_idx = k0 >> 6;
+    uint ng = K >> 6;
+    half sc = half(unpack_bf16_1(scales[ulong(rg) * ng + g_idx]));
+    half bi = half(unpack_bf16_1(biases[ulong(rg) * ng + g_idx]));
+    ushort4 pk = *reinterpret_cast<device const ushort4 *>(w_u4 + (ulong(rg) * K + k0) / 2u + chunk * 8u);
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+    dst4[0] = fma(half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u), sc, bi);
+    dst4[1] = fma(half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u), sc, bi);
+    dst4[2] = fma(half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u), sc, bi);
+    dst4[3] = fma(half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u), sc, bi);
+}
+
+kernel void resident_gate_up_sgm_hi(constant ResidentMoE &s [[buffer(0)]],
+                                    constant ResidentPlane *selected [[buffer(1)]],
+                                    constant uint *matches [[buffer(2)]],
+                                    device const uchar *x_raw [[buffer(3)]],
+                                    device float *y [[buffer(4)]],
+                                    constant uint &stop [[buffer(5)]],
+                                    constant uint &mode [[buffer(6)]],
+                                    device atomic_uint *invalid [[buffer(7)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint n0 = group.x * 32u;
+    if (n0 >= s.hidden) return;
+    uint base = 1152u + group.y * 9u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    if (!count) return;
+    uint slots[16], tokens[16];
+    for (uint j = 0u; j < 8u; ++j) {
+        uint pw = matches[base + 1u + j];
+        uint s0 = pw & 0xFFFFu, s1 = pw >> 16;
+        slots[j * 2u] = s0;
+        slots[j * 2u + 1u] = s1;
+        tokens[j * 2u] = s0 / (s.k + 1u);
+        tokens[j * 2u + 1u] = s1 / (s.k + 1u);
+    }
+    ResidentPlane plane = selected[lead];
+    bool xh = (mode & 1u) != 0u;
+    device const half4 *xh4 = reinterpret_cast<device const half4 *>(x_raw);
+    device const float4 *xf4 = reinterpret_cast<device const float4 *>(x_raw);
+
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused for gate, up, and Y_tg_g + Y_tg_u)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total
+
+    simdgroup_matrix<float, 8, 8> acc_g[2], acc_u[2];
+    acc_g[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc_g[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc_u[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc_u[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint r_loc = tid >> 2, chunk = tid & 3u;
+    uint xr0 = tid >> 4, xc4 = (tid & 15u) << 2;
+    uint sg_w_off = (sg * 8u) * 64u;
+    uint K = s.width, K4 = K >> 2;
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint bi = 0u; bi < 2u; ++bi) {
+            uint mr = bi * 8u + xr0;
+            half4 xv = half4(0.0h);
+            if (mr < count) {
+                ulong off4 = ulong(tokens[mr]) * K4 + (k0 >> 2) + (xc4 >> 2);
+                xv = xh ? xh4[off4] : half4(xf4[off4]);
+            }
+            *reinterpret_cast<threadgroup half4 *>(X_tg + mr * 64u + xc4) = xv;
+        }
+        resident_sgm_load_dequant_w32x64(plane.gate, s.hidden, K, n0, k0, r_loc, chunk, W_tg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> B;
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint bi = 0u; bi < 2u; ++bi) {
+                simdgroup_matrix<half, 8, 8> A;
+                simdgroup_load(A, X_tg + bi * 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc_g[bi], A, B, acc_g[bi]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        resident_sgm_load_dequant_w32x64(plane.up, s.hidden, K, n0, k0, r_loc, chunk, W_tg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> B;
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint bi = 0u; bi < 2u; ++bi) {
+                simdgroup_matrix<half, 8, 8> A;
+                simdgroup_load(A, X_tg + bi * 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc_u[bi], A, B, acc_u[bi]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *Y_tg_g = reinterpret_cast<threadgroup float *>(W_tg);
+    threadgroup float *Y_tg_u = Y_tg_g + 512u;
+    #pragma clang loop unroll(full)
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        simdgroup_store(acc_g[bi], Y_tg_g + bi * 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+        simdgroup_store(acc_u[bi], Y_tg_u + bi * 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_out = count * 32u;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint mr = idx >> 5;
+        uint cc = idx & 31u;
+        float vg = Y_tg_g[mr * 32u + cc];
+        float vu = Y_tg_u[mr * 32u + cc];
+        float v = finish_row(vg, 1.0f) * vu;
+        bool ok = isfinite(vg) && isfinite(vu) && isfinite(v);
+        if (!ok) resident_error_tok(invalid, tokens[mr]);
+        y[ulong(slots[mr]) * s.hidden + n0 + cc] = ok ? v : 0.0f;
+    }
+}
+
+// Apple9 simdgroup_matrix Bucket 2 (cnt 5..16) down (BM=16, BN=32, BK=64, 6 KB SRAM, 128 threads).
+kernel void resident_down_sgm_hi(constant ResidentMoE &s [[buffer(0)]],
+                                 constant ResidentPlane *selected [[buffer(1)]],
+                                 constant uint *matches [[buffer(2)]],
+                                 device const float *x [[buffer(3)]],
+                                 device float *y [[buffer(4)]],
+                                 constant uint &stop [[buffer(5)]],
+                                 device atomic_uint *invalid [[buffer(7)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint n0 = group.x * 32u;
+    if (n0 >= s.width) return;
+    uint base = 1152u + group.y * 9u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    if (!count) return;
+    uint slots[16], tokens[16];
+    for (uint j = 0u; j < 8u; ++j) {
+        uint pw = matches[base + 1u + j];
+        uint s0 = pw & 0xFFFFu, s1 = pw >> 16;
+        slots[j * 2u] = s0;
+        slots[j * 2u + 1u] = s1;
+        tokens[j * 2u] = s0 / (s.k + 1u);
+        tokens[j * 2u + 1u] = s1 / (s.k + 1u);
+    }
+    ResidentPlane plane = selected[lead];
+    device const float4 *xf4 = reinterpret_cast<device const float4 *>(x);
+
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 2 KB float Y_tg)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total
+
+    simdgroup_matrix<float, 8, 8> acc[2];
+    acc[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint r_loc = tid >> 2, chunk = tid & 3u;
+    uint xr0 = tid >> 4, xc4 = (tid & 15u) << 2;
+    uint sg_w_off = (sg * 8u) * 64u;
+    uint K = s.hidden, K4 = K >> 2;
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint bi = 0u; bi < 2u; ++bi) {
+            uint mr = bi * 8u + xr0;
+            half4 xv = (mr < count) ? half4(xf4[ulong(slots[mr]) * K4 + (k0 >> 2) + (xc4 >> 2)]) : half4(0.0h);
+            *reinterpret_cast<threadgroup half4 *>(X_tg + mr * 64u + xc4) = xv;
+        }
+        resident_sgm_load_dequant_w32x64(plane.down, s.width, K, n0, k0, r_loc, chunk, W_tg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> B;
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint bi = 0u; bi < 2u; ++bi) {
+                simdgroup_matrix<half, 8, 8> A;
+                simdgroup_load(A, X_tg + bi * 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc[bi], A, B, acc[bi]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+    #pragma clang loop unroll(full)
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        simdgroup_store(acc[bi], Y_tg + bi * 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_out = count * 32u;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint mr = idx >> 5;
+        uint cc = idx & 31u;
+        float v = Y_tg[mr * 32u + cc];
+        bool ok = isfinite(v);
+        if (!ok) resident_error_tok(invalid, tokens[mr]);
+        y[ulong(slots[mr]) * s.width + n0 + cc] = ok ? v : 0.0f;
+    }
+}
+
 kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
                             device const float *logits [[buffer(1)]],
                             device const float *shared [[buffer(2)]],

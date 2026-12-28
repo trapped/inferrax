@@ -145,13 +145,18 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         linear->resident_down_nax &&
         linear->nax_scratch && (s.hidden % 256u == 0u) && (s.width % 64u == 0u) &&
         linear->resident_down_nax.maxTotalThreadsPerThreadgroup >= 64;
+    bool use_sgm_hi = use_compact_ind && !linear->has_native_nax && !use_nax_dn &&
+        (s.hidden % 64u) == 0u && (s.width % 64u) == 0u &&
+        linear->pipelines[ResidentGateUpSgmHi].maxTotalThreadsPerThreadgroup >= 128 &&
+        linear->pipelines[ResidentDownSgmHi].maxTotalThreadsPerThreadgroup >= 128;
     bool nax_mid = false;
     bool overlap_shared = !is_serial && s.hidden &&
         (count == 1 || (s.hidden % 2 == 0 && count >= 2 && count <= 4));
     {
         SharedGate4 sg_cfg = (shared_gate && shared_gate->enabled) ? *shared_gate : (SharedGate4){0};
         sg_cfg.pad = (overlap_shared ? 1u : 0u) | (use_compact_ind ? 4u : 0u)
-                   | (use_nax_gu ? 8u : 0u) | (nax_mid ? 16u : 0u) | (use_nax_dn ? 32u : 0u);
+                   | (use_nax_gu ? 8u : 0u) | (nax_mid ? 16u : 0u) | (use_nax_dn ? 32u : 0u)
+                   | (use_sgm_hi ? 64u : 0u);
         if (fused_sel_match) {
             id<MTLComputePipelineState> sel = linear->pipelines[ResidentSelectMatch256];
             [encoder setComputePipelineState:sel];
@@ -354,7 +359,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     }
 
     if (use_bucket_256) {
-        uint32_t cnt_u32 = (uint32_t)count;
+        uint32_t cnt_u32 = (uint32_t)count | (use_sgm_hi ? (1u << 16) : 0u);
         [encoder setComputePipelineState:linear->pipelines[ResidentBucket256]];
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
         [encoder setBuffer:staging offset:p->ids atIndex:1];
@@ -402,7 +407,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         if (count >= 5) {
             [encoder setBytes:&mh_mode length:sizeof(mh_mode) atIndex:6];
             [encoder setBuffer:use_nax_dn ? linear->nax_scratch : staging offset:0 atIndex:8];
-            [encoder setComputePipelineState:linear->pipelines[ResidentPairedGateUpHi]];
+            [encoder setComputePipelineState:linear->pipelines[use_sgm_hi ? ResidentGateUpSgmHi : ResidentPairedGateUpHi]];
             [encoder dispatchThreadgroupsWithIndirectBuffer:staging
                                        indirectBufferOffset:p->matches + 8u * sizeof(uint32_t)
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -446,7 +451,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         if (!use_nax_dn && count >= 5) {
-            [encoder setComputePipelineState:linear->pipelines[ResidentPairedDownHi]];
+            [encoder setComputePipelineState:linear->pipelines[use_sgm_hi ? ResidentDownSgmHi : ResidentPairedDownHi]];
             [encoder dispatchThreadgroupsWithIndirectBuffer:staging
                                        indirectBufferOffset:p->matches + 20u * sizeof(uint32_t)
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

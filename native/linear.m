@@ -65,7 +65,7 @@ enum { SimdWidth = 32, ApplyBatchBytes = 32 * 1024 * 1024, BatchBytes = 64 * 102
 enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, DeltaGate,
        DeltaConvPrepare, DeltaUpdateGate, DeltaAllPair, DeltaAllHead, DeltaAllHead1,
        GqaPrepare, GqaScores, GqaSoftmax, GqaMix, GqaFused, GqaFused512, GqaFlash, GqaFlashSplit, GqaFlashSplit2, GqaFlashSplit3, GqaFlashSplit4, GqaFlashSplitH1, GqaFlashSplitH2, GqaFlashSplitH3, GqaFlashSplitH4, GqaFlashSplitSram, GqaFlashReduce, GqaAll1, HcNorm, HcNorm2048, HcNorm2048Moe, HcMix, AffineTile,
-       ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentBucket256, ResidentExpert, ResidentCombine, ResidentDownCombine,
+       ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentBucket256, ResidentGateUpSgmHi, ResidentDownSgmHi, ResidentExpert, ResidentCombine, ResidentDownCombine,
        ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
        DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
@@ -376,7 +376,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"delta_update", @"delta_gate", @"delta_conv_prepare", @"delta_update_gate", @"delta_all_pair", @"delta_all_head", @"delta_all_head_1",
                              @"gqa_prepare", @"gqa_scores",
                              @"gqa_softmax", @"gqa_mix", @"gqa_fused", @"gqa_fused512", @"gqa_flash", @"gqa_flash_split", @"gqa_flash_split_2", @"gqa_flash_split_3", @"gqa_flash_split_4", @"gqa_flash_split_h1", @"gqa_flash_split_h2", @"gqa_flash_split_h3", @"gqa_flash_split_h4", @"gqa_flash_split_sram", @"gqa_flash_reduce", @"gqa_all_1", @"hc_norm", @"hc_norm_2048", @"hc_norm_2048_moe", @"hc_mix", @"affine_tile",
-                             @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_bucket_256", @"resident_expert", @"resident_combine", @"resident_down_combine",
+                             @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_bucket_256", @"resident_gate_up_sgm_hi", @"resident_down_sgm_hi", @"resident_expert", @"resident_combine", @"resident_down_combine",
                              @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
@@ -883,8 +883,69 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
             size_t left = inputs - done;
             if (lanes) {
                 // Apple9 SIMD-group matrix GEMM for large batches (M >= 12) on 4-bit g64 BF16 weights.
+                // Uses Split-K on narrow wide-K matrices (e.g. hc_down 256x8192) to saturate all 32 GPU cores.
                 if (!linear->has_native_nax && left >= 12 && count >= 256 && (s.cols % 64u) == 0u && linear->library != nil) {
                     uint32_t bm = left >= 17 ? 32u : 16u;
+                    const size_t part_off = 524288u;
+                    uint32_t splits = (count <= 512 && s.cols >= 4096 && linear->nax_scratch != nil)
+                        ? ((s.cols >= 8192 && (s.cols % 512u) == 0u) ? 8u : ((s.cols % 256u) == 0u ? 4u : 1u))
+                        : 1u;
+                    bool can_sk = splits > 1u &&
+                        linear->nax_scratch.length > part_off &&
+                        ((size_t)splits * left * count * sizeof(float) <= linear->nax_scratch.length - part_off);
+                    if (can_sk) {
+                        NSString *sk_name = bm == 32u ? @"linear_u4_sgm_32x32_sk" : @"linear_u4_sgm_16x32_sk";
+                        id<MTLComputePipelineState> sk_pso = nil;
+                        id<MTLComputePipelineState> red_pso = nil;
+                        @synchronized(linear->quant_psos) {
+                            sk_pso = linear->quant_psos[sk_name];
+                            if (!sk_pso) {
+                                id<MTLFunction> fn = [linear->library newFunctionWithName:sk_name];
+                                if (fn) {
+                                    NSError *err = nil;
+                                    sk_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:&err];
+                                    if (sk_pso) linear->quant_psos[sk_name] = sk_pso;
+                                }
+                            }
+                            red_pso = linear->quant_psos[@"linear_u4_sgm_reduce"];
+                            if (!red_pso) {
+                                id<MTLFunction> fn = [linear->library newFunctionWithName:@"linear_u4_sgm_reduce"];
+                                if (fn) {
+                                    NSError *err = nil;
+                                    red_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:&err];
+                                    if (red_pso) linear->quant_psos[@"linear_u4_sgm_reduce"] = red_pso;
+                                }
+                            }
+                        }
+                        if (sk_pso && red_pso) {
+                            struct { uint32_t cols, rows, m, splits; float silu_scale; } sp = {
+                                s.cols, (uint32_t)count, (uint32_t)left, splits, s.silu_scale
+                            };
+                            id<MTLResource> nres = linear->nax_scratch;
+                            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                                [encoder memoryBarrierWithResources:&nres count:1];
+                            [encoder setComputePipelineState:sk_pso];
+                            [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                            [encoder setBuffer:weights offset:slice.weights atIndex:1];
+                            [encoder setBuffer:weights offset:slice.scales atIndex:2];
+                            [encoder setBuffer:weights offset:slice.biases atIndex:3];
+                            [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:4];
+                            [encoder setBytes:&sp length:sizeof(sp) atIndex:5];
+                            [encoder dispatchThreadgroups:MTLSizeMake((count + 31u) / 32u, (left + bm - 1u) / bm, splits)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                                [encoder memoryBarrierWithResources:&nres count:1];
+                            [encoder setComputePipelineState:red_pso];
+                            [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:0];
+                            [encoder setBuffer:linear->staging offset:slice.result + done * count * sizeof(float) atIndex:1];
+                            [encoder setBytes:&sp length:sizeof(sp) atIndex:2];
+                            size_t total = left * count;
+                            [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
+                               threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, total), 1, 1)];
+                            done += left;
+                            continue;
+                        }
+                    }
                     NSString *sgm_name = bm == 32u ? @"linear_u4_sgm_32x32" : @"linear_u4_sgm_16x32";
                     id<MTLComputePipelineState> sgm_pso = nil;
                     @synchronized(linear->quant_psos) {
@@ -1152,10 +1213,11 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
                     continue;
                 }
                 // 4-SIMD-per-row parallel K-reduction for wide-K narrow projections
-                // (down 256x8192, inject 4x8192) at left = 1..=8.
-                if (fast_reduce && left <= 8 && count <= 512 &&
+                // (down 256x8192, inject 4x8192) tiled in chunks of up to 8 inputs.
+                if (fast_reduce && count <= 512 &&
                     s.cols >= 4096 && s.cols % 4096 == 0) {
-                    id<MTLComputePipelineState> k4p = linear->pipelines[AffineLanesK4 + (left - 1)];
+                    size_t k4t = MIN(left, (size_t)8);
+                    id<MTLComputePipelineState> k4p = linear->pipelines[AffineLanesK4 + (k4t - 1)];
                     if (k4p.maxTotalThreadsPerThreadgroup >= 128) {
                         [encoder setComputePipelineState:k4p];
                         if (done) {
@@ -1164,7 +1226,7 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
                         }
                         [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        done += left;
+                        done += k4t;
                         continue;
                     }
                 }
