@@ -572,32 +572,49 @@ inline void quant_simt_quads512_impl(device const uchar *A,
             uint2 ps[4] = {p0, p1, p2, p3};
             float scs[4] = {sc0, sc1, sc2, sc3};
             float bis[4] = {bi0, bi1, bi2, bi3};
-            float sx[4];
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                uint mr = min(m0 + i, p.M - 1);
-                ulong ao = ulong(mr) * K + k_off;
-                float4 xa = quant_load_x_f4(A, ao);
-                float4 xb = quant_load_x_f4(A, ao + 4);
-                float4 xc = quant_load_x_f4(A, ao + 8);
-                float4 xd = quant_load_x_f4(A, ao + 12);
-                sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
-                      + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
-            }
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 4; ++r) {
-                half4 wa, wb, wc, wd;
-                quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
-                float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+            if (QUANT_M_TILE == 1) {
+                float4 xa = quant_load_x_f4(A, k_off);
+                float4 xb = quant_load_x_f4(A, k_off + 4);
+                float4 xc = quant_load_x_f4(A, k_off + 8);
+                float4 xd = quant_load_x_f4(A, k_off + 12);
+                float sx0 = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                          + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < 4; ++r) {
+                    half4 wa, wb, wc, wd;
+                    quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
+                    float d = dot(float4(wa), xa) + dot(float4(wb), xb)
+                            + dot(float4(wc), xc) + dot(float4(wd), xd);
+                    acc[0][r] = fma(d, scs[r], fma(sx0, bis[r], acc[0][r]));
+                }
+            } else {
+                float sx[4];
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < QUANT_M_TILE; ++i) {
                     uint mr = min(m0 + i, p.M - 1);
                     ulong ao = ulong(mr) * K + k_off;
-                    float d = dot(fa, quant_load_x_f4(A, ao))
-                            + dot(fb, quant_load_x_f4(A, ao + 4))
-                            + dot(fc, quant_load_x_f4(A, ao + 8))
-                            + dot(fd, quant_load_x_f4(A, ao + 12));
-                    acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                    float4 xa = quant_load_x_f4(A, ao);
+                    float4 xb = quant_load_x_f4(A, ao + 4);
+                    float4 xc = quant_load_x_f4(A, ao + 8);
+                    float4 xd = quant_load_x_f4(A, ao + 12);
+                    sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                          + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < 4; ++r) {
+                    half4 wa, wb, wc, wd;
+                    quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
+                    float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                        uint mr = min(m0 + i, p.M - 1);
+                        ulong ao = ulong(mr) * K + k_off;
+                        float d = dot(fa, quant_load_x_f4(A, ao))
+                                + dot(fb, quant_load_x_f4(A, ao + 4))
+                                + dot(fc, quant_load_x_f4(A, ao + 8))
+                                + dot(fd, quant_load_x_f4(A, ao + 12));
+                        acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                    }
                 }
             }
         }
@@ -628,49 +645,81 @@ inline void quant_simt_quads512_impl(device const uchar *A,
                 float(b0[2u * p_stride + gi]),
                 float(b0[3u * p_stride + gi])
             };
-            float sx[4];
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                uint mr = min(m0 + i, p.M - 1);
-                ulong ao = ulong(mr) * K + k_off;
-                float4 xa = quant_load_x_f4(A, ao);
-                float4 xb = quant_load_x_f4(A, ao + 4);
-                float4 xc = quant_load_x_f4(A, ao + 8);
-                float4 xd = quant_load_x_f4(A, ao + 12);
-                sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
-                      + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
-            }
             uint wi2 = (col >> 4) + lane;
             uint wi3 = wi2 * 3u;
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 4; ++r) {
-                half4 wa, wb, wc, wd;
-                if constexpr (FMT == 12) {
-                    device const ushort *pw = w3_base + ulong(r) * w3_stride + wi3;
-                    ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
-                    uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
-                    uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
-                    wa = quant_decode_u3_lo4(lo24);
-                    wb = quant_decode_u3_hi4(lo24);
-                    wc = quant_decode_u3_lo4(hi24);
-                    wd = quant_decode_u3_hi4(hi24);
-                } else {
-                    uint pk = w2_base[ulong(r) * w2_stride + wi2];
-                    wa = quant_decode_u2_u8(pk & 0xffu);
-                    wb = quant_decode_u2_u8((pk >> 8) & 0xffu);
-                    wc = quant_decode_u2_u8((pk >> 16) & 0xffu);
-                    wd = quant_decode_u2_u8(pk >> 24);
+            if (QUANT_M_TILE == 1) {
+                float4 xa = quant_load_x_f4(A, k_off);
+                float4 xb = quant_load_x_f4(A, k_off + 4);
+                float4 xc = quant_load_x_f4(A, k_off + 8);
+                float4 xd = quant_load_x_f4(A, k_off + 12);
+                float sx0 = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                          + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < 4; ++r) {
+                    half4 wa, wb, wc, wd;
+                    if constexpr (FMT == 12) {
+                        device const ushort *pw = w3_base + ulong(r) * w3_stride + wi3;
+                        ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
+                        uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
+                        uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
+                        wa = quant_decode_u3_lo4(lo24);
+                        wb = quant_decode_u3_hi4(lo24);
+                        wc = quant_decode_u3_lo4(hi24);
+                        wd = quant_decode_u3_hi4(hi24);
+                    } else {
+                        uint pk = w2_base[ulong(r) * w2_stride + wi2];
+                        wa = quant_decode_u2_u8(pk & 0xffu);
+                        wb = quant_decode_u2_u8((pk >> 8) & 0xffu);
+                        wc = quant_decode_u2_u8((pk >> 16) & 0xffu);
+                        wd = quant_decode_u2_u8(pk >> 24);
+                    }
+                    float d = dot(float4(wa), xa) + dot(float4(wb), xb)
+                            + dot(float4(wc), xc) + dot(float4(wd), xd);
+                    acc[0][r] = fma(d, scs[r], fma(sx0, bis[r], acc[0][r]));
                 }
-                float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+            } else {
+                float sx[4];
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < QUANT_M_TILE; ++i) {
                     uint mr = min(m0 + i, p.M - 1);
                     ulong ao = ulong(mr) * K + k_off;
-                    float d = dot(fa, quant_load_x_f4(A, ao))
-                            + dot(fb, quant_load_x_f4(A, ao + 4))
-                            + dot(fc, quant_load_x_f4(A, ao + 8))
-                            + dot(fd, quant_load_x_f4(A, ao + 12));
-                    acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                    float4 xa = quant_load_x_f4(A, ao);
+                    float4 xb = quant_load_x_f4(A, ao + 4);
+                    float4 xc = quant_load_x_f4(A, ao + 8);
+                    float4 xd = quant_load_x_f4(A, ao + 12);
+                    sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                          + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < 4; ++r) {
+                    half4 wa, wb, wc, wd;
+                    if constexpr (FMT == 12) {
+                        device const ushort *pw = w3_base + ulong(r) * w3_stride + wi3;
+                        ushort u0 = pw[0], u1 = pw[1], u2 = pw[2];
+                        uint lo24 = uint(u0) | ((uint(u1) & 0xffu) << 16);
+                        uint hi24 = (uint(u1) >> 8) | (uint(u2) << 8);
+                        wa = quant_decode_u3_lo4(lo24);
+                        wb = quant_decode_u3_hi4(lo24);
+                        wc = quant_decode_u3_lo4(hi24);
+                        wd = quant_decode_u3_hi4(hi24);
+                    } else {
+                        uint pk = w2_base[ulong(r) * w2_stride + wi2];
+                        wa = quant_decode_u2_u8(pk & 0xffu);
+                        wb = quant_decode_u2_u8((pk >> 8) & 0xffu);
+                        wc = quant_decode_u2_u8((pk >> 16) & 0xffu);
+                        wd = quant_decode_u2_u8(pk >> 24);
+                    }
+                    float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                        uint mr = min(m0 + i, p.M - 1);
+                        ulong ao = ulong(mr) * K + k_off;
+                        float d = dot(fa, quant_load_x_f4(A, ao))
+                                + dot(fb, quant_load_x_f4(A, ao + 4))
+                                + dot(fc, quant_load_x_f4(A, ao + 8))
+                                + dot(fd, quant_load_x_f4(A, ao + 12));
+                        acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                    }
                 }
             }
         }

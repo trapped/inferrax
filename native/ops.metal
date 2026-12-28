@@ -14017,6 +14017,205 @@ kernel void ops_affine4_batch_head_sgm_16x32(device half *x_h [[buffer(0)]],
     ops_aff4_bh_sgm_impl<16>(x_h, w_base, s_base, b_base, win_ids, win_vals, logits_f16, p, W_tg, X_tg, tgid, tid, lane, sg);
 }
 
+// Apple9 BN=64 BK=64 single-buffered batched LM head (8 chunks x 64 = 512 vocab rows/TG, 2x less X traffic).
+template <int BM>
+inline void ops_aff4_bh_sgm64_impl(device const half *x_h,
+                                   device const uchar *w_base,
+                                   device const ushort *s_base,
+                                   device const ushort *b_base,
+                                   device uint *win_ids,
+                                   device float *win_vals,
+                                   device half *logits_f16,
+                                   constant OpsBatchHeadParams &p,
+                                   threadgroup half *W_tg,
+                                   threadgroup half *X_tg,
+                                   uint tgid, uint tid, uint lane, uint sg) {
+    uint n = p.count;
+    if (n == 0u || n > uint(BM)) return;
+    uint K = p.cols;
+    uint r0 = tid >> 2;
+    uint r1 = r0 + 32u;
+    uint chunk = tid & 3u;
+    uint xr0 = tid >> 4;
+    uint xc4 = (tid & 15u) << 2;
+    uint sg_w_a = (sg * 16u) * 64u;
+    uint sg_w_b = sg_w_a + 8u * 64u;
+    constexpr int MAX_SI = (BM == 16) ? 4 : 2;
+    float bv[MAX_SI];
+    uint bi[MAX_SI];
+    #pragma clang loop unroll(full)
+    for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+        bv[s_i] = -1e30f;
+        bi[s_i] = 0xFFFFFFFFu;
+    }
+
+    uint tile_start = tgid * 512u;
+    for (uint sub = 0u; sub < 8u; ++sub) {
+        uint n0 = tile_start + sub * 64u;
+        if (n0 >= p.unpadded_vocab) break;
+        uint n_rem = min(64u, p.unpadded_vocab - n0);
+        uint rg0 = min(n0 + r0, p.unpadded_vocab - 1u);
+        uint rg1 = min(n0 + r1, p.unpadded_vocab - 1u);
+
+        ushort4 pk0_cur, pk1_cur, pk0_nxt, pk1_nxt;
+        half sc0_cur, bi0_cur, sc1_cur, bi1_cur, sc0_nxt, bi0_nxt, sc1_nxt, bi1_nxt;
+        half4 x0_cur, x0_nxt, x1_cur, x1_nxt;
+
+        ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg0, 0u, K, chunk, pk0_cur, sc0_cur, bi0_cur);
+        ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg1, 0u, K, chunk, pk1_cur, sc1_cur, bi1_cur);
+        x0_cur = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + xc4) : half4(0.0h);
+        if constexpr (BM == 16) {
+            x1_cur = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + xc4) : half4(0.0h);
+        }
+        ops_sgm_dequant_w32x64(W_tg, r0, chunk, pk0_cur, sc0_cur, bi0_cur);
+        ops_sgm_dequant_w32x64(W_tg, r1, chunk, pk1_cur, sc1_cur, bi1_cur);
+        *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_cur;
+        if constexpr (BM == 16) {
+            *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_cur;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> acc0a = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc0b = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1a, acc1b;
+        if constexpr (BM == 16) {
+            acc1a = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc1b = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+        for (uint k0 = 0u; k0 < K; k0 += 64u) {
+            uint nk = k0 + 64u;
+            bool has_next = (nk < K);
+            if (has_next) {
+                ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg0, nk, K, chunk, pk0_nxt, sc0_nxt, bi0_nxt);
+                ops_sgm_load_w32x64_reg(w_base, s_base, b_base, rg1, nk, K, chunk, pk1_nxt, sc1_nxt, bi1_nxt);
+                x0_nxt = (xr0 < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0) * K + nk + xc4) : half4(0.0h);
+                if constexpr (BM == 16) {
+                    x1_nxt = (xr0 + 8u < n) ? *reinterpret_cast<device const half4 *>(x_h + ulong(xr0 + 8u) * K + nk + xc4) : half4(0.0h);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> A0, Ba, Bb;
+                simdgroup_load(A0, X_tg + kk, 64, ulong2(0, 0), false);
+                simdgroup_load(Ba, W_tg + sg_w_a + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(Bb, W_tg + sg_w_b + kk, 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0a, A0, Ba, acc0a);
+                simdgroup_multiply_accumulate(acc0b, A0, Bb, acc0b);
+                if constexpr (BM == 16) {
+                    simdgroup_matrix<half, 8, 8> A1;
+                    simdgroup_load(A1, X_tg + 8u * 64u + kk, 64, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(acc1a, A1, Ba, acc1a);
+                    simdgroup_multiply_accumulate(acc1b, A1, Bb, acc1b);
+                }
+            }
+            if (has_next) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                ops_sgm_dequant_w32x64(W_tg, r0, chunk, pk0_nxt, sc0_nxt, bi0_nxt);
+                ops_sgm_dequant_w32x64(W_tg, r1, chunk, pk1_nxt, sc1_nxt, bi1_nxt);
+                *reinterpret_cast<threadgroup half4 *>(X_tg + xr0 * 64u + xc4) = x0_nxt;
+                if constexpr (BM == 16) {
+                    *reinterpret_cast<threadgroup half4 *>(X_tg + (xr0 + 8u) * 64u + xc4) = x1_nxt;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+        simdgroup_store(acc0a, Y_tg + sg * 16u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc0b, Y_tg + sg * 16u + 8u, 64, ulong2(0, 0), false);
+        if constexpr (BM == 16) {
+            simdgroup_store(acc1a, Y_tg + 8u * 64u + sg * 16u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc1b, Y_tg + 8u * 64u + sg * 16u + 8u, 64, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (p.write_f16 != 0u) {
+            uint total_out = n * n_rem;
+            for (uint idx = tid; idx < total_out; idx += 128u) {
+                uint mr = idx / n_rem;
+                uint cc = idx - mr * n_rem;
+                logits_f16[ulong(mr) * p.unpadded_vocab + n0 + cc] =
+                    half(clamp(Y_tg[mr * 64u + cc], -65504.0f, 65504.0f));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+                uint tk = sg + uint(s_i) * 4u;
+                if (tk < n) {
+                    for (uint cc = lane; cc < n_rem; cc += 32u) {
+                        float v = Y_tg[tk * 64u + cc];
+                        if (p.softcap > 0.0f) v = ops_tanh(v / p.softcap) * p.softcap;
+                        uint r_id = n0 + cc;
+                        if (v > bv[s_i] || (v == bv[s_i] && r_id < bi[s_i])) { bv[s_i] = v; bi[s_i] = r_id; }
+                    }
+                }
+            }
+        }
+        if (sub + 1u < 8u && n0 + 64u < p.unpadded_vocab) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (p.write_f16 != 0u) return;
+    #pragma clang loop unroll(full)
+    for (int s_i = 0; s_i < MAX_SI; ++s_i) {
+        uint tk = sg + uint(s_i) * 4u;
+        if (tk < n) {
+            float v = bv[s_i];
+            uint id = bi[s_i];
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                float ov = simd_shuffle_down(v, off);
+                uint oi = simd_shuffle_down(id, off);
+                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+            }
+            if (lane == 0u) {
+                win_vals[ulong(tk) * p.n_tiles + tgid] = v;
+                win_ids[ulong(tk) * p.n_tiles + tgid] = id;
+            }
+        }
+    }
+}
+
+kernel void ops_affine4_batch_head_sgm_8x64(device half *x_h [[buffer(0)]],
+                                            device const float *x_sum [[buffer(1)]],
+                                            device const uchar *w_base [[buffer(2)]],
+                                            device const ushort *s_base [[buffer(3)]],
+                                            device const ushort *b_base [[buffer(4)]],
+                                            device uint *win_ids [[buffer(5)]],
+                                            device float *win_vals [[buffer(6)]],
+                                            device half *logits_f16 [[buffer(7)]],
+                                            constant OpsBatchHeadParams &p [[buffer(8)]],
+                                            uint tgid [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    (void)x_sum;
+    threadgroup half W_tg[64 * 64]; // 8 KB (reused as 2 KB float Y_tg)
+    threadgroup half X_tg[8 * 64];  // 1 KB -> 9 KB total
+    ops_aff4_bh_sgm64_impl<8>(x_h, w_base, s_base, b_base, win_ids, win_vals, logits_f16, p, W_tg, X_tg, tgid, tid, lane, sg);
+}
+
+kernel void ops_affine4_batch_head_sgm_16x64(device half *x_h [[buffer(0)]],
+                                             device const float *x_sum [[buffer(1)]],
+                                             device const uchar *w_base [[buffer(2)]],
+                                             device const ushort *s_base [[buffer(3)]],
+                                             device const ushort *b_base [[buffer(4)]],
+                                             device uint *win_ids [[buffer(5)]],
+                                             device float *win_vals [[buffer(6)]],
+                                             device half *logits_f16 [[buffer(7)]],
+                                             constant OpsBatchHeadParams &p [[buffer(8)]],
+                                             uint tgid [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    (void)x_sum;
+    threadgroup half W_tg[64 * 64]; // 8 KB (reused as 4 KB float Y_tg)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 10 KB total
+    ops_aff4_bh_sgm64_impl<16>(x_h, w_base, s_base, b_base, win_ids, win_vals, logits_f16, p, W_tg, X_tg, tgid, tid, lane, sg);
+}
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Metal 4.0 Hybrid TG-Dequant + FP16 matmul2d batched Affine 4-bit g64 LM Head (M = 1..16, BM=16 BN=64 BK=64 NSG=4).
 // Uses standard Metal 4.0 tensor_ops::matmul2d (zero uint4b_format required) -> fast on M4 Max as well as Apple10!

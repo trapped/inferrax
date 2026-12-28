@@ -554,6 +554,8 @@ typedef struct {
     id<MTLComputePipelineState> affine4_batch_head_hyb;
     id<MTLComputePipelineState> affine4_batch_head_sgm_8x32;
     id<MTLComputePipelineState> affine4_batch_head_sgm_16x32;
+    id<MTLComputePipelineState> affine4_batch_head_sgm_8x64;
+    id<MTLComputePipelineState> affine4_batch_head_sgm_16x64;
     id<MTLComputePipelineState> affine4_batch_head_nax;
     id<MTLComputePipelineState> affine4_batch_head_nax_m1;
     id<MTLComputePipelineState> affine4_batch_head_nax_m8;
@@ -645,6 +647,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_n2_head_scatter_greedy", @"ops_n2_head_scatter_greedy_multi", @"ops_n2_draft_tap_mix",
         @"ops_affine4_multi_sgm_8x32", @"ops_affine4_multi_sgm_16x32",
         @"ops_affine4_batch_head_sgm_8x32", @"ops_affine4_batch_head_sgm_16x32",
+        @"ops_affine4_batch_head_sgm_8x64", @"ops_affine4_batch_head_sgm_16x64",
         @"ops_norm_resid_norm"
     };
     id<MTLComputePipelineState> __strong *dsts[] = {
@@ -686,6 +689,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->n2_head_scatter_greedy, &st->n2_head_scatter_greedy_multi, &st->n2_draft_tap_mix,
         &st->affine4_multi_sgm_8x32, &st->affine4_multi_sgm_16x32,
         &st->affine4_batch_head_sgm_8x32, &st->affine4_batch_head_sgm_16x32,
+        &st->affine4_batch_head_sgm_8x64, &st->affine4_batch_head_sgm_16x64,
         &st->norm_resid_norm
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
@@ -3602,7 +3606,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         }
                     }
                     bool can_aff4 = (st->affine4_batch_head != nil && xf && xh && xs &&
-                                     bp.count >= 1u && bp.count <= 16u &&
+                                     bp.count >= 1u && bp.count <= 128u &&
                                      bp.cols > 0u && bp.cols <= 32768u && (bp.cols & 63u) == 0u &&
                                      c->proj.rows >= bp.unpadded_vocab &&
                                      bind_aff4_bh);
@@ -3620,7 +3624,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
 
                         uint32_t tiles = (bp.unpadded_vocab + 511u) / 512u;
                         if (bp.n_tiles < tiles) bp.n_tiles = tiles;
-                        bool use_head_nax = (st->affine4_batch_head_nax != nil);
+                        bool use_head_nax = (st->affine4_batch_head_nax != nil && bp.count <= 16u);
                         if (use_head_nax) {
                             id<MTLComputePipelineState> bh_pso =
                                 (bp.count == 1u && st->affine4_batch_head_nax_m1) ? st->affine4_batch_head_nax_m1 :
@@ -3638,22 +3642,29 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             [enc setBytes:&bp length:sizeof(bp) atIndex:8];
                             [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        } else if (bp.count >= 2u && bp.count <= 16u &&
-                                   ((bp.count <= 8u && st->affine4_batch_head_sgm_8x32 != nil) ||
-                                    (bp.count >= 9u && st->affine4_batch_head_sgm_16x32 != nil)) &&
+                        } else if (bp.count >= 2u &&
+                                   st->affine4_batch_head_sgm_8x64 != nil &&
+                                   st->affine4_batch_head_sgm_16x64 != nil &&
                                    getenv("EMLX_OPS_NO_AFF4_SGM") == NULL) {
-                            [enc setComputePipelineState:bp.count <= 8u ? st->affine4_batch_head_sgm_8x32 : st->affine4_batch_head_sgm_16x32];
-                            [enc setBuffer:xh offset:c->b[1].off atIndex:0];
-                            [enc setBuffer:xs offset:c->b[2].off atIndex:1];
-                            [enc setBuffer:wb offset:w_off atIndex:2];
-                            [enc setBuffer:wb offset:s_off atIndex:3];
-                            [enc setBuffer:wb offset:b_off atIndex:4];
-                            [enc setBuffer:wids offset:c->b[3].buf ? c->b[3].off : 0 atIndex:5];
-                            [enc setBuffer:wvals offset:c->b[4].buf ? c->b[4].off : 0 atIndex:6];
-                            [enc setBuffer:lf16 offset:c->b[5].buf ? c->b[5].off : 0 atIndex:7];
-                            [enc setBytes:&bp length:sizeof(bp) atIndex:8];
-                            [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            for (uint32_t done = 0u; done < bp.count; done += 16u) {
+                                uint32_t chunk = MIN(16u, bp.count - done);
+                                OpsBatchHeadParams wbp = bp;
+                                wbp.count = chunk;
+                                id<MTLComputePipelineState> bh_sgm_pso =
+                                    (chunk <= 8u) ? st->affine4_batch_head_sgm_8x64 : st->affine4_batch_head_sgm_16x64;
+                                [enc setComputePipelineState:bh_sgm_pso];
+                                [enc setBuffer:xh offset:c->b[1].off + (size_t)done * bp.cols * 2u atIndex:0];
+                                [enc setBuffer:xs offset:c->b[2].off + (size_t)done * (bp.cols >> 6) * 4u atIndex:1];
+                                [enc setBuffer:wb offset:w_off atIndex:2];
+                                [enc setBuffer:wb offset:s_off atIndex:3];
+                                [enc setBuffer:wb offset:b_off atIndex:4];
+                                [enc setBuffer:wids offset:c->b[3].buf ? (c->b[3].off + (size_t)done * bp.n_tiles * 4u) : 0 atIndex:5];
+                                [enc setBuffer:wvals offset:c->b[4].buf ? (c->b[4].off + (size_t)done * bp.n_tiles * 4u) : 0 atIndex:6];
+                                [enc setBuffer:lf16 offset:c->b[5].buf ? (c->b[5].off + (size_t)done * bp.unpadded_vocab * 2u) : 0 atIndex:7];
+                                [enc setBytes:&wbp length:sizeof(wbp) atIndex:8];
+                                [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            }
                         } else if (st->affine4_batch_head_hyb != nil) {
                             [enc setComputePipelineState:st->affine4_batch_head_hyb];
                             [enc setBuffer:xh offset:c->b[1].off atIndex:0];
