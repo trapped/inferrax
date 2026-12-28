@@ -1844,7 +1844,7 @@ pub fn print_help(to_stderr: bool) {
 
     s.push_str(&section("SERVING, LAUNCHING & INTERACTIVE DECK"));
     s.push_str(&row("serve", "--model <SPEC> [options]", "OpenAI/Anthropic HUD server, or serve + launch --harness <CLI>"));
-    s.push_str(&row("launch", "<HARNESS> --model <SPEC>", "Configure & launch agent CLI (xerxes, hermes, claude, codex, opencode)"));
+    s.push_str(&row("launch", "<HARNESS> --model <SPEC>", "Configure & launch agent CLI (xerxes, hermes, claude, codex, opencode, pi)"));
     s.push_str(&row("chat", "--model <SPEC> [options]", "Interactive terminal chat with live speed charts & cache HUD"));
     s.push('\n');
 
@@ -1919,14 +1919,14 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
                 st.white_bold("Usage:"),
                 st.cyan_bold(if cmd == "launch" { "inferrax launch" } else { "inferrax serve" }),
                 st.muted(if cmd == "launch" {
-                    "<xerxes|hermes|claude|codex|opencode> --model <SPEC> [options] [-- <harness args...>]"
+                    "<xerxes|hermes|claude|codex|opencode|pi> --model <SPEC> [options] [-- <harness args...>]"
                 } else {
                     "--model <PATH|FILE.rax|ORG/REPO> [options] [-- <harness args...>]"
                 })
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK, MODEL & HARNESS")));
             s.push_str(&flag("--model <SPEC>", "Local dir, .rax file, or HF repo (org/repo[@rev][:subpath])"));
-            s.push_str(&flag("--harness <NAME>", "Server: openai (default), chat  |  Launchers: xerxes, hermes, claude, codex, opencode"));
+            s.push_str(&flag("--harness <NAME>", "Server: openai (default), chat  |  Launchers: xerxes, hermes, claude, codex, opencode, pi"));
             s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
             s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));

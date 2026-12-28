@@ -2,7 +2,7 @@ use inferrax::cli::{CliCommand, parse_byte_size, parse_cli_args, parse_token_cou
 use inferrax::harness::{
     ClaudeHarness, CodexHarness, Harness, HarnessApi, HarnessHttpResponse, HarnessLaunchContext,
     HarnessMessage, HarnessProtocol, HarnessRegistry, HarnessServerMeta, HarnessToolCall,
-    HermesHarness, OpenCodeHarness, XerxesHarness, resolve_harness, spawn_harness,
+    HermesHarness, OpenCodeHarness, PiHarness, XerxesHarness, resolve_harness, spawn_harness,
 };
 use inferrax::hf::{
     HfOptions, HfRepoSpec, ModelSpec, PushOptions, ResolvedSource, parse_hf_repo_spec,
@@ -1135,11 +1135,14 @@ fn harness_registry_and_ollama_style_launcher_configs() {
     assert_eq!(reg.get("claude-code").unwrap().name(), "claude");
     assert_eq!(reg.get("codex").unwrap().name(), "codex");
     assert_eq!(reg.get("opencode").unwrap().name(), "opencode");
+    assert_eq!(reg.get("pi").unwrap().name(), "pi");
+    assert_eq!(reg.get("pi-coding-agent").unwrap().name(), "pi");
+    assert_eq!(reg.get("pi-agent").unwrap().name(), "pi");
     assert!(reg.get("nonexistent").is_err());
 
     assert!(!reg.get("openai").unwrap().is_launcher());
     assert!(!reg.get("chat").unwrap().is_launcher());
-    for launcher in ["xerxes", "hermes", "claude", "codex", "opencode"] {
+    for launcher in ["xerxes", "hermes", "claude", "codex", "opencode", "pi"] {
         let h = reg.get(launcher).unwrap();
         assert!(h.is_launcher(), "{launcher} should be a launcher");
         assert!(h.binary_name().is_some());
@@ -1319,6 +1322,46 @@ fn harness_registry_and_ollama_style_launcher_configs() {
     oc_bad_ctx.config_home_override = Some(oc_bad_home.clone());
     assert!(OpenCodeHarness.configure(&oc_bad_ctx).is_err());
     assert_eq!(fs::read_to_string(oc_bad_home.join("opencode.json")).unwrap(), "{ invalid json");
+
+    // 5b2. PiHarness: merges providers.inferrax into models.json preserving existing providers,
+    // refuses malformed JSON, and builds --provider inferrax --model <model> launch plan.
+    let pi_home = tmp.path().join("pi");
+    fs::create_dir_all(&pi_home).unwrap();
+    fs::write(
+        pi_home.join("models.json"),
+        json!({"providers": {"lmstudio": {"baseUrl": "http://127.0.0.1:1234/v1"}}}).to_string(),
+    )
+    .unwrap();
+    let mut pi_ctx = xerxes_ctx.clone();
+    pi_ctx.config_home_override = Some(pi_home.clone());
+    let pi_cfg = PiHarness.configure(&pi_ctx).unwrap().unwrap();
+    assert_eq!(pi_cfg, pi_home.join("models.json"));
+    let pi_doc: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+    assert_eq!(pi_doc["providers"]["lmstudio"]["baseUrl"], "http://127.0.0.1:1234/v1");
+    assert_eq!(pi_doc["providers"]["inferrax"]["baseUrl"], "http://127.0.0.1:8080/v1");
+    assert_eq!(pi_doc["providers"]["inferrax"]["api"], "openai-completions");
+    assert_eq!(pi_doc["providers"]["inferrax"]["apiKey"], "inferrax");
+    assert_eq!(pi_doc["providers"]["inferrax"]["compat"]["supportsDeveloperRole"], false);
+    assert_eq!(pi_doc["providers"]["inferrax"]["compat"]["maxTokensField"], "max_tokens");
+    assert_eq!(pi_doc["providers"]["inferrax"]["models"][0]["id"], "erfanzar/Qwen4-rax");
+    assert_eq!(pi_doc["providers"]["inferrax"]["models"][0]["contextWindow"], 131_072);
+    assert_eq!(pi_doc["providers"]["inferrax"]["models"][0]["maxTokens"], 16_384);
+    assert_eq!(pi_doc["providers"]["inferrax"]["models"][0]["reasoning"], true);
+    let pi_plan = PiHarness.build_launch_plan(&pi_ctx).unwrap();
+    assert_eq!(pi_plan.program, "pi");
+    assert_eq!(
+        pi_plan.args,
+        vec!["--provider", "inferrax", "--model", "erfanzar/Qwen4-rax", "--resume"]
+    );
+    assert!(pi_plan.env_set.contains(&("PI_CODING_AGENT_DIR".into(), pi_home.display().to_string())));
+
+    let pi_bad_home = tmp.path().join("pi-bad");
+    fs::create_dir_all(&pi_bad_home).unwrap();
+    fs::write(pi_bad_home.join("models.json"), "{ invalid json").unwrap();
+    let mut pi_bad_ctx = xerxes_ctx.clone();
+    pi_bad_ctx.config_home_override = Some(pi_bad_home.clone());
+    assert!(PiHarness.configure(&pi_bad_ctx).is_err());
+    assert_eq!(fs::read_to_string(pi_bad_home.join("models.json")).unwrap(), "{ invalid json");
 
     // 5c. YAML upsert handles `...` doc end, column-0 sequences, trailing comments, and newlines.
     let tricky_yaml = "memory:\n  enabled: true\nmodel:\n- legacy_item_a\n- legacy_item_b\n# comment before skills\nskills:\n  auto_load: true\n...\n";
@@ -1520,7 +1563,8 @@ fn serves_standalone_rax_checkpoint_with_xerxes_harness() {
     assert_eq!(st, 200, "body={body}");
     assert!(hdr.contains("text/event-stream"));
     assert!(body.contains("event: response.created"), "body={body}");
-    assert!(body.contains("event: response.completed"), "body={body}");
+    assert!(body.contains("event: response.incomplete"), "body={body}");
+    assert!(body.contains("\"status\":\"incomplete\""), "body={body}");
 
     // 2c. Full org/repo model ID on `GET /v1/models/<org>/<repo>`.
     let (st, _, body) = http_call(addr, "GET", "/v1/models/erfanzar/Qwen4-rax", None);

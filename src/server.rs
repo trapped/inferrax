@@ -299,7 +299,13 @@ impl ChatFormatter {
             })
             .collect();
         let (ids, think_close, _) = self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
-        Ok((ids, ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true))))
+        Ok((
+            ids,
+            ChatStream(
+                StreamParser::new("cli".into(), Vec::new(), think_close, true)
+                    .with_muse_mode(self.0.kind == TemplateKind::MuseGlimmer),
+            ),
+        ))
     }
 }
 
@@ -384,6 +390,11 @@ struct ChatTokenizer {
     ink_content_thinking: Option<u32>,
     ink_content_xml: Option<u32>,
     ink_content_tool_json: Option<u32>,
+    mg_bos: Option<u32>,
+    mg_start: Option<u32>,
+    mg_msg: Option<u32>,
+    mg_eom: Option<u32>,
+    mg_eot: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -439,6 +450,11 @@ impl ChatTokenizer {
         let ink_content_thinking = tokenizer.token_to_id("<|content_thinking|>");
         let ink_content_xml = tokenizer.token_to_id("<|content_xml|>");
         let ink_content_tool_json = tokenizer.token_to_id("<|content_invoke_tool_json|>");
+        let mg_bos = tokenizer.token_to_id("<|begin_of_text|>");
+        let mg_start = tokenizer.token_to_id("<|start|>");
+        let mg_msg = tokenizer.token_to_id("<|message|>");
+        let mg_eom = tokenizer.token_to_id("<|eom|>");
+        let mg_eot = tokenizer.token_to_id("<|eot|>");
 
         let kind = if model_type.starts_with("muse_glimmer") {
             TemplateKind::MuseGlimmer
@@ -508,6 +524,11 @@ impl ChatTokenizer {
             ink_content_thinking,
             ink_content_xml,
             ink_content_tool_json,
+            mg_bos,
+            mg_start,
+            mg_msg,
+            mg_eom,
+            mg_eot,
         })
     }
 
@@ -546,6 +567,7 @@ impl ChatTokenizer {
             || self.im_start == Some(id)
             || self.eos == Some(id)
             || self.ink_end_sampling == Some(id)
+            || self.mg_eot == Some(id)
     }
 
     fn render_chat(
@@ -1151,59 +1173,152 @@ impl ChatTokenizer {
                 initial_think_close = None;
             }
             TemplateKind::MuseGlimmer => {
-                let bos_id = self.tokenizer.token_to_id("<|begin_of_text|>").unwrap_or(200_000);
-                let mut text = String::new();
-                let mut sys_parts: Vec<String> = Vec::new();
-                if !extra_sys.is_empty() {
-                    sys_parts.push(extra_sys.trim().to_owned());
-                }
+                let bos_id = self.mg_bos.unwrap_or(200_000);
+                let start_id = self.mg_start.unwrap_or(200_022);
+                let msg_id = self.mg_msg.unwrap_or(200_023);
+                let eom_id = self.mg_eom.unwrap_or(200_007);
+                let eot_id = self.mg_eot.unwrap_or(200_008);
+
+                let mut sys_parts: Vec<String> = vec![
+                    "You are an open source large language model trained by Meta Superintelligence Labs".to_owned(),
+                    "Knowledge cutoff: 2026-02-28.".to_owned(),
+                ];
                 let mut rest_start = 0usize;
+                let mut instructions = String::new();
                 if let Some(first) = messages.first() {
                     if matches!(first.role.as_str(), "system" | "developer") {
-                        sys_parts.push(first.content.clone());
+                        instructions = mg_replace_reasoning_effort(&mg_esc(&first.content));
                         rest_start = 1;
                     }
                 }
-                let strength = match effort {
-                    "off" | "low" => "8",
-                    "medium" => "32",
-                    "high" => "256",
-                    _ => "512",
-                };
-                sys_parts.push(format!("Reasoning strength: {strength}."));
-                sys_parts.push("# Valid recipients: \"self\", \"commentary\", \"user\".".to_owned());
-                text.push_str("<|start|>system<|message|>");
-                text.push_str(&sys_parts.join("\n\n"));
-                text.push_str("<|eot|>");
-                for msg in &messages[rest_start..] {
+                if !instructions.is_empty() {
+                    sys_parts.push(instructions.clone());
+                }
+                if !extra_sys.trim().is_empty() {
+                    sys_parts.push(mg_esc(extra_sys.trim()));
+                }
+                if !effective_tools.is_empty() {
+                    sys_parts.push(mg_render_tool_defs(effective_tools));
+                }
+                if !instructions.to_ascii_lowercase().contains("reasoning strength:") {
+                    let strength = match effort {
+                        "off" | "low" => "8",
+                        "medium" => "32",
+                        "high" => "256",
+                        _ => "512",
+                    };
+                    sys_parts.push(format!("Reasoning strength: {strength}."));
+                }
+                sys_parts.push(mg_render_valid_recipients(effective_tools));
+
+                ids.push(bos_id);
+                ids.push(start_id);
+                ids.extend(self.encode_plain("system")?);
+                ids.push(msg_id);
+                ids.extend(self.encode_plain(&sys_parts.join("\n\n"))?);
+                ids.push(eot_id);
+                boundaries.push(ids.len());
+
+                let rest = &messages[rest_start..];
+                let mut last_tool_names: Vec<String> = Vec::new();
+                let mut tool_idx = 0usize;
+                for (i, msg) in rest.iter().enumerate() {
+                    let end_token = if i + 1 < rest.len() && rest[i + 1].role == msg.role {
+                        eom_id
+                    } else {
+                        eot_id
+                    };
                     match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.push(start_id);
+                            ids.extend(self.encode_plain(&msg.role)?);
+                            ids.push(msg_id);
+                            ids.extend(self.encode_plain(&mg_esc(&msg.content))?);
+                            ids.push(eot_id);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(start_id);
+                            ids.extend(self.encode_plain("user")?);
+                            ids.push(msg_id);
+                            ids.extend(self.encode_plain(&mg_esc(&msg.content))?);
+                            ids.push(eot_id);
+                            boundaries.push(ids.len());
+                        }
+                        "tool" => {
+                            let tname = last_tool_names
+                                .get(tool_idx)
+                                .map(String::as_str)
+                                .unwrap_or("tool");
+                            tool_idx += 1;
+                            let hdr = format!("tool {}", mg_esc_header(tname));
+                            let body = format!(
+                                "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                                mg_esc_attr(tname),
+                                mg_esc(&msg.content)
+                            );
+                            ids.push(start_id);
+                            ids.extend(self.encode_plain(&hdr)?);
+                            ids.push(msg_id);
+                            ids.extend(self.encode_plain(&body)?);
+                            ids.push(eot_id);
+                            boundaries.push(ids.len());
+                        }
                         "assistant" => {
                             if !msg.reasoning.is_empty() {
-                                text.push_str("<|start|>assistant to=self<|message|>");
-                                text.push_str(&msg.reasoning);
-                                text.push_str("<|eom|>");
+                                ids.push(start_id);
+                                ids.extend(self.encode_plain("assistant to=self")?);
+                                ids.push(msg_id);
+                                ids.extend(self.encode_plain(&mg_esc(&msg.reasoning))?);
+                                ids.push(eom_id);
                             }
-                            text.push_str("<|start|>assistant to=user<|message|>");
-                            text.push_str(&msg.content);
-                            text.push_str("<|eot|>");
-                        }
-                        "system" | "developer" => {
-                            text.push_str("<|start|>");
-                            text.push_str(&msg.role);
-                            text.push_str("<|message|>");
-                            text.push_str(&msg.content);
-                            text.push_str("<|eot|>");
+                            if !msg.tool_calls.is_empty() {
+                                last_tool_names = msg
+                                    .tool_calls
+                                    .iter()
+                                    .map(|tc| tc.name.clone())
+                                    .collect();
+                                tool_idx = 0;
+                                if !msg.content.is_empty() {
+                                    ids.push(start_id);
+                                    ids.extend(self.encode_plain("assistant to=commentary")?);
+                                    ids.push(msg_id);
+                                    ids.extend(self.encode_plain(&mg_esc(&msg.content))?);
+                                    ids.push(eom_id);
+                                }
+                                for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                                    let hdr = format!("assistant to={}", mg_esc_header(&tc.name));
+                                    ids.push(start_id);
+                                    ids.extend(self.encode_plain(&hdr)?);
+                                    ids.push(msg_id);
+                                    ids.extend(self.encode_plain(&mg_render_atem(tc))?);
+                                    ids.push(if ti + 1 == msg.tool_calls.len() {
+                                        end_token
+                                    } else {
+                                        eom_id
+                                    });
+                                }
+                            } else if !msg.content.is_empty() || msg.reasoning.is_empty() {
+                                ids.push(start_id);
+                                ids.extend(self.encode_plain("assistant to=user")?);
+                                ids.push(msg_id);
+                                ids.extend(self.encode_plain(&mg_esc(&msg.content))?);
+                                ids.push(eot_id);
+                            }
+                            boundaries.push(ids.len());
                         }
                         _ => {
-                            text.push_str("<|start|>user<|message|>");
-                            text.push_str(&msg.content);
-                            text.push_str("<|eot|>");
+                            ids.push(start_id);
+                            ids.extend(self.encode_plain("user")?);
+                            ids.push(msg_id);
+                            ids.extend(self.encode_plain(&mg_esc(&msg.content))?);
+                            ids.push(eot_id);
+                            boundaries.push(ids.len());
                         }
                     }
                 }
-                text.push_str("<|start|>assistant");
-                ids.push(bos_id);
-                ids.extend(self.encode_plain(&text)?);
+                ids.push(start_id);
+                ids.extend(self.encode_plain("assistant")?);
                 initial_think_close = None;
             }
             TemplateKind::Raw => {
@@ -1241,6 +1356,133 @@ impl ChatTokenizer {
         };
         Ok((ids, initial_think_close, boundaries, multimodal))
     }
+}
+
+fn mg_esc(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn mg_esc_header(value: &str) -> String {
+    mg_esc(value).replace('\r', " ").replace('\n', " ")
+}
+
+fn mg_esc_attr(value: &str) -> String {
+    mg_esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn mg_unescape_attr(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn mg_replace_reasoning_effort(s: &str) -> String {
+    s.replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH")
+}
+
+fn mg_render_atem(tc: &ToolCall) -> String {
+    let mut out = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        mg_esc_attr(&tc.name)
+    );
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+        for (k, v) in map {
+            out.push_str(&format!("<atem:parameter name=\"{}\">", mg_esc_attr(&k)));
+            match v {
+                Value::Bool(true) => out.push_str("true"),
+                Value::Bool(false) => out.push_str("false"),
+                Value::Null => out.push_str("null"),
+                Value::String(s) => out.push_str(&mg_esc(&s)),
+                Value::Number(n) => out.push_str(&n.to_string()),
+                Value::Array(_) | Value::Object(_) => out.push_str(&mg_esc(&v.to_string())),
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+fn mg_render_tool_defs(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n\
+<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n\
+</atem:invoke>\n</atem:function_calls>\n\n\
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+Here are the functions available in JSONSchema format:\n\
+// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas",
+    );
+    for tool in tools {
+        let p_json = match &tool.parameters {
+            Value::Object(m) if m.is_empty() => {
+                "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
+            }
+            Value::Object(m) if !m.contains_key("additionalProperties") => {
+                let mut cloned = m.clone();
+                cloned.insert("additionalProperties".into(), Value::Bool(false));
+                Value::Object(cloned).to_string()
+            }
+            other => other.to_string(),
+        };
+        let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".into());
+        let desc_json = serde_json::to_string(&tool.description).unwrap_or_else(|_| "\"\"".into());
+        out.push_str(&format!(
+            "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+            mg_esc(&name_json),
+            mg_esc(&desc_json),
+            mg_esc(&p_json)
+        ));
+    }
+    out.push_str(
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n\n\
+to=example_function_name_1\n\n\
+<atem:function_calls>\n<atem:invoke name=\"example_function_name_1\">\n\
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+</atem:invoke>\n</atem:function_calls>\n\n\
+to=example_function_name_2\n\n\
+<atem:function_calls>\n<atem:invoke name=\"example_function_name_2\">\n\
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n\
+<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n\
+</atem:invoke>\n</atem:function_calls>\n\n\
+Tool Use Constraints:\n\
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+    );
+    out
+}
+
+fn mg_render_valid_recipients(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    let mut recipients = vec!["\"self\"".to_owned(), "\"commentary\"".to_owned()];
+    if let Some(first) = tools.first() {
+        recipients.push(format!("\"[func_name] (e.g., {})\"", mg_esc_header(&first.name)));
+        out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push("\"user\"".to_owned());
+    out.push_str(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n",
+    );
+    out.push_str(&format!("# Valid recipients: {}.", recipients.join(", ")));
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -1578,18 +1820,22 @@ struct StreamParser {
     matched_stop: Option<String>,
     mode: ParseMode,
     think_close: &'static str,
+    header_buf: String,
     tool_buf: String,
     tool_string_params: HashMap<String, HashSet<String>>,
     parse_tags: bool,
+    muse_mode: bool,
     call_seq: u64,
     req_tag: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParseMode {
+    MuseHeader,
     Thinking,
     Text,
     XmlToolCall,
+    AtemToolCall,
     MistralToolCall,
     InklingToolCall,
 }
@@ -1617,12 +1863,22 @@ impl StreamParser {
                 ParseMode::Text
             },
             think_close: initial_think_close.unwrap_or("</think>"),
+            header_buf: String::new(),
             tool_buf: String::new(),
             tool_string_params: HashMap::new(),
             parse_tags,
+            muse_mode: false,
             call_seq: 0,
             req_tag,
         }
+    }
+
+    fn with_muse_mode(mut self, enabled: bool) -> Self {
+        self.muse_mode = enabled;
+        if enabled && self.parse_tags {
+            self.mode = ParseMode::MuseHeader;
+        }
+        self
     }
 
     fn set_tools(&mut self, tools: &[ToolSpec]) {
@@ -1740,12 +1996,116 @@ impl StreamParser {
         }
         let mut owned = text.to_owned();
         let mut cursor = 0usize;
-        while cursor < owned.len() || (eof && !self.tool_buf.is_empty()) {
+        while cursor < owned.len()
+            || (eof && (!self.tool_buf.is_empty() || !self.header_buf.is_empty()))
+        {
             let s = &owned[cursor..];
             match self.mode {
+                ParseMode::MuseHeader => {
+                    self.header_buf.push_str(s);
+                    if let Some(pos) = self.header_buf.find("<|message|>") {
+                        let raw_hdr = self.header_buf[..pos].to_owned();
+                        let remainder = self.header_buf[pos + "<|message|>".len()..].to_owned();
+                        self.header_buf.clear();
+                        let recipient = raw_hdr
+                            .find("to=")
+                            .map(|i| {
+                                raw_hdr[i + 3..]
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("")
+                            })
+                            .unwrap_or("");
+                        if recipient == "self" {
+                            self.think_close = "<|eom|>";
+                            self.mode = ParseMode::Thinking;
+                        } else {
+                            self.mode = ParseMode::Text;
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                        continue;
+                    }
+                    // Strip stray turn delimiters before a header arrives.
+                    if let Some(pos) = self
+                        .header_buf
+                        .find("<|eot|>")
+                        .map(|p| (p, "<|eot|>".len()))
+                        .or_else(|| self.header_buf.find("<|eom|>").map(|p| (p, "<|eom|>".len())))
+                    {
+                        self.header_buf.drain(..pos.0 + pos.1);
+                        owned.clear();
+                        cursor = 0;
+                        continue;
+                    }
+                    let trimmed = self.header_buf.trim_start();
+                    if trimmed.is_empty() && !eof {
+                        break;
+                    }
+                    let looks_like_header = trimmed.starts_with("to=")
+                        || ("to=".starts_with(trimmed) && !trimmed.is_empty())
+                        || trimmed.starts_with("<|start|>")
+                        || trimmed.starts_with("assistant")
+                        || ("<|start|>assistant".starts_with(trimmed) && !trimmed.is_empty())
+                        || ("<|eom|>".starts_with(trimmed) && !trimmed.is_empty())
+                        || ("<|eot|>".starts_with(trimmed) && !trimmed.is_empty())
+                        || ("<|message|>".starts_with(trimmed) && !trimmed.is_empty());
+                    if !looks_like_header && (eof || trimmed.len() >= 12 || trimmed.contains('\n')) {
+                        let raw = std::mem::take(&mut self.header_buf);
+                        self.mode = ParseMode::Text;
+                        owned = raw;
+                        cursor = 0;
+                        continue;
+                    }
+                    if self.header_buf.len() > 128 || eof {
+                        let raw = std::mem::take(&mut self.header_buf);
+                        self.mode = ParseMode::Text;
+                        if !raw.is_empty() && !looks_like_header {
+                            out.push(OutputChunk::Text(raw));
+                        }
+                        break;
+                    }
+                    break;
+                }
                 ParseMode::Thinking => {
                     let close = self.think_close;
-                    if let Some(pos) = s.find(close) {
+                    if self.muse_mode && close == "<|eom|>" {
+                        let markers = ["<|eom|>", "<|eot|>", "<|start|>assistant"];
+                        let mut found: Option<(usize, usize)> = None;
+                        for m in markers {
+                            if let Some(p) = s.find(m) {
+                                if found.is_none_or(|(best, _)| p < best) {
+                                    found = Some((p, m.len()));
+                                }
+                            }
+                        }
+                        if let Some((pos, len)) = found {
+                            if pos > 0 {
+                                out.push(OutputChunk::Thinking(s[..pos].to_owned()));
+                            }
+                            cursor += pos + len;
+                            self.header_buf.clear();
+                            self.mode = ParseMode::MuseHeader;
+                        } else {
+                            let hold = if eof {
+                                0
+                            } else {
+                                markers
+                                    .iter()
+                                    .map(|m| suffix_prefix_overlap(s, m))
+                                    .max()
+                                    .unwrap_or(0)
+                            };
+                            let emit = s.len() - hold;
+                            if emit > 0 {
+                                out.push(OutputChunk::Thinking(s[..emit].to_owned()));
+                            }
+                            if hold > 0 {
+                                self.pending_text.insert_str(0, &s[emit..]);
+                            }
+                            break;
+                        }
+                    } else if let Some(pos) = s.find(close) {
                         if pos > 0 {
                             out.push(OutputChunk::Thinking(s[..pos].to_owned()));
                         }
@@ -1772,8 +2132,10 @@ impl StreamParser {
                     enum OpenTag {
                         Think(&'static str, usize),
                         XmlTool(usize),
+                        AtemTool(usize),
                         MistralTool(usize),
                         InklingTool(usize),
+                        MuseHeader(usize),
                         Skip(usize),
                     }
                     let mut earliest: Option<(usize, OpenTag)> = None;
@@ -1781,6 +2143,27 @@ impl StreamParser {
                         if let Some(p) = s.find(open) {
                             if earliest.is_none_or(|(best, _)| p < best) {
                                 earliest = Some((p, OpenTag::Think(close, open.len())));
+                            }
+                        }
+                    }
+                    if self.muse_mode {
+                        for marker in ["<|eom|>", "<|start|>assistant"] {
+                            if let Some(p) = s.find(marker) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::MuseHeader(marker.len())));
+                                }
+                            }
+                        }
+                        for marker in ["<|eot|>", "<atem:function_calls>\r\n", "<atem:function_calls>\n", "<atem:function_calls>", "\r\n</atem:function_calls>", "\n</atem:function_calls>", "</atem:function_calls>"] {
+                            if let Some(p) = s.find(marker) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::Skip(marker.len())));
+                                }
+                            }
+                        }
+                        if let Some(p) = s.find("<atem:invoke") {
+                            if earliest.is_none_or(|(best, _)| p < best) {
+                                earliest = Some((p, OpenTag::AtemTool("<atem:invoke".len())));
                             }
                         }
                     }
@@ -1814,6 +2197,14 @@ impl StreamParser {
                             self.think_close = close;
                             self.mode = ParseMode::Thinking;
                         }
+                        Some((p, OpenTag::MuseHeader(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.header_buf.clear();
+                            self.mode = ParseMode::MuseHeader;
+                        }
                         Some((p, OpenTag::Skip(len))) => {
                             if p > 0 {
                                 out.push(OutputChunk::Text(s[..p].to_owned()));
@@ -1827,6 +2218,14 @@ impl StreamParser {
                             cursor += p + len;
                             self.tool_buf.clear();
                             self.mode = ParseMode::XmlToolCall;
+                        }
+                        Some((p, OpenTag::AtemTool(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::AtemToolCall;
                         }
                         Some((p, OpenTag::MistralTool(len))) => {
                             if p > 0 {
@@ -1859,7 +2258,7 @@ impl StreamParser {
                             let hold = if eof {
                                 0
                             } else {
-                                REASONING_TAGS
+                                let base = REASONING_TAGS
                                     .iter()
                                     .map(|&(open, _)| suffix_prefix_overlap(s, open))
                                     .chain([
@@ -1869,7 +2268,27 @@ impl StreamParser {
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
                                     ])
                                     .max()
+                                    .unwrap_or(0);
+                                if self.muse_mode {
+                                    [
+                                        "<|eom|>",
+                                        "<|eot|>",
+                                        "<|start|>assistant",
+                                        "<atem:function_calls>\r\n",
+                                        "<atem:function_calls>\n",
+                                        "\r\n</atem:function_calls>",
+                                        "\n</atem:function_calls>",
+                                        "</atem:function_calls>",
+                                        "<atem:invoke",
+                                    ]
+                                    .iter()
+                                    .map(|m| suffix_prefix_overlap(s, m))
+                                    .max()
                                     .unwrap_or(0)
+                                    .max(base)
+                                } else {
+                                    base
+                                }
                             };
                             let emit = s.len() - hold;
                             if emit > 0 {
@@ -1880,6 +2299,69 @@ impl StreamParser {
                             }
                             break;
                         }
+                    }
+                }
+                ParseMode::AtemToolCall => {
+                    self.tool_buf.push_str(s);
+                    let close_tag = "</atem:invoke>";
+                    let (body, remainder) = if let Some(pos) = self.tool_buf.find(close_tag) {
+                        (
+                            self.tool_buf[..pos].to_owned(),
+                            Some(self.tool_buf[pos + close_tag.len()..].to_owned()),
+                        )
+                    } else if eof && !self.tool_buf.is_empty() {
+                        (std::mem::take(&mut self.tool_buf), None)
+                    } else {
+                        break;
+                    };
+                    self.tool_buf.clear();
+                    self.mode = ParseMode::Text;
+                    if let Some(gt) = body.find('>') {
+                        let open_attrs = &body[..gt];
+                        let inner = &body[gt + 1..];
+                        if let Some(name) = extract_xml_name_attr(open_attrs) {
+                            let str_keys = self.tool_string_params.get(&name);
+                            let mut args = Map::new();
+                            let mut pre = inner;
+                            while let Some(pstart) = pre.find("<atem:parameter") {
+                                pre = &pre[pstart + "<atem:parameter".len()..];
+                                let Some(pgt) = pre.find('>') else { break };
+                                let pattrs = &pre[..pgt];
+                                pre = &pre[pgt + 1..];
+                                let pend = pre.find("</atem:parameter>").unwrap_or(pre.len());
+                                let raw_val = &pre[..pend];
+                                if let Some(key) = extract_xml_name_attr(pattrs) {
+                                    let force_string = str_keys.is_some_and(|ks| ks.contains(&key));
+                                    let val = if force_string {
+                                        Value::String(raw_val.to_owned())
+                                    } else {
+                                        serde_json::from_str::<Value>(raw_val.trim())
+                                            .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+                                    };
+                                    args.insert(key, val);
+                                }
+                                pre = if pend + "</atem:parameter>".len() <= pre.len() {
+                                    &pre[pend + "</atem:parameter>".len()..]
+                                } else {
+                                    ""
+                                };
+                            }
+                            out.push(OutputChunk::ToolCall(ToolCall {
+                                id: self.next_call_id(),
+                                name,
+                                arguments_json: Value::Object(args).to_string(),
+                            }));
+                        } else if !body.is_empty() {
+                            out.push(OutputChunk::Text(format!("<atem:invoke{body}")));
+                        }
+                    } else if !body.is_empty() {
+                        out.push(OutputChunk::Text(format!("<atem:invoke{body}")));
+                    }
+                    if let Some(rem) = remainder {
+                        owned = rem;
+                        cursor = 0;
+                    } else {
+                        break;
                     }
                 }
                 ParseMode::XmlToolCall => {
@@ -2075,6 +2557,21 @@ impl StreamParser {
             }
         }
     }
+}
+
+fn extract_xml_name_attr(attrs: &str) -> Option<String> {
+    let idx = attrs.find("name=")?;
+    let rest = &attrs[idx + 5..];
+    let (quote, after_q) = if let Some(s) = rest.strip_prefix('"') {
+        ('"', s)
+    } else if let Some(s) = rest.strip_prefix('\'') {
+        ('\'', s)
+    } else {
+        return None;
+    };
+    let end = after_q.find(quote)?;
+    let name = mg_unescape_attr(&after_q[..end]);
+    (!name.is_empty()).then_some(name)
 }
 
 /// Largest suffix of `haystack` (in bytes, on a UTF-8 char boundary) that is a strict prefix of `needle`.
@@ -4458,12 +4955,13 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
+    let prompt_tokens = prompt_ids.len();
     let max_tokens = val
         .get("max_completion_tokens")
         .or_else(|| val.get("max_tokens"))
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(2048);
+        .unwrap_or_else(|| 16_384.min(state.max_model_len.saturating_sub(prompt_tokens).max(1)));
     let stop_seqs = parse_stop_strings(val.get("stop"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = val
@@ -4474,7 +4972,6 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
 
     let seq_num = state.next_id();
     let req_id = format!("chatcmpl-{seq_num}");
-    let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
         req_id.clone(),
@@ -4497,7 +4994,8 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true)
+        .with_muse_mode(state.tokenizer.kind == TemplateKind::MuseGlimmer);
     parser.set_tools(&tools);
     let created = unix_now();
 
@@ -5043,18 +5541,18 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
+    let prompt_tokens = prompt_ids.len();
     let max_tokens = val
         .get("max_output_tokens")
         .or_else(|| val.get("max_tokens"))
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(4096);
+        .unwrap_or_else(|| 16_384.min(state.max_model_len.saturating_sub(prompt_tokens).max(1)));
     let stop_seqs = parse_stop_strings(val.get("stop"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let seq_num = state.next_id();
     let resp_id = format!("resp_{seq_num:012}");
-    let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
         resp_id.clone(),
@@ -5077,7 +5575,8 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true)
+        .with_muse_mode(state.tokenizer.kind == TemplateKind::MuseGlimmer);
     parser.set_tools(&tools);
     let created = unix_now();
 
@@ -5386,7 +5885,11 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         let usage = responses_usage_json(prompt_tokens, cached_tokens, output_tokens);
         let _ = send_ev(
             stream,
-            "response.completed",
+            if status == "incomplete" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            },
             json!({"response": base_resp(status, Value::Array(output_items), Some(usage))}),
         );
         state.finish_request(
@@ -6294,7 +6797,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true)
+        .with_muse_mode(state.tokenizer.kind == TemplateKind::MuseGlimmer);
     parser.set_tools(&tools);
 
     if do_stream {
@@ -7164,6 +7668,188 @@ mod tests {
         assert_eq!(text.trim(), "answer");
         assert!(!text.contains("<|"), "leaked special token in text: {text:?}");
         assert!(!thinking.contains("<|"), "leaked special token in thinking: {thinking:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_glimmer_template_and_stream_parser_handle_recipients_and_atem_tools() {
+        let tok_json = json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<|begin_of_text|>": 200000,
+                    "<|end_of_text|>": 200001,
+                    "<|eom|>": 200007,
+                    "<|eot|>": 200008,
+                    "<|start|>": 200022,
+                    "<|message|>": 200023,
+                    "a": 1,
+                    "b": 2
+                },
+                "unk_token": "a"
+            },
+            "added_tokens": [
+                {"id": 200000, "content": "<|begin_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200001, "content": "<|end_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200007, "content": "<|eom|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200008, "content": "<|eot|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200022, "content": "<|start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200023, "content": "<|message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ]
+        });
+        let dir = std::env::temp_dir().join(format!("inferrax-mg-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+        let ct = ChatTokenizer::load(&dir, "muse_glimmer", vec![200001, 200008]).unwrap();
+        assert_eq!(ct.kind, TemplateKind::MuseGlimmer);
+        assert!(ct.is_eos(200001), "<|end_of_text|> must stop generation");
+        assert!(ct.is_eos(200008), "<|eot|> must stop generation");
+        assert!(!ct.is_eos(200007), "<|eom|> must NOT stop generation mid-turn");
+
+        let tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }),
+        }];
+        let defs = mg_render_tool_defs(&tools);
+        assert!(defs.contains("<atem:function_calls>"));
+        assert!(defs.contains("\"additionalProperties\":false"));
+        assert!(defs.contains("to=example_function_name_1"));
+        assert!(!defs.contains("example_tool_name_1."));
+        let recips = mg_render_valid_recipients(&tools);
+        assert!(recips.contains("\"[func_name] (e.g., read_file)\""));
+        assert!(recips.contains("\"tool\" or \"[tool name]\""));
+
+        assert_eq!(mg_esc("a<|b<image><video>"), "a< |b< image>< video>");
+        assert_eq!(mg_esc_header("line1\nline2\r"), "line1 line2 ");
+        assert_eq!(mg_esc_attr("a&\"'<>"), "a&amp;&quot;&#39;&lt;&gt;");
+        assert_eq!(
+            mg_replace_reasoning_effort("Reasoning effort: high"),
+            "Reasoning strength: high"
+        );
+
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Reasoning effort matters.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "check".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Reading now.".into(),
+                reasoning: "Plan step".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments_json: r#"{"path":"foo.rs","limit":10}"#.into(),
+                }],
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "fn main() {}".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let (ids, think_close, bounds) = ct
+            .render_chat(&msgs, &tools, "high", &RenderOptions::default())
+            .unwrap();
+        assert_eq!(think_close, None);
+        assert_eq!(ids[0], 200000, "must begin with <|begin_of_text|>");
+        assert_eq!(ids[1], 200022, "must emit <|start|> for system");
+        assert!(ids.contains(&200023), "must emit <|message|> token ID");
+        assert!(ids.contains(&200007), "must emit <|eom|> token ID");
+        assert!(ids.contains(&200008), "must emit <|eot|> token ID");
+        assert_eq!(
+            &ids[ids.len() - 1..],
+            &ct.encode_plain("assistant").unwrap()[..],
+            "must end with <|start|>assistant"
+        );
+        assert_eq!(bounds.len(), 4, "must record checkpoint boundary per message");
+
+        // Test StreamParser split across arbitrary boundaries with self reasoning, commentary,
+        // an ATEM tool call (preserving string whitespace), and final user text.
+        let mut parser = StreamParser::new("mg1".into(), Vec::new(), None, true).with_muse_mode(true);
+        parser.set_tools(&tools);
+        let pieces = [
+            " to=se",
+            "lf<|mes",
+            "sage|>think ",
+            "deeply<|e",
+            "om|><|start|>assistant to=commentary<|message|>Working...<|eo",
+            "m|><|start|>assistant to=read_file<|message|><atem:funct",
+            "ion_calls>\n<atem:inv",
+            "oke name=\"read_file\">\n<atem:param",
+            "eter name=\"path\">  src/lib.rs  </atem:parameter>\n",
+            "<atem:parameter name=\"limit\">42</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eo",
+            "m|><|start|>assistant to=user<|message|>Done!<|eot|>",
+        ];
+        let mut chunks = Vec::new();
+        for p in pieces {
+            parser.pending_text.push_str(p);
+            parser.drain(false, &mut chunks);
+        }
+        parser.drain(true, &mut chunks);
+
+        let thinking: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Thinking(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let calls: Vec<&ToolCall> = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(thinking, "think deeply");
+        assert_eq!(text, "Working...Done!");
+        assert!(!text.contains("<|"), "leaked control token in text: {text:?}");
+        assert!(!thinking.contains("<|"), "leaked control token in thinking: {thinking:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        let parsed_args: Value = serde_json::from_str(&calls[0].arguments_json).unwrap();
+        assert_eq!(parsed_args["path"], "  src/lib.rs  ");
+        assert_eq!(parsed_args["limit"], 42);
+
+        // Also test fallback closer (<|start|>assistant directly after self reasoning)
+        let mut p2 = StreamParser::new("mg2".into(), Vec::new(), None, true).with_muse_mode(true);
+        let mut c2 = Vec::new();
+        p2.pending_text
+            .push_str(" to=self<|message|>reason<|start|>assistant to=user<|message|>hi<|eot|>");
+        p2.drain(true, &mut c2);
+        assert_eq!(c2[0], OutputChunk::Thinking("reason".into()));
+        assert_eq!(c2[1], OutputChunk::Text("hi".into()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

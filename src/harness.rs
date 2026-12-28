@@ -1,7 +1,7 @@
 //! Pluggable agent harness launcher & protocol adapter layer for `inferrax`.
 //!
 //! Follows the `ollama launch` integration model: each harness encapsulates how to wire an
-//! external agent CLI (such as `xerxes`, `hermes`, `claude`, `codex`, or `opencode`) to a live
+//! external agent CLI (such as `xerxes`, `hermes`, `claude`, `codex`, `opencode`, or `pi`) to a live
 //! local `inferrax` server — writing or merging its native provider config, injecting its
 //! expected environment variables, checking installation with actionable install hints, and
 //! spawning the harness attached to the user's terminal while `inferrax` serves in the background.
@@ -970,6 +970,169 @@ impl Harness for OpenCodeHarness {
     }
 }
 
+/// Launcher harness for **Pi** (`pi`, `@mariozechner/pi-coding-agent`).
+///
+/// Merges an `"inferrax"` OpenAI-completions provider entry into
+/// `$PI_CODING_AGENT_DIR/models.json` (default `~/.pi/agent/models.json`) while preserving
+/// existing providers (e.g. `lmstudio`) and spawns `pi --provider inferrax --model <model>`.
+#[derive(Clone, Debug, Default)]
+pub struct PiHarness;
+
+impl PiHarness {
+    pub fn config_dir(ctx: &HarnessLaunchContext) -> PathBuf {
+        if let Some(root) = &ctx.config_home_override {
+            root.clone()
+        } else if let Ok(dir) = env::var("PI_CODING_AGENT_DIR") {
+            let t = dir.trim();
+            if !t.is_empty() {
+                expand_tilde_path(t)
+            } else {
+                user_home_dir().join(".pi").join("agent")
+            }
+        } else {
+            user_home_dir().join(".pi").join("agent")
+        }
+    }
+
+    pub fn config_path(ctx: &HarnessLaunchContext) -> PathBuf {
+        Self::config_dir(ctx).join("models.json")
+    }
+}
+
+impl Harness for PiHarness {
+    fn name(&self) -> &'static str {
+        "pi"
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["pi-coding-agent", "pi-agent"]
+    }
+
+    fn description(&self) -> &'static str {
+        "Configure ~/.pi/agent/models.json and launch Pi coding agent against inferrax"
+    }
+
+    fn is_launcher(&self) -> bool {
+        true
+    }
+
+    fn binary_name(&self) -> Option<&'static str> {
+        Some("pi")
+    }
+
+    fn install_hint(&self) -> Option<&'static str> {
+        Some("npm install -g @mariozechner/pi-coding-agent")
+    }
+
+    fn min_recommended_context(&self) -> usize {
+        32_768
+    }
+
+    fn configure(&self, ctx: &HarnessLaunchContext) -> Result<Option<PathBuf>, String> {
+        let path = Self::config_path(ctx);
+        let mut doc: Value = if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("reading existing {}: {e}", path.display()))?;
+            if raw.trim().is_empty() {
+                json!({})
+            } else {
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    format!(
+                        "refusing to overwrite invalid JSON in {}: {e} (fix or back up the file first)",
+                        path.display()
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(format!(
+                        "refusing to overwrite {}: expected top-level JSON object",
+                        path.display()
+                    ));
+                }
+                parsed
+            }
+        } else {
+            json!({})
+        };
+
+        let obj = doc.as_object_mut().ok_or("invalid pi models.json")?;
+        if !obj.get("providers").is_some_and(Value::is_object) {
+            obj.insert("providers".into(), Value::Object(Map::new()));
+        }
+        let max_output = 16_384.min(ctx.max_model_len.max(1));
+        obj.get_mut("providers")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(
+                "inferrax".into(),
+                json!({
+                    "baseUrl": ctx.base_url_v1(),
+                    "api": "openai-completions",
+                    "apiKey": "inferrax",
+                    "compat": {
+                        "supportsDeveloperRole": false,
+                        "supportsReasoningEffort": true,
+                        "supportsUsageInStreaming": true,
+                        "maxTokensField": "max_tokens",
+                        "supportsStrictMode": false,
+                    },
+                    "models": [
+                        {
+                            "id": ctx.model_name,
+                            "name": ctx.model_name,
+                            "reasoning": true,
+                            "input": ["text"],
+                            "contextWindow": ctx.max_model_len,
+                            "maxTokens": max_output,
+                            "cost": {
+                                "input": 0,
+                                "output": 0,
+                                "cacheRead": 0,
+                                "cacheWrite": 0,
+                            },
+                        }
+                    ],
+                }),
+            );
+
+        let serialized = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("serializing {}: {e}", path.display()))?
+        );
+        atomic_write_private(&path, serialized.as_bytes())?;
+        Ok(Some(path))
+    }
+
+    fn build_launch_plan(&self, ctx: &HarnessLaunchContext) -> Result<HarnessLaunchPlan, String> {
+        let cfg_path = Self::config_path(ctx);
+        let mut args = vec![
+            "--provider".into(),
+            "inferrax".into(),
+            "--model".into(),
+            ctx.model_name.clone(),
+        ];
+        args.extend(ctx.passthrough_args.iter().cloned());
+        let mut env_set = Vec::new();
+        if let Some(dir) = &ctx.config_home_override {
+            env_set.push(("PI_CODING_AGENT_DIR".into(), dir.display().to_string()));
+        }
+        Ok(HarnessLaunchPlan {
+            program: "pi".into(),
+            args,
+            env_set,
+            env_remove: Vec::new(),
+            config_path: Some(cfg_path),
+            install_hint: self.install_hint().map(ToOwned::to_owned),
+        })
+    }
+
+    fn connection_hint(&self, addr: &str, model_name: &str) -> Option<String> {
+        Some(format!(
+            "pi --provider inferrax --model {model_name} (configured provider 'inferrax' → http://{addr}/v1)"
+        ))
+    }
+}
+
 // ============================================================================
 // Pluggable Registry & Process Spawner
 // ============================================================================
@@ -991,6 +1154,7 @@ impl Default for HarnessRegistry {
         reg.register(Arc::new(ClaudeHarness));
         reg.register(Arc::new(CodexHarness));
         reg.register(Arc::new(OpenCodeHarness));
+        reg.register(Arc::new(PiHarness));
         reg
     }
 }

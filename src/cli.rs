@@ -468,14 +468,14 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
 pub fn parse_launch_args(raw: &[String]) -> Result<ServeArgs, String> {
     if raw.is_empty() || raw[0].starts_with('-') {
         return Err(
-            "Usage: inferrax launch <xerxes|hermes|claude|codex|opencode> --model <PATH|ORG/REPO> [options] [-- <harness args...>]"
+            "Usage: inferrax launch <xerxes|hermes|claude|codex|opencode|pi> --model <PATH|ORG/REPO> [options] [-- <harness args...>]"
                 .into(),
         );
     }
     let h = resolve_harness(&raw[0])?;
     if !h.is_launcher() {
         return Err(format!(
-            "harness '{}' is a server-only mode; launchable harnesses are: xerxes, hermes, claude, codex, opencode",
+            "harness '{}' is a server-only mode; launchable harnesses are: xerxes, hermes, claude, codex, opencode, pi",
             h.name()
         ));
     }
