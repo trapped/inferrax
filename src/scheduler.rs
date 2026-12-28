@@ -201,8 +201,8 @@ impl<'a> Scheduler<'a> {
     /// model remains authoritative for every emitted token.
     pub fn with_dflash2(checkpoint: &'a Checkpoint, draft: &'a DFlash2, max_sequences: usize,
                         token_budget: usize, max_drafts: usize) -> Result<Self, String> {
-        if max_drafts == 0 || max_drafts >= Qwen4::BATCH_ROWS {
-            return Err(format!("DFlash2 max_drafts must be between 1 and {}", Qwen4::BATCH_ROWS - 1));
+        if max_drafts == 0 || max_drafts >= crate::linear::attention::MAX_SINGLE_SPAN {
+            return Err(format!("DFlash2 max_drafts must be between 1 and {}", crate::linear::attention::MAX_SINGLE_SPAN - 1));
         }
         Self::build(checkpoint, Some(draft), max_sequences, token_budget, max_drafts, None, 0)
     }
@@ -210,8 +210,8 @@ impl<'a> Scheduler<'a> {
     /// Build a scheduler with explicit concurrency, token budget, optional
     /// `max_model_len` override, optional DFlash2 draft model, and prefix cache capacity.
     pub fn with_options(checkpoint: &'a Checkpoint, dflash: Option<&'a DFlash2>, opts: SchedulerOptions) -> Result<Self, String> {
-        if dflash.is_some() && (opts.lookahead == 0 || opts.lookahead >= Qwen4::BATCH_ROWS) {
-            return Err(format!("DFlash2 max_drafts must be between 1 and {}", Qwen4::BATCH_ROWS - 1));
+        if dflash.is_some() && (opts.lookahead == 0 || opts.lookahead >= crate::linear::attention::MAX_SINGLE_SPAN) {
+            return Err(format!("DFlash2 max_drafts must be between 1 and {}", crate::linear::attention::MAX_SINGLE_SPAN - 1));
         }
         Self::build(
             checkpoint,
@@ -236,7 +236,7 @@ impl<'a> Scheduler<'a> {
         // Validate architecture/configuration now; allocate individual state only
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
-        if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
+        if lookahead >= crate::linear::attention::MAX_SINGLE_SPAN || (lookahead != 0 && !decoder.can_verify()) {
             return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
@@ -838,12 +838,16 @@ impl<'a> Scheduler<'a> {
             .sequences
             .values()
             .any(|s| s.decoder.as_ref().is_some_and(Decoder::is_muse_glimmer));
-        let group_size = if is_mg {
+        let is_qwen4 = self
+            .sequences
+            .values()
+            .any(|s| s.decoder.as_ref().is_some_and(Decoder::is_qwen4));
+        let group_size = if is_mg || is_qwen4 {
             64
         } else {
             (4_194_304 / self.vocab as usize).clamp(1, 8)
         };
-        let verify_cap = if is_mg { 64 } else { Qwen4::BATCH_ROWS };
+        let verify_cap = if is_mg || is_qwen4 { 64 } else { Qwen4::BATCH_ROWS };
         let mut first = 0;
         while first < plan.len() {
             // Keep verification windows intact. Unlike a prompt chunk, every

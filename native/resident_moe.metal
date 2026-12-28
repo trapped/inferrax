@@ -14,6 +14,15 @@ inline void resident_error(device atomic_uint *status, uint code) {
     atomic_fetch_or_explicit(status, code, memory_order_relaxed);
 }
 
+inline void resident_error_tok(device atomic_uint *err_bits, uint tok) {
+    atomic_fetch_or_explicit(&err_bits[tok >> 5], 1u << (tok & 31u), memory_order_relaxed);
+}
+
+inline void resident_router_error(device atomic_uint *status, uint tok) {
+    atomic_fetch_or_explicit(status, 2u, memory_order_relaxed);
+    atomic_fetch_or_explicit(&status[1u + (tok >> 5)], 1u << (tok & 31u), memory_order_relaxed);
+}
+
 // Core 1-SIMD (32-thread) top-k router selection for experts == 256, k <= 8.
 // Optionally computes the 1-row 4-bit shared expert gate inline (eliminating
 // 40 tiny 1-SIMD router dispatches per pass) while writing the exact raw logit
@@ -80,7 +89,7 @@ inline void resident_select_256_simd(constant ResidentMoE &s,
         local_max = max(local_max, lv);
     }
     if (simd_any(bad)) {
-        if (lane == 0) resident_error(status, 2u << token);
+        if (lane == 0) resident_router_error(status, token);
         return;
     }
     if (lane < 4) {
@@ -133,7 +142,7 @@ inline void resident_select_256_simd(constant ResidentMoE &s,
     float p = (lane >= 1 && lane <= s.k) ? (my_e / denom) : 0.0f;
     float mass = simd_sum(p);
     if (!isfinite(mass) || mass <= 0.0f) {
-        if (lane == 0) resident_error(status, 2u << token);
+        if (lane == 0) resident_router_error(status, token);
         return;
     }
     ulong base = ulong(token) * (s.k + 1);
@@ -171,6 +180,11 @@ kernel void resident_select_256(constant ResidentMoE &s [[buffer(0)]],
 // Single-threadgroup fused router selection + expert matching for 2..=16 tokens
 // (experts == 256, k <= 8). Eliminates the separate resident_match launch and
 // its full-GPU barrier on every layer during verification and tree batches.
+// Compact indirect worklist layout (16-bit slots, matches[0..2559]):
+//   Header indirect args: matches[0..31]
+//   Bucket 0 (cnt 1..2):  matches[32   + u*2] ([0]=(lead<<8)|cnt, [1]=s0|(s1<<16))
+//   Bucket 1 (cnt 3..4):  matches[560  + u*3] ([0]=(lead<<8)|cnt, [1]=s0|(s1<<16), [2]=s2|(s3<<16))
+//   Bucket 2 (cnt 5..16): matches[1152 + u*9] ([0]=(lead<<8)|cnt, [1..8]=16 ushort slots)
 kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
                                       device const float *logits [[buffer(1)]],
                                       device float *shared [[buffer(2)]],
@@ -219,14 +233,10 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
             }
             uint left = total - before;
             uint owned = (before % 4 == 0) ? min(left, 4u) : 0u;
-            matches[tid] = (owned << 8) | after;
+            matches[tid] = (owned << 16) | after;
         }
         return;
     }
-    // O(1) 256-bucket SRAM expert deduplication + 3-bucket indirect worklist:
-    //   Bucket 0 (cnt 1..2)      @ matches[32  + u*3] -> low-register SIMT (100% occupancy!)
-    //   Bucket 1 (cnt 3..4)      @ matches[448 + u*3] -> R=2 SIMT gate+up / R=4 down
-    //   Bucket 2 (cnt >= hi_min) @ matches[608 + u*5] -> Metal 4.1 4KB-SRAM fused NAX (or SIMT)
     bool use_nax_hi = (sg_gate.cfg & 8u) != 0u;
     uint hi_min = (use_nax_hi && ((sg_gate.cfg & 16u) != 0u)) ? 3u : 5u;
     if (tid < slots && !*stop) {
@@ -244,36 +254,32 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
             if (!m) continue;
             uint cnt = popcount(m);
             uint lead = 0u;
-            uint w[4] = {0u, 0u, 0u, 0u};
+            uint w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
             uint idx = 0u;
             while (m) {
                 uint tok = ctz(m);
                 m &= m - 1u;
                 uint sl = uint(tg_slot_map[e * 16u + tok]);
                 if (idx == 0u) lead = sl;
-                w[idx >> 2] |= (sl << ((idx & 3u) * 8u));
+                w[idx >> 1] |= (sl << ((idx & 1u) * 16u));
                 ++idx;
             }
             if (cnt <= 2u) {
                 uint u = atomic_fetch_add_explicit(&tg_u0, 1u, memory_order_relaxed);
-                uint base = 32u + u * 3u;
+                uint base = 32u + u * 2u;
                 matches[base + 0u] = (lead << 8) | cnt;
                 matches[base + 1u] = w[0];
-                matches[base + 2u] = w[1];
             } else if (cnt < hi_min) {
                 uint u = atomic_fetch_add_explicit(&tg_u1, 1u, memory_order_relaxed);
-                uint base = 448u + u * 3u;
+                uint base = 560u + u * 3u;
                 matches[base + 0u] = (lead << 8) | cnt;
                 matches[base + 1u] = w[0];
                 matches[base + 2u] = w[1];
             } else {
                 uint u = atomic_fetch_add_explicit(&tg_u2, 1u, memory_order_relaxed);
-                uint base = 608u + u * 5u;
+                uint base = 1152u + u * 9u;
                 matches[base + 0u] = (lead << 8) | cnt;
-                matches[base + 1u] = w[0];
-                matches[base + 2u] = w[1];
-                matches[base + 3u] = w[2];
-                matches[base + 4u] = w[3];
+                for (uint j = 0u; j < 8u; ++j) matches[base + 1u + j] = w[j];
             }
         }
     }
@@ -286,32 +292,28 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
             uint u1_r = atomic_load_explicit(&tg_u1, memory_order_relaxed);
             uint u2_r = atomic_load_explicit(&tg_u2, memory_order_relaxed);
             uint stride = s.k + 1u;
-            uint sw[4] = {0u, 0u, 0u, 0u};
+            uint sw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
             for (uint t = 0u; t < n_sg; ++t) {
                 uint sl = t * stride;
-                sw[t >> 2] |= (sl << ((t & 3u) * 8u));
+                sw[t >> 1] |= (sl << ((t & 1u) * 16u));
             }
             uint u0_all = u0_r, u1_all = u1_r, u2_all = u2_r;
             if (n_sg <= 2u) {
-                uint sh_base = 32u + u0_r * 3u;
+                uint sh_base = 32u + u0_r * 2u;
                 u0_all = u0_r + 1u;
                 matches[sh_base + 0u] = (0u << 8) | n_sg;
                 matches[sh_base + 1u] = sw[0];
-                matches[sh_base + 2u] = sw[1];
             } else if (n_sg < hi_min) {
-                uint sh_base = 448u + u1_r * 3u;
+                uint sh_base = 560u + u1_r * 3u;
                 u1_all = u1_r + 1u;
                 matches[sh_base + 0u] = (0u << 8) | n_sg;
                 matches[sh_base + 1u] = sw[0];
                 matches[sh_base + 2u] = sw[1];
             } else {
-                uint sh_base = 608u + u2_r * 5u;
+                uint sh_base = 1152u + u2_r * 9u;
                 u2_all = u2_r + 1u;
                 matches[sh_base + 0u] = (0u << 8) | n_sg;
-                matches[sh_base + 1u] = sw[0];
-                matches[sh_base + 2u] = sw[1];
-                matches[sh_base + 3u] = sw[2];
-                matches[sh_base + 4u] = sw[3];
+                for (uint j = 0u; j < 8u; ++j) matches[sh_base + 1u + j] = sw[j];
             }
 
             bool overlap_sh = (sg_gate.cfg & 1u) != 0u;
@@ -337,6 +339,124 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
             matches[24] = 0u;                    matches[25] = 0u;     matches[26] = 0u;
             matches[28] = 0u;                    matches[29] = 0u;     matches[30] = 0u;
         }
+    }
+}
+
+// O(slots) single-threadgroup 256-expert bucketing for count = 17..64 tokens.
+kernel void resident_bucket_256(constant ResidentMoE &s [[buffer(0)]],
+                                device const uint *ids [[buffer(1)]],
+                                device uint *matches [[buffer(2)]],
+                                constant uint &stop [[buffer(3)]],
+                                constant uint &count [[buffer(4)]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[256];
+    threadgroup uint tg_off[257];
+    threadgroup atomic_uint tg_cur[256];
+    threadgroup ushort tg_list[576];
+    threadgroup atomic_uint tg_u0, tg_u1, tg_u2;
+    if (stop) {
+        if (tid < 32u) matches[tid] = 0u;
+        return;
+    }
+    atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    if (tid == 0u) {
+        atomic_store_explicit(&tg_u0, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_u1, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_u2, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint stride = s.k + 1u;
+    uint slots = count * stride;
+    for (uint sl = tid; sl < slots; sl += 256u) {
+        uint e = ids[sl];
+        if (e < 256u) atomic_fetch_add_explicit(&tg_cnt[e], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0u; e < 256u; ++e) {
+            tg_off[e] = acc;
+            atomic_store_explicit(&tg_cur[e], acc, memory_order_relaxed);
+            acc += atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+        }
+        tg_off[256] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint sl = tid; sl < slots; sl += 256u) {
+        uint e = ids[sl];
+        if (e < 256u) {
+            uint pos = atomic_fetch_add_explicit(&tg_cur[e], 1u, memory_order_relaxed);
+            tg_list[pos] = ushort(sl);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint cnt = atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed);
+    uint start = tg_off[tid];
+    for (uint done = 0u; done < cnt; done += 16u) {
+        uint take = min(16u, cnt - done);
+        uint lead = uint(tg_list[start + done]);
+        uint w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        for (uint j = 0u; j < take; ++j) {
+            uint sl = uint(tg_list[start + done + j]);
+            w[j >> 1] |= (sl << ((j & 1u) * 16u));
+        }
+        if (take <= 2u) {
+            uint u = atomic_fetch_add_explicit(&tg_u0, 1u, memory_order_relaxed);
+            uint base = 32u + u * 2u;
+            matches[base + 0u] = (lead << 8) | take;
+            matches[base + 1u] = w[0];
+        } else if (take <= 4u) {
+            uint u = atomic_fetch_add_explicit(&tg_u1, 1u, memory_order_relaxed);
+            uint base = 560u + u * 3u;
+            matches[base + 0u] = (lead << 8) | take;
+            matches[base + 1u] = w[0];
+            matches[base + 2u] = w[1];
+        } else {
+            uint u = atomic_fetch_add_explicit(&tg_u2, 1u, memory_order_relaxed);
+            uint base = 1152u + u * 9u;
+            matches[base + 0u] = (lead << 8) | take;
+            for (uint j = 0u; j < 8u; ++j) matches[base + 1u + j] = w[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint u0 = atomic_load_explicit(&tg_u0, memory_order_relaxed);
+        uint u1 = atomic_load_explicit(&tg_u1, memory_order_relaxed);
+        uint u2 = atomic_load_explicit(&tg_u2, memory_order_relaxed);
+        for (uint done = 0u; done < count; done += 16u) {
+            uint take = min(16u, count - done);
+            uint w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            for (uint j = 0u; j < take; ++j) {
+                uint sl = (done + j) * stride;
+                w[j >> 1] |= (sl << ((j & 1u) * 16u));
+            }
+            if (take <= 2u) {
+                uint base = 32u + (u0++) * 2u;
+                matches[base + 0u] = (0u << 8) | take;
+                matches[base + 1u] = w[0];
+            } else if (take <= 4u) {
+                uint base = 560u + (u1++) * 3u;
+                matches[base + 0u] = (0u << 8) | take;
+                matches[base + 1u] = w[0];
+                matches[base + 2u] = w[1];
+            } else {
+                uint base = 1152u + (u2++) * 9u;
+                matches[base + 0u] = (0u << 8) | take;
+                for (uint j = 0u; j < 8u; ++j) matches[base + 1u + j] = w[j];
+            }
+        }
+        uint gu_lo_x  = s.hidden / 4u;
+        uint gu_mid_x = s.hidden / 8u;
+        uint gu_hi_x  = s.hidden / 4u;
+        uint dn_x     = s.width / 16u;
+        matches[0]  = u0 ? gu_lo_x  : 0u; matches[1]  = u0; matches[2]  = u0 ? 1u : 0u;
+        matches[4]  = u1 ? gu_mid_x : 0u; matches[5]  = u1; matches[6]  = u1 ? 1u : 0u;
+        matches[8]  = u2 ? gu_hi_x  : 0u; matches[9]  = u2; matches[10] = u2 ? 1u : 0u;
+        matches[12] = u0 ? dn_x     : 0u; matches[13] = u0; matches[14] = u0 ? 1u : 0u;
+        matches[16] = u1 ? dn_x     : 0u; matches[17] = u1; matches[18] = u1 ? 1u : 0u;
+        matches[20] = u2 ? dn_x     : 0u; matches[21] = u2; matches[22] = u2 ? 1u : 0u;
+        matches[24] = 0u;                 matches[25] = 0u; matches[26] = 0u;
+        matches[28] = 0u;                 matches[29] = 0u; matches[30] = 0u;
     }
 }
 
@@ -369,7 +489,7 @@ kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
         return;
     }
     if (s.experts > 256 || s.k == 0 || s.k > 8 || s.k > s.experts) {
-        if (tid == 0) resident_error(status, 2u << token);
+        if (tid == 0) resident_router_error(status, token);
         return;
     }
 
@@ -403,7 +523,7 @@ kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
         uint any_bad = (sg_id[0] | sg_id[1] | sg_id[2] | sg_id[3] |
                         sg_id[4] | sg_id[5] | sg_id[6] | sg_id[7]);
         if (any_bad) {
-            if (tid == 0) resident_error(status, 2u << token);
+            if (tid == 0) resident_router_error(status, token);
             return;
         }
         float peak = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
@@ -446,7 +566,7 @@ kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
                     mass += p;
                 }
                 if (!isfinite(mass) || mass <= 0.0f) {
-                    resident_error(status, 2u << token);
+                    resident_router_error(status, token);
                     return;
                 }
                 for (uint rank = 1; rank <= s.k; ++rank) {
@@ -466,7 +586,7 @@ kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
         invalid |= id < s.experts && !isfinite(candidates[i]);
     }
     if (simd_any(invalid)) {
-        if (lane == 0) resident_error(status, 2u << token);
+        if (lane == 0) resident_router_error(status, token);
         return;
     }
 
@@ -522,7 +642,7 @@ kernel void resident_select(constant ResidentMoE &s [[buffer(0)]],
             mass += p;
         }
         if (!isfinite(mass) || mass <= 0) {
-            resident_error(status, 2u << token);
+            resident_router_error(status, token);
             return;
         }
         for (uint rank = 1; rank <= s.k; ++rank) {
@@ -553,7 +673,7 @@ kernel void resident_match(device uint *matches [[buffer(2)]], device const uint
     }
     uint next = simd_min(after), rank = simd_sum(before), left = simd_sum(count) - rank;
     uint owned = (rank % 4 == 0) ? min(left, 4u) : 0u;
-    if (lane == 0) matches[slot] = (owned << 8) | next;
+    if (lane == 0) matches[slot] = (owned << 16) | next;
 }
 
 template <uint N>
@@ -572,7 +692,7 @@ inline void resident_tile(constant ResidentMoE &s, ResidentPlane plane, device c
         seq4_dot_at<4, N>(x, slots, tile, s.hidden, lane, sum);
         if (lane == 0) for (uint i = 0; i < N; ++i) for (uint r = 0; r < 4; ++r) {
             float v = sum[i][r];
-            if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+            if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
             y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
         }
         return;
@@ -587,7 +707,7 @@ inline void resident_tile(constant ResidentMoE &s, ResidentPlane plane, device c
         float up = sum[i][0], gate = sum[i][1];
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-        if (bad) resident_error(invalid, 1u << tokens[i]);
+        if (bad) resident_error_tok(invalid, tokens[i]);
         y[ulong(slots[i]) * s.hidden + row] = bad ? 0.0f : v;
     }
 }
@@ -853,7 +973,7 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
             if (lane == 0) {
                 float v = finish_row(gate, 1.0f) * up;
                 bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-                if (bad) resident_error(invalid, 1u << tokens[i]);
+                if (bad) resident_error_tok(invalid, tokens[i]);
                 float ov = bad ? 0.0f : v;
                 ulong oidx = ulong(slots[i]) * s.hidden + row;
                 y[oidx] = ov;
@@ -870,7 +990,7 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
         float up = sum[i][0], gate = sum[i][1];
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-        if (bad) resident_error(invalid, 1u << tokens[i]);
+        if (bad) resident_error_tok(invalid, tokens[i]);
         float ov = bad ? 0.0f : v;
         ulong oidx = ulong(slots[i]) * s.hidden + row;
         y[oidx] = ov;
@@ -929,7 +1049,7 @@ inline void resident_gate_up_1_s4_ex(constant ResidentMoE &s, ResidentPlane plan
     if (lane == 0) {
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-        if (bad) resident_error(invalid, 1u << token);
+        if (bad) resident_error_tok(invalid, token);
         y[ulong(slot) * s.hidden + row] = bad ? 0.0f : v;
     }
 }
@@ -1012,7 +1132,7 @@ inline void resident_gate_up_4_n(constant ResidentMoE &s, ResidentPlane plane, d
                 float up = sum[0][2 * r], gate = sum[0][2 * r + 1];
                 float v = finish_row(gate, 1.0f) * up;
                 bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-                if (bad) resident_error(invalid, 1u << tokens[0]);
+                if (bad) resident_error_tok(invalid, tokens[0]);
                 y[ulong(slots[0]) * s.hidden + row + r] = bad ? 0.0f : v;
             }
             return;
@@ -1088,7 +1208,7 @@ inline void resident_gate_up_4_n(constant ResidentMoE &s, ResidentPlane plane, d
         float up = sum[i][2 * r], gate = sum[i][2 * r + 1];
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-        if (bad) resident_error(invalid, 1u << tokens[i]);
+        if (bad) resident_error_tok(invalid, tokens[i]);
         y[ulong(slots[i]) * s.hidden + row + r] = bad ? 0.0f : v;
     }
 }
@@ -1169,7 +1289,7 @@ inline void resident_down_n(constant ResidentMoE &s, ResidentPlane plane, device
     }
     if (lane == 0) for (uint i = 0; i < N; ++i) for (uint r = 0; r < 4; ++r) {
         float v = sum[i][r];
-        if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+        if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
         y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
     }
 }
@@ -1221,7 +1341,7 @@ kernel void resident_paired_gate_up_4(constant ResidentMoE &s [[buffer(0)]],
                                       uint lane [[thread_index_in_simdgroup]]) {
     if (stop) return;
     if (skip_shared && (pos.y % (s.k + 1u) == 0u)) return;
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     uint row = pos.x / 32;
     ResidentPlane plane = selected[pos.y];
@@ -1232,11 +1352,11 @@ kernel void resident_paired_gate_up_4(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_gate_up_4_n<2>(s, plane, x, y, invalid, slots, row, lane);
     } else if (count == 3) {
-        uint s2 = matches[cur] & 255;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_gate_up_4_n<3>(s, plane, x, y, invalid, slots, row, lane);
     } else {
-        uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_gate_up_4_n<4>(s, plane, x, y, invalid, slots, row, lane);
     }
@@ -1255,7 +1375,7 @@ kernel void resident_paired_gate_up(constant ResidentMoE &s [[buffer(0)]],
     bool skip_shared = (mode & 1u) != 0u;
     uint row = pos.x / 32;
     if (skip_shared && (pos.y % (s.k + 1u) == 0u)) return;
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     ResidentPlane plane = selected[pos.y];
     if (count == 1) {
@@ -1269,11 +1389,11 @@ kernel void resident_paired_gate_up(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_gate_up_n<2>(s, plane, x, y, invalid, slots, row, lane);
     } else if (count == 3) {
-        uint s2 = matches[cur] & 255;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_gate_up_n<3>(s, plane, x, y, invalid, slots, row, lane);
     } else {
-        uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_gate_up_n<4>(s, plane, x, y, invalid, slots, row, lane);
     }
@@ -1332,7 +1452,7 @@ inline void resident_gate_up_r2_n(constant ResidentMoE &s, ResidentPlane plane, 
             float v1 = finish_row(vg1, 1.0f) * vu1;
             bool ok0 = isfinite(vu0) && isfinite(vg0) && isfinite(v0);
             bool ok1 = isfinite(vu1) && isfinite(vg1) && isfinite(v1);
-            if (!ok0 || !ok1) resident_error(invalid, 1u << tokens[i]);
+            if (!ok0 || !ok1) resident_error_tok(invalid, tokens[i]);
             float o0 = ok0 ? v0 : 0.0f, o1 = ok1 ? v1 : 0.0f;
             ulong b_idx = ulong(slots[i]) * s.hidden;
             y[b_idx + r0] = o0;
@@ -1345,7 +1465,7 @@ inline void resident_gate_up_r2_n(constant ResidentMoE &s, ResidentPlane plane, 
     }
 }
 
-// Bucket 0 (cnt 1..2): ultra-low-register SIMT gate+up via indirect dispatch (matches[32+u*3]).
+// Bucket 0 (cnt 1..2): ultra-low-register SIMT gate+up via indirect dispatch (matches[32+u*2]).
 kernel void resident_paired_gate_up_lo(constant ResidentMoE &s [[buffer(0)]],
                                        constant ResidentPlane *selected [[buffer(1)]],
                                        constant uint *matches [[buffer(2)]],
@@ -1359,7 +1479,7 @@ kernel void resident_paired_gate_up_lo(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row = group.x * 4u + sg;
     if (row >= s.hidden) return;
-    uint base = 32u + group.y * 3u;
+    uint base = 32u + group.y * 2u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
     uint w0 = matches[base + 1u];
@@ -1369,13 +1489,13 @@ kernel void resident_paired_gate_up_lo(constant ResidentMoE &s [[buffer(0)]],
         if (xh) resident_gate_up_1_s4_ex<true>(s, plane, x_raw, y, invalid, lead, row, lane);
         else    resident_gate_up_1_s4_ex<false>(s, plane, x_raw, y, invalid, lead, row, lane);
     } else {
-        uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u};
+        uint slots[2] = {w0 & 0xFFFFu, w0 >> 16};
         if (xh) resident_gate_up_n<2, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row, lane);
         else    resident_gate_up_n<2, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row, lane);
     }
 }
 
-// Bucket 1 (cnt 3..4): R=2 SIMT gate+up via indirect dispatch (matches[448+u*3]).
+// Bucket 1 (cnt 3..4): R=2 SIMT gate+up via indirect dispatch (matches[560+u*3]).
 kernel void resident_paired_gate_up_mid(constant ResidentMoE &s [[buffer(0)]],
                                         constant ResidentPlane *selected [[buffer(1)]],
                                         constant uint *matches [[buffer(2)]],
@@ -1390,51 +1510,43 @@ kernel void resident_paired_gate_up_mid(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row2 = group.x * 4u + sg;
     if (row2 * 2u >= s.hidden) return;
-    uint base = 448u + group.y * 3u;
+    uint base = 560u + group.y * 3u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
     uint w0 = matches[base + 1u];
+    uint w1 = matches[base + 2u];
     ResidentPlane plane = selected[lead];
     if (mode == 3u) {
         if (count == 3u) {
-            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            uint slots[3] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu};
             resident_gate_up_r2_n<3, true, true>(s, plane, x_raw, y, y_h, invalid, slots, row2, lane);
         } else {
-            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            uint slots[4] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu, w1 >> 16};
             resident_gate_up_r2_n<4, true, true>(s, plane, x_raw, y, y_h, invalid, slots, row2, lane);
         }
     } else if (mode == 1u) {
         if (count == 3u) {
-            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            uint slots[3] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu};
             resident_gate_up_r2_n<3, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
         } else {
-            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            uint slots[4] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu, w1 >> 16};
             resident_gate_up_r2_n<4, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
         }
     } else {
         if (count == 3u) {
-            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            uint slots[3] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu};
             resident_gate_up_r2_n<3, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
         } else {
-            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            uint slots[4] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu, w1 >> 16};
             resident_gate_up_r2_n<4, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
         }
     }
 }
 
-// Single-pass zero-spill SIMT gate+up for hot experts with cnt = 9..16:
-// loads Gate+Up weights ONCE from DRAM (2x less DRAM than split lo8+hi!), streaming L1/L2 half4 X
-// with compile-time-unrolled register accumulators (32 floats -> 0 stack spills!).
 template <bool XHalf, bool WriteH>
 inline void resident_gate_up_hi_split(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
                                       device float *y, device half *y_h, device atomic_uint *invalid,
-                                      uint w0, uint w1, uint w2, uint w3, uint count, uint row, uint lane) {
-    uint slots[16] = {
-        w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
-        w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24,
-        w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24,
-        w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24
-    };
+                                      thread const uint (&slots)[16], uint count, uint row, uint lane) {
     uint tokens[16];
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 16u; ++i) tokens[i] = (i < count) ? (slots[i] / (s.k + 1u)) : 0u;
@@ -1501,7 +1613,7 @@ inline void resident_gate_up_hi_split(constant ResidentMoE &s, ResidentPlane pla
                 if (lane == 0u) {
                     float v = finish_row(gate, 1.0f) * up;
                     bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-                    if (bad) resident_error(invalid, 1u << tokens[i]);
+                    if (bad) resident_error_tok(invalid, tokens[i]);
                     float ov = bad ? 0.0f : v;
                     ulong oidx = ulong(slots[i]) * s.hidden + row;
                     y[oidx] = ov;
@@ -1511,35 +1623,32 @@ inline void resident_gate_up_hi_split(constant ResidentMoE &s, ResidentPlane pla
         }
         return;
     }
-    uint lo8[8] = {
-        w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
-        w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24
-    };
+    uint lo8[8] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]};
     resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, lo8, row, lane);
     uint rem = count - 8u;
     if (rem == 1u) {
-        uint hi[1] = { w2 & 255u };
+        uint hi[1] = {slots[8]};
         resident_gate_up_n<1, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 2u) {
-        uint hi[2] = { w2 & 255u, (w2 >> 8) & 255u };
+        uint hi[2] = {slots[8], slots[9]};
         resident_gate_up_n<2, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 3u) {
-        uint hi[3] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u };
+        uint hi[3] = {slots[8], slots[9], slots[10]};
         resident_gate_up_n<3, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 4u) {
-        uint hi[4] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24 };
+        uint hi[4] = {slots[8], slots[9], slots[10], slots[11]};
         resident_gate_up_n<4, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 5u) {
-        uint hi[5] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u };
+        uint hi[5] = {slots[8], slots[9], slots[10], slots[11], slots[12]};
         resident_gate_up_n<5, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 6u) {
-        uint hi[6] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u };
+        uint hi[6] = {slots[8], slots[9], slots[10], slots[11], slots[12], slots[13]};
         resident_gate_up_n<6, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else if (rem == 7u) {
-        uint hi[7] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u };
+        uint hi[7] = {slots[8], slots[9], slots[10], slots[11], slots[12], slots[13], slots[14]};
         resident_gate_up_n<7, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     } else {
-        uint hi[8] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24 };
+        uint hi[8] = {slots[8], slots[9], slots[10], slots[11], slots[12], slots[13], slots[14], slots[15]};
         resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
     }
 }
@@ -1547,25 +1656,25 @@ inline void resident_gate_up_hi_split(constant ResidentMoE &s, ResidentPlane pla
 template <bool XHalf, bool WriteH>
 inline void resident_gate_up_hi_run(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
                                     device float *y, device half *y_h, device atomic_uint *invalid,
-                                    uint w0, uint w1, uint w2, uint w3, uint count, uint row, uint lane) {
+                                    thread const uint (&slots)[16], uint count, uint row, uint lane) {
     if (count == 5u) {
-        uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u};
-        resident_gate_up_n<5, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+        uint s5[5] = {slots[0], slots[1], slots[2], slots[3], slots[4]};
+        resident_gate_up_n<5, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, s5, row, lane);
     } else if (count == 6u) {
-        uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u};
-        resident_gate_up_n<6, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+        uint s6[6] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]};
+        resident_gate_up_n<6, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, s6, row, lane);
     } else if (count == 7u) {
-        uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u};
-        resident_gate_up_n<7, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+        uint s7[7] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6]};
+        resident_gate_up_n<7, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, s7, row, lane);
     } else if (count == 8u) {
-        uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24};
-        resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+        uint s8[8] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]};
+        resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, s8, row, lane);
     } else {
-        resident_gate_up_hi_split<XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, w0, w1, w2, w3, min(count, 16u), row, lane);
+        resident_gate_up_hi_split<XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, min(count, 16u), row, lane);
     }
 }
 
-// Bucket 2 (cnt 5..16): R=1 stream-X SIMT gate+up via indirect dispatch (matches[608+u*5]).
+// Bucket 2 (cnt 5..16): R=1 stream-X SIMT gate+up via indirect dispatch (matches[1152+u*9]).
 kernel void resident_paired_gate_up_hi(constant ResidentMoE &s [[buffer(0)]],
                                        constant ResidentPlane *selected [[buffer(1)]],
                                        constant uint *matches [[buffer(2)]],
@@ -1580,15 +1689,19 @@ kernel void resident_paired_gate_up_hi(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row = group.x * 4u + sg;
     if (row >= s.hidden) return;
-    uint base = 608u + group.y * 5u;
+    uint base = 1152u + group.y * 9u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
-    uint w0 = matches[base + 1u], w1 = matches[base + 2u];
-    uint w2 = matches[base + 3u], w3 = matches[base + 4u];
+    uint slots[16];
+    for (uint j = 0u; j < 8u; ++j) {
+        uint pw = matches[base + 1u + j];
+        slots[j * 2u] = pw & 0xFFFFu;
+        slots[j * 2u + 1u] = pw >> 16;
+    }
     ResidentPlane plane = selected[lead];
-    if (mode == 3u)      resident_gate_up_hi_run<true, true>(s, plane, x_raw, y, y_h, invalid, w0, w1, w2, w3, count, row, lane);
-    else if (mode == 1u) resident_gate_up_hi_run<true, false>(s, plane, x_raw, y, nullptr, invalid, w0, w1, w2, w3, count, row, lane);
-    else                 resident_gate_up_hi_run<false, false>(s, plane, x_raw, y, nullptr, invalid, w0, w1, w2, w3, count, row, lane);
+    if (mode == 3u)      resident_gate_up_hi_run<true, true>(s, plane, x_raw, y, y_h, invalid, slots, count, row, lane);
+    else if (mode == 1u) resident_gate_up_hi_run<true, false>(s, plane, x_raw, y, nullptr, invalid, slots, count, row, lane);
+    else                 resident_gate_up_hi_run<false, false>(s, plane, x_raw, y, nullptr, invalid, slots, count, row, lane);
 }
 
 #if __METAL_VERSION__ >= 410 && defined(__HAVE_TENSOR__) && defined(__HAVE_PACKED_NUMERIC__)
@@ -1686,19 +1799,17 @@ inline void resident_down_nax_body(constant ResidentMoE &s, ResidentPlane plane,
     auto tTmp = tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>(tg_c, extents<int, BN, BM>());
     acc.store(tTmp);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint bad_mask = 0u;
     if (c < n_rem) {
         #pragma clang loop unroll(full)
         for (int r = 0; r < M_MAX; ++r) {
             if (r < m_len) {
                 float v = tg_c[r * BN + c] + bacc[r];
                 bool ok = isfinite(v);
-                if (!ok) bad_mask |= (1u << tg_tokens[r]);
+                if (!ok) resident_error_tok(invalid, tg_tokens[r]);
                 y[ulong(tg_slots[r]) * s.width + n0 + c] = ok ? v : 0.0f;
             }
         }
     }
-    if (bad_mask) resident_error(invalid, bad_mask);
 }
 
 kernel void resident_paired_down_nax(constant ResidentMoE &s [[buffer(0)]],
@@ -1712,7 +1823,7 @@ kernel void resident_paired_down_nax(constant ResidentMoE &s [[buffer(0)]],
                                      uint tid [[thread_index_in_threadgroup]]) {
     if (stop) return;
     constexpr int BN = 64;
-    uint base = (bkt_stride == 3u) ? (448u + group.y * 3u) : (608u + group.y * 5u);
+    uint base = (bkt_stride == 3u) ? (560u + group.y * 3u) : (1152u + group.y * 9u);
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8;
     int m_len = int(min(hdr & 255u, 16u));
@@ -1720,17 +1831,15 @@ kernel void resident_paired_down_nax(constant ResidentMoE &s [[buffer(0)]],
     int n_rem = min(BN, int(s.width) - n0);
     if (n_rem <= 0 || m_len <= 0) return;
 
-    uint w0 = matches[base + 1u], w1 = matches[base + 2u];
-    uint w2 = (bkt_stride == 5u) ? matches[base + 3u] : 0u;
-    uint w3 = (bkt_stride == 5u) ? matches[base + 4u] : 0u;
     threadgroup uint smem[1024];
     threadgroup uint tg_slots[16];
     threadgroup uint tg_tokens[16];
     if (tid < 16u) {
-        uint sl = (tid < 4u) ? ((w0 >> (tid * 8u)) & 255u)
-                : (tid < 8u) ? ((w1 >> ((tid - 4u) * 8u)) & 255u)
-                : (tid < 12u) ? ((w2 >> ((tid - 8u) * 8u)) & 255u)
-                              : ((w3 >> ((tid - 12u) * 8u)) & 255u);
+        uint wi = tid >> 1;
+        uint pw = (bkt_stride == 3u)
+            ? ((wi < 2u) ? matches[base + 1u + wi] : 0u)
+            : matches[base + 1u + wi];
+        uint sl = ((tid & 1u) != 0u) ? (pw >> 16) : (pw & 0xFFFFu);
         tg_slots[tid] = sl;
         tg_tokens[tid] = sl / (s.k + 1u);
     }
@@ -1829,7 +1938,7 @@ inline void resident_shared_gu_k_impl(constant ResidentMoE &s, ResidentPlane pla
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
         uint tok = first_tok + lane;
-        if (bad) resident_error(invalid, 1u << tok);
+        if (bad) resident_error_tok(invalid, tok);
         ulong slot = ulong(tok) * (s.k + 1u);
         y[slot * s.hidden + row] = bad ? 0.0f : v;
     }
@@ -1993,7 +2102,7 @@ inline void resident_down_2_n(constant ResidentMoE &s, ResidentPlane plane, devi
     }
     if (lane == 0) for (uint i = 0; i < N; ++i) for (uint r = 0; r < 2; ++r) {
         float v = sum[i][r];
-        if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+        if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
         y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
     }
 }
@@ -2041,7 +2150,7 @@ inline void resident_down_4_once(constant ResidentMoE &s, ResidentPlane plane, d
                 float v = simd_sum(float(dot(wa0, x0a[i]) + dot(wb0, x0b[i]))
                                  + float(dot(wa1, x1a[i]) + dot(wb1, x1b[i])));
                 if (lane == 0) {
-                    if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                    if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
                     y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
                 }
             }
@@ -2062,7 +2171,7 @@ inline void resident_down_4_once(constant ResidentMoE &s, ResidentPlane plane, d
                 float v = simd_sum(float(dot(wa0, half4(xr[lane * 2u])) + dot(wb0, half4(xr[lane * 2u + 1u])))
                                  + float(dot(wa1, half4(xr[64u + lane * 2u])) + dot(wb1, half4(xr[64u + lane * 2u + 1u]))));
                 if (lane == 0) {
-                    if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                    if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
                     y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
                 }
             }
@@ -2070,7 +2179,7 @@ inline void resident_down_4_once(constant ResidentMoE &s, ResidentPlane plane, d
     }
 }
 
-// Bucket 0 (cnt 1..2): ultra-low-register R=4 down via indirect dispatch (matches[32+u*3]).
+// Bucket 0 (cnt 1..2): ultra-low-register R=4 down via indirect dispatch (matches[32+u*2]).
 kernel void resident_paired_down_lo(constant ResidentMoE &s [[buffer(0)]],
                                     constant ResidentPlane *selected [[buffer(1)]],
                                     constant uint *matches [[buffer(2)]],
@@ -2083,21 +2192,21 @@ kernel void resident_paired_down_lo(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row4 = group.x * 4u + sg;
     if (row4 * 4u >= s.width) return;
-    uint base = 32u + group.y * 3u;
+    uint base = 32u + group.y * 2u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
     uint w0 = matches[base + 1u];
     ResidentPlane plane = selected[lead];
     if (count == 1u) {
-        uint slots[1] = {w0 & 255u};
+        uint slots[1] = {w0 & 0xFFFFu};
         resident_down_4_once<1>(s, plane, x, y, invalid, slots, row4, lane);
     } else {
-        uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u};
+        uint slots[2] = {w0 & 0xFFFFu, w0 >> 16};
         resident_down_4_once<2>(s, plane, x, y, invalid, slots, row4, lane);
     }
 }
 
-// Bucket 1 (cnt 3..4): R=4 down via indirect dispatch (matches[448+u*3]).
+// Bucket 1 (cnt 3..4): R=4 down via indirect dispatch (matches[560+u*3]).
 kernel void resident_paired_down_mid(constant ResidentMoE &s [[buffer(0)]],
                                      constant ResidentPlane *selected [[buffer(1)]],
                                      constant uint *matches [[buffer(2)]],
@@ -2110,16 +2219,17 @@ kernel void resident_paired_down_mid(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row4 = group.x * 4u + sg;
     if (row4 * 4u >= s.width) return;
-    uint base = 448u + group.y * 3u;
+    uint base = 560u + group.y * 3u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
     uint w0 = matches[base + 1u];
+    uint w1 = matches[base + 2u];
     ResidentPlane plane = selected[lead];
     if (count == 3u) {
-        uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+        uint slots[3] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu};
         resident_down_4_once<3>(s, plane, x, y, invalid, slots, row4, lane);
     } else {
-        uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+        uint slots[4] = {w0 & 0xFFFFu, w0 >> 16, w1 & 0xFFFFu, w1 >> 16};
         resident_down_4_once<4>(s, plane, x, y, invalid, slots, row4, lane);
     }
 }
@@ -2153,14 +2263,14 @@ inline void resident_down_4_hi_dyn(constant ResidentMoE &s, ResidentPlane plane,
             float v = simd_sum(float(dot(wa0, half4(xr[lane * 2u])) + dot(wb0, half4(xr[lane * 2u + 1u])))
                              + float(dot(wa1, half4(xr[64u + lane * 2u])) + dot(wb1, half4(xr[64u + lane * 2u + 1u]))));
             if (lane == 0) {
-                if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
                 y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
             }
         }
     }
 }
 
-// Bucket 2 (cnt 5..16): zero-spill streaming R=4 down via indirect dispatch (matches[608+u*5]).
+// Bucket 2 (cnt 5..16): zero-spill streaming R=4 down via indirect dispatch (matches[1152+u*9]).
 kernel void resident_paired_down_hi(constant ResidentMoE &s [[buffer(0)]],
                                     constant ResidentPlane *selected [[buffer(1)]],
                                     constant uint *matches [[buffer(2)]],
@@ -2173,33 +2283,29 @@ kernel void resident_paired_down_hi(constant ResidentMoE &s [[buffer(0)]],
     if (stop) return;
     uint row4 = group.x * 4u + sg;
     if (row4 * 4u >= s.width) return;
-    uint base = 608u + group.y * 5u;
+    uint base = 1152u + group.y * 9u;
     uint hdr = matches[base + 0u];
     uint lead = hdr >> 8, count = hdr & 255u;
-    uint w0 = matches[base + 1u];
-    uint w1 = matches[base + 2u];
+    uint slots[16];
+    for (uint j = 0u; j < 8u; ++j) {
+        uint pw = matches[base + 1u + j];
+        slots[j * 2u] = pw & 0xFFFFu;
+        slots[j * 2u + 1u] = pw >> 16;
+    }
     ResidentPlane plane = selected[lead];
     if (count == 5u) {
-        uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u};
-        resident_down_4_once<5>(s, plane, x, y, invalid, slots, row4, lane);
+        uint s5[5] = {slots[0], slots[1], slots[2], slots[3], slots[4]};
+        resident_down_4_once<5>(s, plane, x, y, invalid, s5, row4, lane);
     } else if (count == 6u) {
-        uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u};
-        resident_down_4_once<6>(s, plane, x, y, invalid, slots, row4, lane);
+        uint s6[6] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]};
+        resident_down_4_once<6>(s, plane, x, y, invalid, s6, row4, lane);
     } else if (count == 7u) {
-        uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u};
-        resident_down_4_once<7>(s, plane, x, y, invalid, slots, row4, lane);
+        uint s7[7] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6]};
+        resident_down_4_once<7>(s, plane, x, y, invalid, s7, row4, lane);
     } else if (count == 8u) {
-        uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24};
-        resident_down_4_once<8>(s, plane, x, y, invalid, slots, row4, lane);
+        uint s8[8] = {slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]};
+        resident_down_4_once<8>(s, plane, x, y, invalid, s8, row4, lane);
     } else {
-        uint w2 = matches[base + 3u];
-        uint w3 = matches[base + 4u];
-        uint slots[16] = {
-            w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
-            w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24,
-            w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24,
-            w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24
-        };
         resident_down_4_hi_dyn(s, plane, x, y, invalid, slots, min(count, 16u), row4, lane);
     }
 }
@@ -2216,7 +2322,7 @@ kernel void resident_paired_down_r4(constant ResidentMoE &s [[buffer(0)]],
     (void)compact;
     if (stop) return;
     uint row4 = pos.x / 32;
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     ResidentPlane plane = selected[pos.y];
     if (count == 1) {
@@ -2226,11 +2332,11 @@ kernel void resident_paired_down_r4(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_down_4_once<2>(s, plane, x, y, invalid, slots, row4, lane);
     } else if (count == 3) {
-        uint s2 = matches[cur] & 255;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_down_4_once<3>(s, plane, x, y, invalid, slots, row4, lane);
     } else {
-        uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_down_4_once<4>(s, plane, x, y, invalid, slots, row4, lane);
     }
@@ -2276,7 +2382,7 @@ kernel void resident_paired_down(constant ResidentMoE &s [[buffer(0)]],
         else { uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24}; resident_down_n<8>(s, plane, x, y, invalid, slots, row, lane); }
         return;
     }
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     ResidentPlane plane = selected[pos.y];
     if (s.hidden == 512 && (s.width & 1u) == 0u) {
@@ -2287,11 +2393,11 @@ kernel void resident_paired_down(constant ResidentMoE &s [[buffer(0)]],
             uint slots[2] = {pos.y, cur};
             resident_down_2_n<2>(s, plane, x, y, invalid, slots, row, lane);
         } else if (count == 3) {
-            uint s2 = matches[cur] & 255;
+            uint s2 = matches[cur] & 0xFFFFu;
             uint slots[3] = {pos.y, cur, s2};
             resident_down_2_n<3>(s, plane, x, y, invalid, slots, row, lane);
         } else {
-            uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
+            uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
             uint slots[4] = {pos.y, cur, s2, s3};
             resident_down_2_n<4>(s, plane, x, y, invalid, slots, row, lane);
         }
@@ -2304,11 +2410,11 @@ kernel void resident_paired_down(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_down_n<2>(s, plane, x, y, invalid, slots, row, lane);
     } else if (count == 3) {
-        uint s2 = matches[cur] & 255;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_down_n<3>(s, plane, x, y, invalid, slots, row, lane);
     } else {
-        uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_down_n<4>(s, plane, x, y, invalid, slots, row, lane);
     }
@@ -2334,7 +2440,7 @@ kernel void resident_combine(constant ResidentMoE &s [[buffer(0)]],
         sum += scores[slot] * y[slot * s.width + col];
     }
     if (!isfinite(sum)) {
-        resident_error(invalid, 1u << token);
+        resident_error_tok(invalid, token);
         return;
     }
     for (uint j = 0; j < 4; ++j) {
@@ -2342,7 +2448,7 @@ kernel void resident_combine(constant ResidentMoE &s [[buffer(0)]],
         ulong index = stream * s.width + col;
         float value = residual[index] + inject[stream] * sum;
         if (!isfinite(value)) {
-            resident_error(invalid, 1u << token);
+            resident_error_tok(invalid, token);
             return;
         }
         residual[index] = value;
@@ -2408,7 +2514,7 @@ inline void resident_shared_gu_q8_impl(constant ResidentMoE &s, ResidentPlane pl
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
         uint tok = first_tok + lane;
-        if (bad) resident_error(invalid, 1u << tok);
+        if (bad) resident_error_tok(invalid, tok);
         ulong slot = ulong(tok) * (s.k + 1u);
         y[slot * s.hidden + row] = bad ? 0.0f : v;
     }
@@ -2565,7 +2671,7 @@ inline void resident_gate_up_flex_n(constant ResidentMoE &s, ResidentPlane plane
         if (lane == 0u) {
             float v = finish_row(gate, 1.0f) * up;
             bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-            if (bad) resident_error(invalid, 1u << tokens[i]);
+            if (bad) resident_error_tok(invalid, tokens[i]);
             y[ulong(slots[i]) * s.hidden + row] = bad ? 0.0f : v;
         }
     }
@@ -2593,7 +2699,7 @@ kernel void resident_gate_up_flex(constant ResidentMoE &s [[buffer(0)]],
         resident_gate_up_flex_n<1>(s, plane, use_q8, use_g32, x, y, invalid, slots, row, lane);
         return;
     }
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255u;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     if (count == 1u) {
         uint slots[1] = {pos.y};
@@ -2602,11 +2708,11 @@ kernel void resident_gate_up_flex(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_gate_up_flex_n<2>(s, plane, use_q8, use_g32, x, y, invalid, slots, row, lane);
     } else if (count == 3u) {
-        uint s2 = matches[cur] & 255u;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_gate_up_flex_n<3>(s, plane, use_q8, use_g32, x, y, invalid, slots, row, lane);
     } else {
-        uint s2 = matches[cur] & 255u, s3 = matches[s2] & 255u;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_gate_up_flex_n<4>(s, plane, use_q8, use_g32, x, y, invalid, slots, row, lane);
     }
@@ -2716,7 +2822,7 @@ inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
         for (uint i = 0; i < N; ++i) {
             for (uint r = 0; r < 2u; ++r) {
                 float v = sum[i][r];
-                if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                if (!isfinite(v)) resident_error_tok(invalid, tokens[i]);
                 y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
             }
         }
@@ -2745,7 +2851,7 @@ kernel void resident_down_flex(constant ResidentMoE &s [[buffer(0)]],
         resident_down_flex_n<1>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
         return;
     }
-    uint match = matches[pos.y], count = match >> 8, cur = match & 255u;
+    uint match = matches[pos.y], count = match >> 16, cur = match & 0xFFFFu;
     if (!count) return;
     if (count == 1u) {
         uint slots[1] = {pos.y};
@@ -2754,11 +2860,11 @@ kernel void resident_down_flex(constant ResidentMoE &s [[buffer(0)]],
         uint slots[2] = {pos.y, cur};
         resident_down_flex_n<2>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     } else if (count == 3u) {
-        uint s2 = matches[cur] & 255u;
+        uint s2 = matches[cur] & 0xFFFFu;
         uint slots[3] = {pos.y, cur, s2};
         resident_down_flex_n<3>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     } else {
-        uint s2 = matches[cur] & 255u, s3 = matches[s2] & 255u;
+        uint s2 = matches[cur] & 0xFFFFu, s3 = matches[s2] & 0xFFFFu;
         uint slots[4] = {pos.y, cur, s2, s3};
         resident_down_flex_n<4>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     }

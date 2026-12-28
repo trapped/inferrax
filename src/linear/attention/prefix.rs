@@ -1,5 +1,5 @@
 //! Bounded forward factors for resolving a partially accepted Delta window.
-use super::{Linear, MAX_ROUTED_ROWS, PleCompactItem, QsaShape, Shape, State, emlx_pool_recycle, emlx_pool_release, emlx_pool_retain, metal_error};
+use super::{Linear, MAX_SINGLE_SPAN, PleCompactItem, QsaShape, Shape, State, emlx_pool_recycle, emlx_pool_release, emlx_pool_retain, metal_error};
 use std::{ffi::{c_char, c_void}, ptr, rc::Rc};
 
 // One private allocation per verification window, partitioned by Delta
@@ -81,7 +81,7 @@ unsafe extern "C" {
 impl State {
     pub(crate) fn record<'a>(gpu: &Linear, layers: impl Iterator<Item = &'a mut Self>, start: usize,
                              span: usize, budget: usize, pool: Option<&mut LogPool>) -> bool {
-        if !(1..=MAX_ROUTED_ROWS).contains(&span) { return false; }
+        if !(1..=MAX_SINGLE_SPAN).contains(&span) { return false; }
         let mut bytes = 0;
         let mut offsets = Vec::new();
         for state in layers.filter(|s| s.shape.conv != 0) {

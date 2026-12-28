@@ -3096,3 +3096,161 @@ kernel void affine_tile(device const float *x [[buffer(0)]],
         if (lane == 0) y[ulong(i) * rows] = finish_row(sum[i][0], s.silu_scale);
     }
 }
+
+struct LinearU4SgmParams {
+    uint cols, rows, m;
+    float silu_scale;
+};
+
+static inline void linear_u4_sgm_load_w32x64_reg(device const uchar *w_u4,
+                                                 device const ushort *scales,
+                                                 device const ushort *biases,
+                                                 uint rg, uint k0, uint K, uint chunk,
+                                                 thread ushort4 &pk,
+                                                 thread half &sc,
+                                                 thread half &bi) {
+    uint g_idx = k0 >> 6;
+    uint ng = K >> 6;
+    sc = half(unpack_bf16_1(scales[ulong(rg) * ng + g_idx]));
+    bi = half(unpack_bf16_1(biases[ulong(rg) * ng + g_idx]));
+    pk = *reinterpret_cast<device const ushort4 *>(w_u4 + (ulong(rg) * K + k0) / 2u + chunk * 8u);
+}
+
+static inline void linear_u4_sgm_dequant_w32x64(threadgroup half *W_tg,
+                                                uint r_loc, uint chunk,
+                                                ushort4 pk, half sc, half bi) {
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+    dst4[0] = fma(half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u), sc, bi);
+    dst4[1] = fma(half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u), sc, bi);
+    dst4[2] = fma(half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u), sc, bi);
+    dst4[3] = fma(half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u), sc, bi);
+}
+
+template <int BM>
+inline void linear_u4_sgm_impl(device const float *x,
+                               device const uchar *w_u4,
+                               device const ushort *scales,
+                               device const ushort *biases,
+                               device float *y,
+                               constant LinearU4SgmParams &p,
+                               threadgroup half *W_tg,
+                               threadgroup half *X_tg,
+                               uint2 tgid, uint tid, uint sg) {
+    constexpr int M_BLOCKS = BM / 8;
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * uint(BM);
+    if (n0 >= p.rows || m0 >= p.m) return;
+    uint n = min(uint(BM), p.m - m0);
+    uint n_rem = min(32u, p.rows - n0);
+    uint K = p.cols;
+    uint r_loc = tid >> 2;
+    uint chunk = tid & 3u;
+    uint rg = min(n0 + r_loc, p.rows - 1u);
+    uint xr0 = tid >> 4;
+    uint xc4 = (tid & 15u) << 2;
+
+    ushort4 pk_cur, pk_nxt;
+    half sc_cur, bi_cur, sc_nxt, bi_nxt;
+    half4 x_cur[M_BLOCKS], x_nxt[M_BLOCKS];
+
+    linear_u4_sgm_load_w32x64_reg(w_u4, scales, biases, rg, 0u, K, chunk, pk_cur, sc_cur, bi_cur);
+    #pragma clang loop unroll(full)
+    for (int bi = 0; bi < M_BLOCKS; ++bi) {
+        uint mr = uint(bi) * 8u + xr0;
+        x_cur[bi] = (mr < n) ? half4(*reinterpret_cast<device const float4 *>(x + ulong(m0 + mr) * K + xc4)) : half4(0.0h);
+    }
+    linear_u4_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_cur, sc_cur, bi_cur);
+    #pragma clang loop unroll(full)
+    for (int bi = 0; bi < M_BLOCKS; ++bi) {
+        *reinterpret_cast<threadgroup half4 *>(X_tg + (uint(bi) * 8u + xr0) * 64u + xc4) = x_cur[bi];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc[M_BLOCKS];
+    #pragma clang loop unroll(full)
+    for (int bi = 0; bi < M_BLOCKS; ++bi) {
+        acc[bi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    uint sg_w_off = (sg * 8u) * 64u;
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        uint nk = k0 + 64u;
+        bool has_next = (nk < K);
+        if (has_next) {
+            linear_u4_sgm_load_w32x64_reg(w_u4, scales, biases, rg, nk, K, chunk, pk_nxt, sc_nxt, bi_nxt);
+            #pragma clang loop unroll(full)
+            for (int bi = 0; bi < M_BLOCKS; ++bi) {
+                uint mr = uint(bi) * 8u + xr0;
+                x_nxt[bi] = (mr < n) ? half4(*reinterpret_cast<device const float4 *>(x + ulong(m0 + mr) * K + nk + xc4)) : half4(0.0h);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> B;
+            simdgroup_load(B, W_tg + sg_w_off + kk, 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (int bi = 0; bi < M_BLOCKS; ++bi) {
+                simdgroup_matrix<half, 8, 8> A;
+                simdgroup_load(A, X_tg + uint(bi) * 8u * 64u + kk, 64, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc[bi], A, B, acc[bi]);
+            }
+        }
+        if (has_next) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            linear_u4_sgm_dequant_w32x64(W_tg, r_loc, chunk, pk_nxt, sc_nxt, bi_nxt);
+            #pragma clang loop unroll(full)
+            for (int bi = 0; bi < M_BLOCKS; ++bi) {
+                *reinterpret_cast<threadgroup half4 *>(X_tg + (uint(bi) * 8u + xr0) * 64u + xc4) = x_nxt[bi];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (p.silu_scale == 0.0f && n == uint(BM) && n_rem == 32u) {
+        #pragma clang loop unroll(full)
+        for (int bi = 0; bi < M_BLOCKS; ++bi) {
+            simdgroup_store(acc[bi], y + ulong(m0 + uint(bi) * 8u) * p.rows + n0 + sg * 8u, ulong(p.rows), ulong2(0, 0), false);
+        }
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *Y_tg = reinterpret_cast<threadgroup float *>(W_tg);
+    #pragma clang loop unroll(full)
+    for (int bi = 0; bi < M_BLOCKS; ++bi) {
+        simdgroup_store(acc[bi], Y_tg + uint(bi) * 8u * 32u + sg * 8u, 32, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_out = n * n_rem;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint mr = idx / n_rem;
+        uint cc = idx - mr * n_rem;
+        y[ulong(m0 + mr) * p.rows + n0 + cc] = finish_row(Y_tg[mr * 32u + cc], p.silu_scale);
+    }
+}
+
+kernel void linear_u4_sgm_16x32(device const float *x [[buffer(0)]],
+                                device const uchar *w_u4 [[buffer(1)]],
+                                device const ushort *scales [[buffer(2)]],
+                                device const ushort *biases [[buffer(3)]],
+                                device float *y [[buffer(4)]],
+                                constant LinearU4SgmParams &p [[buffer(5)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 2 KB float Y_tg)
+    threadgroup half X_tg[16 * 64]; // 2 KB -> 6 KB total
+    linear_u4_sgm_impl<16>(x, w_u4, scales, biases, y, p, W_tg, X_tg, tgid, tid, sg);
+}
+
+kernel void linear_u4_sgm_32x32(device const float *x [[buffer(0)]],
+                                device const uchar *w_u4 [[buffer(1)]],
+                                device const ushort *scales [[buffer(2)]],
+                                device const ushort *biases [[buffer(3)]],
+                                device float *y [[buffer(4)]],
+                                constant LinearU4SgmParams &p [[buffer(5)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half W_tg[32 * 64]; // 4 KB (reused as 4 KB float Y_tg)
+    threadgroup half X_tg[32 * 64]; // 4 KB -> 8 KB total
+    linear_u4_sgm_impl<32>(x, w_u4, scales, biases, y, p, W_tg, X_tg, tgid, tid, sg);
+}

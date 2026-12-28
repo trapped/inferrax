@@ -204,10 +204,11 @@ static bool fits_log(DeltaLog log, AttentionShape s) {
 }
 
 typedef struct {
-    void **states[8];
-    void *sources[8];
-    DeltaLog logs[8];
-    uint32_t qk_slots[8];
+    void **states[64];
+    void *sources[64];
+    DeltaLog logs[64];
+    uint32_t qk_slots[64];
+    uint32_t seq_pos[64];
     size_t sequences;
     AttentionShape shape;
     const Projection *jobs;
@@ -219,8 +220,8 @@ typedef struct {
     float *capture;
     const PleLayer *ple;
     QsaShape qsa;
-    void **qsa_raw_states[8];
-    void **qsa_block_states[8];
+    void **qsa_raw_states[64];
+    void **qsa_block_states[64];
     const uint32_t *mrope_pos;
     const uint32_t *qsa_blk_mrope_pos;
     uint64_t mrope_axis_lo;
@@ -281,16 +282,17 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         // Flatten equally long spans for projections only. Attention always
         // binds the owning sequence's private state and local token offset.
         size_t sequences = layers[0].sequences;
-        if (!sequences || sequences > 8 || !count || count > 16 || count % sequences ||
-            (is_tree && (sequences != 1 || tree_val.count != count || tree_val.n_branches == 0 || tree_val.n_branches > 16))) {
+        if (!sequences || sequences > 64 || !count || count > 64 || count % sequences ||
+            (count / sequences) > 16 ||
+            (is_tree && (sequences != 1 || count > 16 || tree_val.count != count || tree_val.n_branches == 0 || tree_val.n_branches > 16))) {
             report(error, capacity, @"Invalid attention batch");
             return false;
         }
         size_t span = count / sequences;
-        id<MTLBuffer> memories[MaxDepth][8] = {{nil}};
-        id<MTLBuffer> ple_memories[MaxDepth][8] = {{nil}};
-        id<MTLBuffer> qsa_raw_mems[MaxDepth][8] = {{nil}};
-        id<MTLBuffer> qsa_blk_mems[MaxDepth][8] = {{nil}};
+        id<MTLBuffer> memories[MaxDepth][64] = {{nil}};
+        id<MTLBuffer> ple_memories[MaxDepth][64] = {{nil}};
+        id<MTLBuffer> qsa_raw_mems[MaxDepth][64] = {{nil}};
+        id<MTLBuffer> qsa_blk_mems[MaxDepth][64] = {{nil}};
         LayerOutput pending[MaxDepth] = {0};
         id<MTLCommandBuffer> issued[MaxDepth] = {nil};
         size_t inFlight = 0;
@@ -330,12 +332,19 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             CachedExperts *cache = item->cache;
             const AttentionShape *shape = &item->shape;
             size_t weight_count = item->weight_count;
+            uint32_t max_pos = 0u, min_pos = UINT32_MAX;
+            for (size_t r = 0; r < sequences; ++r) {
+                uint32_t pr = item->seq_pos[r];
+                if (pr > max_pos) max_pos = pr;
+                if (pr < min_pos) min_pos = pr;
+            }
             AttentionShape s = *shape;
-            s.pos += (uint32_t)span - 1;
+            s.pos = max_pos + (uint32_t)span - 1u;
             size_t last = s.conv ? 4 : 3;
             bool has_qsa = !s.conv && item->qsa.block_topk > 0u && item->qsa.compress_ratio > 0u;
-            uint32_t qsa_cb = has_qsa ? ((is_tree ? shape->pos : (s.pos + 1u)) / item->qsa.compress_ratio) : 0u;
-            bool use_qsa_sparse = has_qsa && (qsa_cb > item->qsa.block_topk);
+            uint32_t qsa_cb = has_qsa ? ((is_tree ? max_pos : (max_pos + (uint32_t)span)) / item->qsa.compress_ratio) : 0u;
+            uint32_t qsa_cb_min = has_qsa ? ((is_tree ? min_pos : (min_pos + (uint32_t)span)) / item->qsa.compress_ratio) : 0u;
+            bool use_qsa_sparse = has_qsa && (qsa_cb_min > item->qsa.block_topk);
             size_t plan_end = has_qsa ? 4 : last;
             size_t top = linear->staging.length, aux = 0, scores = 0, invalid = 0;
             Slice slices[5] = {0};
@@ -369,7 +378,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 linear->pipelines[GqaFlashSplit].maxTotalThreadsPerThreadgroup >= 256 &&
                 linear->pipelines[GqaFlashReduce].maxTotalThreadsPerThreadgroup >= 256);
             bool fused_gqa = (!s.conv && is_tree) || fused_gqa512 || fused_gqa2048 || fused_gqa_flash;
-            if (!region(&cursor, 1, sizeof(uint32_t), limit, &invalid) ||
+            if (!region(&cursor, 2, sizeof(uint32_t), limit, &invalid) ||
                 (!item->weights_buf && !region(&cursor, weight_count, sizeof(float), limit, &aux)) ||
                 (!s.conv && !use_qsa_sparse && !fused_gqa && !region(&cursor, s.heads * (s.pos + 1), count * sizeof(float), limit, &scores)) ||
                 (chain && item->capture && !region(&cursor, count * jobs[0].layout.cols, sizeof(float), limit, &capture))) {
@@ -440,8 +449,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             liveLimit = MIN(liveLimit, top);
             for (size_t r = 0; r < sequences; ++r) {
                 DeltaLog log = item->logs[r];
-                if (log.buffer && (!fits_log(log, s) || shape->pos < log.start || span > log.span ||
-                                   shape->pos - log.start > log.span - span)) {
+                uint32_t pos_r = item->seq_pos[r];
+                if (log.buffer && (!fits_log(log, s) || pos_r < log.start || span > log.span ||
+                                   pos_r - log.start > log.span - span)) {
                     report(error, capacity, @"Invalid Delta factor capture range");
                     goto failed;
                 }
@@ -468,7 +478,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             plans[n_plan].defer_combine = false;
             ++n_plan;
             if (!chain || !fits) break;
-            cursor = experts.status + 2 * sizeof(uint32_t);
+            cursor = experts.status + 3 * sizeof(uint32_t);
         }
     end_plan:
         // Fuse layer L's resident_combine into layer L+1's hc_norm_2048_moe when
@@ -519,8 +529,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     AttentionShape s = plans[layer].s;
                     size_t ple_bytes = item->ple ? (size_t)item->ple->ring_cap * 4 * item->ple->value_proj->rows * sizeof(float) : 0;
                     for (size_t r = 0; r < sequences; ++r) {
+                        AttentionShape s_r = s;
+                        s_r.pos = item->seq_pos[r] + (uint32_t)span - 1u;
                         id<MTLBuffer> old = (__bridge id<MTLBuffer>)*item->states[r];
-                        memories[layer][r] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, s);
+                        memories[layer][r] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, s_r);
                         if (!memories[layer][r]) {
                             report(error, capacity, @"Could not allocate private Metal attention state");
                             goto failed;
@@ -535,8 +547,8 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         }
                         if (plans[layer].has_qsa) {
                             size_t d = item->qsa.head_dim;
-                            size_t raw_need = (size_t)(s.pos + 1u) * d * sizeof(uint16_t);
-                            size_t blk_count = MAX((size_t)(s.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
+                            size_t raw_need = (size_t)(s_r.pos + 1u) * d * sizeof(uint16_t);
+                            size_t blk_count = MAX((size_t)(s_r.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
                             size_t blk_need = blk_count * d * sizeof(uint16_t);
                             id<MTLBuffer> old_raw = (__bridge id<MTLBuffer>)*item->qsa_raw_states[r];
                             id<MTLBuffer> old_blk = (__bridge id<MTLBuffer>)*item->qsa_block_states[r];
@@ -577,8 +589,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 AttentionShape s = plans[layer].s;
                 size_t ple_bytes = item->ple ? (size_t)item->ple->ring_cap * 4 * item->ple->value_proj->rows * sizeof(float) : 0;
                 for (size_t r = 0; r < sequences; ++r) {
+                    AttentionShape s_r = s;
+                    s_r.pos = item->seq_pos[r] + (uint32_t)span - 1u;
                     id<MTLBuffer> old = (__bridge id<MTLBuffer>)*item->states[r];
-                    memories[layer][r] = attention_memory_batched(linear, command, &blit, old, s);
+                    memories[layer][r] = attention_memory_batched(linear, command, &blit, old, s_r);
                     if (!memories[layer][r]) {
                         if (blit) [blit endEncoding];
                         report(error, capacity, @"Could not allocate private Metal attention state");
@@ -595,8 +609,8 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     }
                     if (plans[layer].has_qsa) {
                         size_t d = item->qsa.head_dim;
-                        size_t raw_need = (size_t)(s.pos + 1u) * d * sizeof(uint16_t);
-                        size_t blk_count = MAX((size_t)(s.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
+                        size_t raw_need = (size_t)(s_r.pos + 1u) * d * sizeof(uint16_t);
+                        size_t blk_count = MAX((size_t)(s_r.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
                         size_t blk_need = blk_count * d * sizeof(uint16_t);
                         id<MTLBuffer> old_raw = (__bridge id<MTLBuffer>)*item->qsa_raw_states[r];
                         id<MTLBuffer> old_blk = (__bridge id<MTLBuffer>)*item->qsa_block_states[r];
@@ -713,7 +727,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         size_t weightsOff = item->weights_buf ? 0 : aux;
         if (!item->weights_buf) memcpy(storage + aux, item->weights, weight_count * sizeof(float));
         size_t bytes = jobs[0].layout.cols * sizeof(float);
-        memset(storage + invalid, 0, sizeof(uint32_t));
+        memset(storage + invalid, 0, 2 * sizeof(uint32_t));
         bool attn_xh_ready = false;
         if (chain) {
             for (size_t i = 0; i < 2; ++i)
@@ -764,12 +778,15 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         MropeParams mp = {item->mrope_axis_lo, item->mrope_axis_hi};
         if (has_qsa) {
             QsaShape qsa = item->qsa;
-            uint32_t b_start = shape->pos / qsa.compress_ratio;
-            uint32_t b_end = is_tree ? b_start : ((shape->pos + (uint32_t)span) / qsa.compress_ratio);
-            uint32_t n_blocks = b_end > b_start ? (b_end - b_start) : 0u;
+            bool any_blocks = false;
+            for (size_t r = 0; r < sequences; ++r) {
+                uint32_t pos_r = item->seq_pos[r];
+                uint32_t b_start_r = pos_r / qsa.compress_ratio;
+                uint32_t b_end_r = is_tree ? b_start_r : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                if (b_end_r > b_start_r) { any_blocks = true; break; }
+            }
             unsigned qsa_prep_k = is_tree ? QsaPrepareQkTree : (has_mrope ? QsaPrepareQkMrope : QsaPrepareQk);
             [encoder setComputePipelineState:linear->pipelines[qsa_prep_k]];
-            [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
             [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
             [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
             [encoder setBuffer:linear->staging offset:stop atIndex:6];
@@ -782,35 +799,50 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             }
             for (size_t r = 0; r < sequences; ++r) {
                 size_t t = r * span;
-                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, is_tree ? 1u : 0u, 0u};
+                uint32_t pos_r = item->seq_pos[r];
+                uint32_t b_end_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                AttentionShape shape_r = *shape;
+                shape_r.pos = pos_r;
+                QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, b_end_r, (uint32_t)t, 0u, is_tree ? 1u : 0u, 0u};
+                [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                 [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
                 [encoder setBuffer:linear->staging offset:slices[4].result + t * jobs[4].rows * sizeof(float) atIndex:4];
                 [encoder setBuffer:qsa_raw_mems[layer][r] offset:0 atIndex:5];
                 [encoder dispatchThreadgroups:MTLSizeMake(qsa.n_heads + 1u, span, 1)
                     threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
             }
-            bool overlap_gqa_prep = use_qsa_sparse && (is_tree || n_blocks == 0u);
+            bool overlap_gqa_prep = use_qsa_sparse && (is_tree || !any_blocks);
             if (!overlap_gqa_prep && encoder.dispatchType != MTLDispatchTypeSerial) {
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
-            if (!is_tree && n_blocks > 0u) {
+            if (!is_tree && any_blocks) {
                 bool blk_mrope = (has_mrope && item->qsa_blk_mrope_pos != NULL);
                 [encoder setComputePipelineState:linear->pipelines[blk_mrope ? QsaPoolBlocksMrope : QsaPoolBlocks]];
-                [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                 [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
                 [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
                 [encoder setBuffer:linear->staging offset:stop atIndex:6];
                 if (blk_mrope) {
-                    [encoder setBytes:item->qsa_blk_mrope_pos length:(size_t)n_blocks * 3u * sizeof(uint32_t) atIndex:7];
+                    uint32_t b_start0 = item->seq_pos[0] / qsa.compress_ratio;
+                    uint32_t b_end0 = (item->seq_pos[0] + (uint32_t)span) / qsa.compress_ratio;
+                    uint32_t n_blocks0 = b_end0 > b_start0 ? (b_end0 - b_start0) : 0u;
+                    [encoder setBytes:item->qsa_blk_mrope_pos length:(size_t)n_blocks0 * 3u * sizeof(uint32_t) atIndex:7];
                     [encoder setBytes:&mp length:sizeof(mp) atIndex:8];
                 }
                 for (size_t r = 0; r < sequences; ++r) {
+                    uint32_t pos_r = item->seq_pos[r];
+                    uint32_t b_start_r = pos_r / qsa.compress_ratio;
+                    uint32_t b_end_r = (pos_r + (uint32_t)span) / qsa.compress_ratio;
+                    uint32_t n_blocks_r = b_end_r > b_start_r ? (b_end_r - b_start_r) : 0u;
+                    if (n_blocks_r == 0u) continue;
                     size_t t = r * span;
-                    QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, 0u, 0u};
+                    AttentionShape shape_r = *shape;
+                    shape_r.pos = pos_r;
+                    QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, b_end_r, (uint32_t)t, 0u, 0u, 0u};
+                    [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                     [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
                     [encoder setBuffer:qsa_raw_mems[layer][r] offset:0 atIndex:4];
                     [encoder setBuffer:qsa_blk_mems[layer][r] offset:0 atIndex:5];
-                    [encoder dispatchThreadgroups:MTLSizeMake(n_blocks, 1, 1)
+                    [encoder dispatchThreadgroups:MTLSizeMake(n_blocks_r, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
                 }
                 if (encoder.dispatchType != MTLDispatchTypeSerial) {
@@ -888,7 +920,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             }
             for (size_t t = 0; t < count; t += span) {
                 size_t r = t / span;
+                AttentionShape shape_r = *shape;
+                shape_r.pos = item->seq_pos[r];
                 uint32_t window[] = {(uint32_t)span, (uint32_t)t, 0u, 0u, 0u, 0u};
+                [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                 [encoder setBytes:window length:sizeof(window) atIndex:10];
                 [encoder setBuffer:memories[layer][r] offset:0 atIndex:1];
                 if (sequences > 1) {
@@ -901,7 +936,6 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             QsaShape qsa = item->qsa;
-            uint32_t max_blk = is_tree ? (shape->pos / qsa.compress_ratio) : ((s.pos + 1u) / qsa.compress_ratio);
             uint32_t tree_flag = is_tree ? 1u : 0u;
             // Stage 1: QsaScoreBlocks (Metal 4.1 BM=16 BN=64 NAX when n_heads==4 or 16 & D==128, else SIMT)
             bool use_qsa_score_nax = (linear->qsa_score_blocks_nax != nil &&
@@ -911,16 +945,18 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             [encoder setBuffer:linear->staging offset:stop atIndex:5];
             for (size_t r = 0; r < sequences; ++r) {
                 size_t t = r * span;
-                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, tree_flag, 0u};
+                uint32_t pos_r = item->seq_pos[r];
+                uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
                 [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
                 [encoder setBuffer:linear->staging offset:slices[4].result + t * jobs[4].rows * sizeof(float) atIndex:2];
                 [encoder setBuffer:qsa_blk_mems[layer][r] offset:0 atIndex:3];
                 [encoder setBuffer:linear->qsa_scores offset:t * (size_t)qsa_score_stride * sizeof(float) atIndex:4];
                 if (use_qsa_score_nax) {
-                    [encoder dispatchThreadgroups:MTLSizeMake((max_blk + 63u) / 64u, 1, 1)
+                    [encoder dispatchThreadgroups:MTLSizeMake((max_blk_r + 63u) / 64u, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
-                    [encoder dispatchThreadgroups:MTLSizeMake((max_blk + 3u) / 4u, 1, 1)
+                    [encoder dispatchThreadgroups:MTLSizeMake((max_blk_r + 3u) / 4u, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
             }
@@ -933,7 +969,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             [encoder setBuffer:linear->staging offset:stop atIndex:4];
             for (size_t r = 0; r < sequences; ++r) {
                 size_t t = r * span;
-                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, tree_flag, 0u};
+                uint32_t pos_r = item->seq_pos[r];
+                uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
                 [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
                 [encoder setBuffer:linear->qsa_scores offset:t * (size_t)qsa_score_stride * sizeof(float) atIndex:2];
                 [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:3];
@@ -960,7 +998,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     for (size_t r = 0; r < sequences; ++r) {
                         size_t t = r * span;
                         size_t u_off = union_base + r * union_stride;
-                        QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, tree_flag, 0u};
+                        uint32_t pos_r = item->seq_pos[r];
+                        uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                        QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
                         [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:2];
                         [encoder setBuffer:linear->qsa_sel_blocks offset:u_off atIndex:3];
@@ -984,15 +1024,19 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     size_t qsa_th = qsa_nax ? 256u : ((size_t)g_ratio * SimdWidth);
                     [encoder setComputePipelineState:qsa_nax ? linear->gqa_qsa_sparse_split_nax
                                                              : linear->pipelines[qsa_sram ? GqaQsaSparseSplitSram : GqaQsaSparseSplitMulti]];
-                    [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                     [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
                     [encoder setBuffer:linear->staging offset:stop atIndex:7];
                     [encoder setBytes:&tree_val length:sizeof(tree_val) atIndex:9];
                     for (size_t r = 0; r < sequences; ++r) {
                         size_t t = r * span;
                         size_t u_off = union_base + r * union_stride;
-                        QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, gqa_splits, tree_flag, 0u};
+                        uint32_t pos_r = item->seq_pos[r];
+                        uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                        AttentionShape shape_r = *shape;
+                        shape_r.pos = pos_r;
+                        QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, gqa_splits, tree_flag, 0u};
                         size_t part_off = scores + t * (size_t)s.heads * gqa_splits * (size_t)(s.dk + 4u) * sizeof(float);
+                        [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
                         [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
                         [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
@@ -1004,13 +1048,17 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     }
                 } else {
                     [encoder setComputePipelineState:linear->pipelines[GqaQsaSparseSplit]];
-                    [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                     [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
                     [encoder setBuffer:linear->staging offset:stop atIndex:7];
                     for (size_t r = 0; r < sequences; ++r) {
                         size_t t = r * span;
-                        QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, gqa_splits, tree_flag, 0u};
+                        uint32_t pos_r = item->seq_pos[r];
+                        uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                        AttentionShape shape_r = *shape;
+                        shape_r.pos = pos_r;
+                        QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, gqa_splits, tree_flag, 0u};
                         size_t part_off = scores + t * (size_t)s.heads * gqa_splits * (size_t)(s.dk + 4u) * sizeof(float);
+                        [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
                         [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
                         [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
@@ -1045,13 +1093,17 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 }
             } else {
                 [encoder setComputePipelineState:linear->pipelines[is_tree ? GqaTreeAttn : GqaQsaSparseAttn]];
-                [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                 [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
                 [encoder setBuffer:linear->staging offset:stop atIndex:7];
                 if (is_tree) [encoder setBytes:&tree_val length:sizeof(tree_val) atIndex:8];
                 for (size_t r = 0; r < sequences; ++r) {
                     size_t t = r * span;
-                    QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, tree_flag, 0u};
+                    uint32_t pos_r = item->seq_pos[r];
+                    uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
+                    AttentionShape shape_r = *shape;
+                    shape_r.pos = pos_r;
+                    QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
+                    [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                     [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
                     [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
                     [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
@@ -1124,8 +1176,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 continue;
             }
             for (size_t t = 0; t < count; t += span) {
+                size_t r = t / span;
+                uint32_t pos_r = item->seq_pos[r];
                 if (!stage || sequences > 1) {
-                    size_t r = t / span;
                     id<MTLBuffer> source = (__bridge id<MTLBuffer>)item->sources[r];
                     DeltaLog log = item->logs[r];
                     id<MTLBuffer> factors = (__bridge id<MTLBuffer>)log.buffer;
@@ -1133,13 +1186,18 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     uint32_t qk_read = item->qk_slots[r] & 1u;
                     uint32_t qk_write = source ? 0u : (toggles_qk ? (qk_read ^ 1u) : qk_read);
                     uint32_t window[] = {(uint32_t)span, (uint32_t)t, source != nil, factors != nil, qk_read, s.conv ? qk_write : gqa_splits};
+                    if (sequences > 1) {
+                        AttentionShape shape_r = *shape;
+                        shape_r.pos = pos_r;
+                        [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
+                    }
                     [encoder setBytes:window length:sizeof(window) atIndex:10];
                     [encoder setBuffer:memories[layer][r] offset:0 atIndex:1];
                     // For ordinary in-place updates bind an unused read-only
                     // slice, not a second alias of the writable state buffer.
                     if (s.conv) {
                         [encoder setBuffer:source ?: weightsBuf offset:source ? 0 : weightsOff atIndex:12];
-                        size_t offset = factors ? log.offset + (shape->pos - log.start) * delta_row_bytes(s) : weightsOff;
+                        size_t offset = factors ? log.offset + (pos_r - log.start) * delta_row_bytes(s) : weightsOff;
                         [encoder setBuffer:factors ?: weightsBuf offset:offset atIndex:13];
                     }
                 }
@@ -1160,6 +1218,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                                      kernel == GqaFlashSplitSram);
                 size_t gqa_tok_groups = (kernel == GqaFlashSplitSram) ? ((span + 3u) / 4u)
                                                                       : ((span + gqa_tok_tile - 1u) / gqa_tok_tile);
+                MTLSize gqa_stage_grid = (stage == 1 && !s.conv && !fused_gqa)
+                    ? MTLSizeMake(s.heads * (pos_r + span), span, 1)
+                    : gqa[stage];
                 MTLSize groups = kernel == GqaAll1           ? MTLSizeMake(s.heads, 1, 1)
                                : kernel == GqaFused512       ? MTLSizeMake(s.heads / 2, span, 1)
                                : is_gqa_split                ? MTLSizeMake(s.nk, gqa_splits, gqa_tok_groups)
@@ -1171,7 +1232,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                                : kernel == DeltaUpdateTree   ? MTLSizeMake(s.heads * s.dv, 1, 1)
                                : kernel == DeltaUpdate       ? delta[2]
                                : kernel == DeltaGate         ? delta[3]
-                                                             : (s.conv ? delta : gqa)[stage];
+                                                             : (s.conv ? delta[stage] : gqa_stage_grid);
                 size_t ug_threads = linear->pipelines[DeltaUpdateGate].maxTotalThreadsPerThreadgroup >= 1024 ? 1024 : 512;
                 size_t dh1_threads = linear->pipelines[DeltaAllHead1].maxTotalThreadsPerThreadgroup >= 1024 ? 1024 : 512;
                 size_t dh_threads = (span <= 4 && linear->pipelines[DeltaAllHead].maxTotalThreadsPerThreadgroup >= 1024) ? 1024 : 512;
@@ -1234,7 +1295,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         pending[layer] = (LayerOutput){route, experts, result, invalid, capture, encoded};
         ++planned;
         if (encoded && layer + 1 == depth && tail) {
-            size_t tail_cursor = experts.status + 2 * sizeof(uint32_t);
+            size_t tail_cursor = experts.status + 3 * sizeof(uint32_t);
             tail_encoded = encode_final_tail(linear, command, &encoder, prof, tail,
                 prev_deferred ? &prev_moe_data : NULL, pending[0].route.streams,
                 experts.status, count, sequences, tail_cursor, liveLimit, linear->staging.length,
@@ -1336,15 +1397,17 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         LayerOutput layer = pending[i];
         const RouteChain *chain = layers[i].chain;
         CachedExperts *cache = layers[i].cache;
-        uint32_t invalid = *(uint32_t *)(storage + layer.invalid);
-        uint32_t expert_errors = 0;
+        uint64_t invalid = (uint64_t)*(uint32_t *)(storage + layer.invalid) |
+                           ((uint64_t)*(uint32_t *)(storage + layer.invalid + sizeof(uint32_t)) << 32);
+        uint64_t expert_errors = 0;
         if (invalid && sequences == 1) {
             report(error, capacity, @"non-finite attention projection or mixer");
             return false;
         }
         if (layer.encoded) {
-            uint32_t status = *(uint32_t *)(storage + layer.experts.status);
-            expert_errors = (status >> 1) | *(uint32_t *)(storage + layer.experts.status + sizeof(uint32_t));
+            uint32_t *st = (uint32_t *)(storage + layer.experts.status);
+            uint32_t status = st[0];
+            expert_errors = ((uint64_t)st[2] << 32) | (uint64_t)st[1];
             if (expert_errors && sequences == 1) {
                 report(error, capacity, @"non-finite resident expert projection or router");
                 return false;
@@ -1357,7 +1420,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         }
         if (chain && (invalid | expert_errors)) {
             for (size_t t = 0; t < count; ++t) {
-                uint32_t bit = 1u << t;
+                uint64_t bit = 1ull << t;
                 if (!chain->rows[t].failure && ((invalid | expert_errors) & bit))
                     chain->rows[t].failure = (invalid & bit) ? 1 : 2;
             }
@@ -1407,7 +1470,8 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         ++*advanced;
         if (layer.encoded && cache->completed && i + 1 < planned) continue;
         if (tail && tail_encoded && layer.encoded && cache->completed && i + 1 == depth && !(invalid | expert_errors)) {
-            uint32_t tinv = *(uint32_t *)(storage + tail_invalid);
+            uint64_t tinv = (uint64_t)*(uint32_t *)(storage + tail_invalid) |
+                            ((uint64_t)*(uint32_t *)(storage + tail_invalid + sizeof(uint32_t)) << 32);
             if (!tinv) {
                 size_t width_bytes = layers[i].jobs[0].layout.cols * sizeof(float);
                 tail->completed = true;

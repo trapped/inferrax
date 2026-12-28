@@ -7,7 +7,7 @@ mod prefill;
 
 use crate::checkpoint::{Checkpoint, LoopConfig, LoopMode};
 use crate::linear::NativeProjection;
-use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
+use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_SINGLE_SPAN, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
 use crate::qwen::{self, dim};
 use crate::vision::PromptMultimodal;
 use math::{NGrams, STREAMS, ShortConv, gate, inject, mix, norm};
@@ -249,7 +249,8 @@ fn run_single_layer_range(
         if can_routed {
             let mut seq = [(&mut state.layers[i..end], tok_slice)];
             let xs = [x.as_slice()];
-            match routed_span(c, &mut seq, &xs, start, eps, i, &[], None, None, None)? {
+            let pos_slice = [start];
+            match routed_span(c, &mut seq, &xs, &pos_slice, eps, i, &[], None, None, None)? {
                 (0, _, _, _) => {}
                 (advanced, mut batch, _, _) => {
                     let mut row = batch.pop().ok_or("rk2 corrector: missing routed output")?;
@@ -838,7 +839,7 @@ impl Qwen4 {
             .map(|p| (p.ngrams.clone(), p.conv.clone(), p.gpu_pos)).collect();
         // Share at most 64 MiB of extra operand/tap storage across a 16-row
         // tile. A budget or allocation miss keeps the ordinary replay path.
-        let budget = (64 << 20) / Self::BATCH_ROWS * span;
+        let budget = (64 << 20) / MAX_SINGLE_SPAN * span;
         let taps = ple.len().saturating_mul(self.width).saturating_mul(STREAMS * span * size_of::<f32>());
         let recorded = taps <= budget && State::record(gpu,
             self.layers.iter_mut().filter_map(|l| l.block.resident_state()), pos, span, budget - taps,
@@ -917,7 +918,7 @@ impl Qwen4 {
         greedy_head: Option<(&str, bool)>,
     ) -> Result<Option<BatchOut>, String> {
         let n = tokens.len();
-        if !(2..=Self::BATCH_ROWS).contains(&n) || !c.supports_resident_projections() {
+        if !(2..=MAX_SINGLE_SPAN).contains(&n) || !c.supports_resident_projections() {
             return Ok(None);
         }
         let count = self.layers.len();
@@ -962,8 +963,9 @@ impl Qwen4 {
             };
             let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
             let mut seq = [(&mut self.layers[i..end], tokens)];
+            let pos_slice = [start];
             let (advanced, batch, layer_caps, fout) = routed_span(
-                c, &mut seq, &xs, start, eps, i, cap_ids, final_spec, None, Some(tree),
+                c, &mut seq, &xs, &pos_slice, eps, i, cap_ids, final_spec, None, Some(tree),
             )?;
             if advanced == 0 {
                 return Ok(None);
@@ -1174,7 +1176,8 @@ impl Qwen4 {
                 let res = {
                     let mut seq = [(&mut state.layers[..], *tokens)];
                     let xs = [embed_buf.as_slice()];
-                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec, mrope, None)
+                    let pos_slice = [*start];
+                    routed_span(c, &mut seq, &xs, &pos_slice, eps, 0, cap_ids, final_spec, mrope, None)
                 };
                 state.embed_buf = embed_buf;
                 match res {
@@ -1319,8 +1322,9 @@ impl Qwen4 {
                     let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len));
                     (!handled[r] && len != 0).then_some((r, *start, len, state.rope_delta, needs_mrope))
                 }).collect();
-                for group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                for group in ready.chunk_by(|a, b| a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
                     let (r0, start, len, _, needs_mrope) = group[0];
+                    let positions: Vec<usize> = group.iter().map(|&(_, s, _, _, _)| s).collect();
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
                     let cached_final = rows[0].0.cached_final.clone();
@@ -1375,7 +1379,7 @@ impl Qwen4 {
                     let final_spec = if end == count && !(loop_decode1 && loop_cfg.mode == LoopMode::LoopCd) {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
-                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope, None) {
+                    match routed_span(c, &mut layers, &xs, &positions, eps, i, cap_ids, final_spec, mrope, None) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
                         Ok((advanced, batch, layer_caps, final_out)) => {
                             for (slot, data) in layer_caps {
@@ -1387,12 +1391,12 @@ impl Qwen4 {
                                 }
                             }
                             let mut batch = batch.into_iter();
-                            for &(r, _, _, _, _) in group {
+                            for &(r, r_start, _, _, _) in group {
                                 next[r] = i + advanced;
                                 for (t, row) in batch.by_ref().take(len).enumerate() {
                                     if let Some(error) = row.failure {
                                         streams[r].clear();
-                                        span_errors[r] = Some(format!("Qwen4 at positions {start}..{}: {error}", start + len));
+                                        span_errors[r] = Some(format!("Qwen4 at positions {r_start}..{}: {error}", r_start + len));
                                         continue;
                                     }
                                     if span_errors[r].is_some() { continue; }
@@ -1911,13 +1915,16 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
     active
 }
 
-fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], pos: usize, eps: f32,
+fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], positions: &[usize], eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
                mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
     -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
 {
     let batch_size = sequences.len();
     let span = streams.len() / batch_size;
+    if positions.len() != batch_size {
+        return Err("mismatched routed position count".into());
+    }
     let total_layers = sequences[0].0.len().min(State::MAX_DEPTH);
     let cache = c.expert_cache();
     let shared_id = c.shared_identity();
@@ -1987,11 +1994,11 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     let slabs = cache.as_deref().map_or(&[][..], |c| c.slab_handles());
     let tail = (routes.len() == total_layers).then_some(final_spec).flatten();
     let (advanced, rows, final_out) = if let Some(tm) = tree {
-        State::routed_tree(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, tm)
+        State::routed_tree(c.gpu()?, &mut routes, streams, positions[0], eps, slabs, tail, tm)
     } else {
-        State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, mrope)
+        State::routed(c.gpu()?, &mut routes, streams, positions, eps, slabs, tail, mrope)
     }
-        .map_err(|e| format!("Qwen4 at positions {pos}..{}: {e}", pos + span))?;
+        .map_err(|e| format!("Qwen4 at positions {}..{}: {e}", positions[0], positions[0] + span))?;
     drop(cache);
     let any_selected = routes[..advanced].iter().any(|r| {
         r.cache.as_ref().is_some_and(|(_, t)| t.has_selected())
@@ -2122,7 +2129,7 @@ impl Ple {
             return Err(format!("invalid {conv_w_name} dimensions"));
         }
         let conv = ShortConv::new(&c.cached_values(&conv_w_name)?, kernel, n);
-        let ring_cap = (kernel - 1) * n + MAX_ROUTED_ROWS;
+        let ring_cap = (kernel - 1) * n + MAX_SINGLE_SPAN;
         let shard_ids = shard_names.iter().map(|s| c.entry_id(&format!("{s}.weight"))).collect();
         let key_name = format!("{base}.key_proj");
         let value_name = format!("{base}.value_proj");

@@ -69,11 +69,11 @@ typedef struct {
     uint32_t stage_calls[ProfStageCount];
 } ProfBucket;
 
-static ProfBucket gProfBuckets[17];
+static ProfBucket gProfBuckets[65];
 static bool gProfAtexitRegistered = false;
 
 static void prof_print_summary(void) {
-    for (size_t c = 1; c <= 16; ++c) {
+    for (size_t c = 1; c <= 64; ++c) {
         ProfBucket *b = &gProfBuckets[c];
         if (!b->samples) continue;
         fprintf(stderr,
@@ -187,7 +187,7 @@ static void prof_stage(ProfCtx *p, id<MTLCommandBuffer> cmd, id<MTLComputeComman
 }
 
 static void prof_record_mode2(size_t batch_count, double wall_ms, double encode_ms, double gpu_span) {
-    if (batch_count == 0 || batch_count > 16) return;
+    if (batch_count == 0 || batch_count > 64) return;
     prof_ensure_atexit();
     ProfBucket *b = &gProfBuckets[batch_count];
     if (!b->samples || gpu_span < b->best_gpu_ms) {
@@ -202,7 +202,7 @@ static void prof_record_mode2(size_t batch_count, double wall_ms, double encode_
 
 static void prof_record_detailed(ProfCtx *p, size_t batch_count, double wall_ms,
                                  double encode_ms, double gpu_total_ms) {
-    if (!p || !p->detailed || !p->count || batch_count == 0 || batch_count > 16) return;
+    if (!p || !p->detailed || !p->count || batch_count == 0 || batch_count > 64) return;
     if (gpu_total_ms <= 0.0 || gpu_total_ms > 5000.0) return;
     NSData *data = [p->csb resolveCounterRange:NSMakeRange(0, p->count * 2)];
     if (!data || data.length < p->count * 2 * sizeof(MTLCounterResultTimestamp)) return;

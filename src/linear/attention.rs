@@ -10,7 +10,8 @@ use std::rc::Rc;
 
 // Flattened (request, position) rows, not independent sequences. Keep the
 // native status bits, route buffers and Rust pointer tables in agreement.
-pub(crate) const MAX_ROUTED_ROWS: usize = 16;
+pub(crate) const MAX_SINGLE_SPAN: usize = 16;
+pub(crate) const MAX_ROUTED_ROWS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -63,7 +64,7 @@ pub(crate) struct TreeMeta {
 impl TreeMeta {
     pub(crate) fn from_parents(parents: &[i8]) -> Result<Self, String> {
         let n = parents.len();
-        if !(2..=MAX_ROUTED_ROWS).contains(&n) || parents[0] != -1 {
+        if !(2..=MAX_SINGLE_SPAN).contains(&n) || parents[0] != -1 {
             return Err("invalid speculative tree topology".into());
         }
         let mut meta = Self {
@@ -291,8 +292,8 @@ pub(crate) struct PleRoute<'a> {
 
 #[repr(C)]
 struct PleLayer {
-    states: [*mut *mut c_void; 8],
-    pos: [u32; 8],
+    states: [*mut *mut c_void; 64],
+    pos: [u32; 64],
     key_proj: *const NativeProjection,
     value_proj: *const NativeProjection,
     embeds: *const f32,
@@ -332,35 +333,29 @@ impl RoutedScratch {
     }
 }
 
-/// Inline small-vector for up to 8 concurrent sequence states per layer,
-/// avoiding a heap allocation per layer on every forward step.
+/// Sequence states per layer for a routed forward pass (up to 64 concurrent sequences).
 pub(crate) struct SmallStates<'a> {
-    items: [Option<&'a mut State>; 8],
-    len: usize,
+    items: Vec<&'a mut State>,
 }
 
 impl<'a> SmallStates<'a> {
     pub(crate) fn single(state: &'a mut State) -> Self {
-        let mut items = [const { None }; 8];
-        items[0] = Some(state);
-        Self { items, len: 1 }
+        Self { items: vec![state] }
     }
-    pub(crate) fn len(&self) -> usize { self.len }
+    pub(crate) fn len(&self) -> usize { self.items.len() }
     pub(crate) fn push(&mut self, state: &'a mut State) {
-        assert!(self.len < 8, "routed sequence limit exceeded");
-        self.items[self.len] = Some(state);
-        self.len += 1;
+        assert!(self.items.len() < MAX_ROUTED_ROWS, "routed sequence limit exceeded");
+        self.items.push(state);
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = &State> {
-        self.items[..self.len].iter().map(|s| s.as_deref().unwrap())
+        self.items.iter().map(|s| &**s)
     }
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut State> {
-        self.items[..self.len].iter_mut().map(|s| s.as_deref_mut().unwrap())
+        self.items.iter_mut().map(|s| &mut **s)
     }
     pub(crate) fn split_first_mut(&mut self) -> Option<(&mut State, impl Iterator<Item = &mut State>)> {
-        if self.len == 0 { return None; }
-        let (first, rest) = self.items[..self.len].split_first_mut()?;
-        Some((first.as_deref_mut().unwrap(), rest.iter_mut().map(|s| s.as_deref_mut().unwrap())))
+        let (first, rest) = self.items.split_first_mut()?;
+        Some((&mut **first, rest.iter_mut().map(|s| &mut **s)))
     }
 }
 
@@ -492,10 +487,11 @@ struct RouteWork {
 
 #[repr(C)]
 struct AttentionLayer {
-    states: [*mut *mut c_void; 8],
-    sources: [*mut c_void; 8],
-    logs: [DeltaLog; 8],
-    qk_slots: [u32; 8],
+    states: [*mut *mut c_void; 64],
+    sources: [*mut c_void; 64],
+    logs: [DeltaLog; 64],
+    qk_slots: [u32; 64],
+    seq_pos: [u32; 64],
     sequences: usize,
     shape: Shape,
     jobs: *const NativeProjection,
@@ -507,8 +503,8 @@ struct AttentionLayer {
     capture: *mut f32,
     ple: *const PleLayer,
     qsa: QsaShape,
-    qsa_raw_states: [*mut *mut c_void; 8],
-    qsa_block_states: [*mut *mut c_void; 8],
+    qsa_raw_states: [*mut *mut c_void; 64],
+    qsa_block_states: [*mut *mut c_void; 64],
     mrope_pos: *const u32,
     qsa_blk_mrope_pos: *const u32,
     mrope_axis_lo: u64,
@@ -878,12 +874,14 @@ impl State {
             let raw = unsafe { std::slice::from_raw_parts(self.weights.as_ptr().cast::<u8>(), bytes) };
             self.weights_buf = gpu.pack(self.weights.len(), raw, None, bytes + 256).map(Rc::new);
         }
-        let logs = [self.log(); 8];
-        let mut states = [ptr::null_mut(); 8];
-        let mut qsa_raw_states = [ptr::null_mut(); 8];
-        let mut qsa_block_states = [ptr::null_mut(); 8];
-        let mut sources = [ptr::null_mut(); 8];
-        let mut qk_slots = [0u32; 8];
+        let logs = [self.log(); 64];
+        let mut states = [ptr::null_mut(); 64];
+        let mut qsa_raw_states = [ptr::null_mut(); 64];
+        let mut qsa_block_states = [ptr::null_mut(); 64];
+        let mut sources = [ptr::null_mut(); 64];
+        let mut qk_slots = [0u32; 64];
+        let mut seq_pos = [0u32; 64];
+        seq_pos[0] = self.shape.pos;
         if self.from_backup {
             sources[0] = self.backup;
             qk_slots[0] = self.backup_qk_slot;
@@ -894,7 +892,7 @@ impl State {
         qsa_raw_states[0] = &mut self.qsa_raw_k;
         qsa_block_states[0] = &mut self.qsa_block_k;
         AttentionLayer {
-            states, sources, logs, qk_slots, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
+            states, sources, logs, qk_slots, seq_pos, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
             weights: self.weights.as_ptr(),
             weights_buf: self.weights_buf.as_ref().map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
             weight_count: self.weights.len(),
@@ -911,12 +909,12 @@ impl State {
 
     /// Bind consecutive layers. Only the prefix through the first
     /// miss advances. Its final post-attention residual is the host fallback.
-    pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+    pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], positions: &[usize], eps: f32,
                          slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                          mrope: Option<MropeChunk<'_>>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
-        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, mrope, None)
+        Self::routed_inner(gpu, layers, streams, positions, eps, slabs, final_spec, mrope, None)
     }
 
     pub(crate) fn routed_tree(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
@@ -924,10 +922,11 @@ impl State {
                               tree: &TreeMeta)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
-        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, None, Some(tree))
+        let positions = [pos];
+        Self::routed_inner(gpu, layers, streams, &positions, eps, slabs, final_spec, None, Some(tree))
     }
 
-    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], positions: &[usize], eps: f32,
                     slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                     mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
@@ -937,11 +936,14 @@ impl State {
         }
         let channels = streams[0].len();
         let sequences = layers[0].states.len();
-        if !(1..=8).contains(&sequences) || !streams.len().is_multiple_of(sequences)
+        if !(1..=MAX_ROUTED_ROWS).contains(&sequences) || positions.len() != sequences || !streams.len().is_multiple_of(sequences)
             || streams.iter().any(|x| x.len() != channels || !all_finite(x)) {
             return Err("invalid Qwen4 routed inputs".into());
         }
         let span = streams.len() / sequences;
+        if !(1..=MAX_SINGLE_SPAN).contains(&span) {
+            return Err("invalid Qwen4 routed span".into());
+        }
         let width = channels / 4;
         let experts = layers[0].binding.experts();
         if experts > 4096 { return Ok((0, Vec::new(), None)); }
@@ -994,14 +996,15 @@ impl State {
                     }
                     let first = layer.states.iter().next().ok_or("missing routed state")?;
                     let first_shape = first.shape;
-                    let max_pos = first.max_pos;
-                    if layer.states.len() != sequences || layer.states.iter().any(|s| s.poisoned || s.shape != first_shape) {
+                    let first_base = Shape { pos: 0, ..first_shape };
+                    if layer.states.len() != sequences
+                        || layer.states.iter().zip(positions.iter()).any(|(s, &pr)| {
+                            s.poisoned || Shape { pos: 0, ..s.shape } != first_base
+                                || pr != s.shape.pos as usize || pr + span > s.max_pos
+                        })
+                    {
                         scratch.work = work;
                         return Err("inconsistent routed attention states".into());
-                    }
-                    if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != first_shape.pos as usize || pos + span > max_pos {
-                        scratch.work = work;
-                        return Err(format!("invalid resident attention input at position {pos}"));
                     }
                     (b.attention.as_ptr(), b.mixers.as_ptr(), None, [ptr::null(); 2], b.norm_bufs)
                 }
@@ -1026,13 +1029,19 @@ impl State {
                     }
                     for i in [1, 4] { jobs[i].layout.silu_scale = 0.25; }
                     let first_shape = layer.states.iter().next().ok_or("missing routed state")?.shape;
-                    if layer.states.len() != sequences || layer.states.iter().any(|s| s.poisoned || s.shape != first_shape) {
+                    let first_base = Shape { pos: 0, ..first_shape };
+                    if layer.states.len() != sequences
+                        || layer.states.iter().zip(positions.iter()).any(|(s, &pr)| {
+                            s.poisoned || Shape { pos: 0, ..s.shape } != first_base
+                                || pr != s.shape.pos as usize || pr + span > s.max_pos
+                        })
+                    {
                         scratch.work = work;
                         return Err("inconsistent routed attention states".into());
                     }
                     // The same input streams were validated once before the layer loop.
                     let attention = layer.states.iter().next().unwrap()
-                        .projections_arr(&attn_mats[..*attention_len], span, width, pos, 1.)?;
+                        .projections_arr(&attn_mats[..*attention_len], span, width, positions[0], 1.)?;
                     let norm_buf = norm_bufs.map(|b| b.map_or(ptr::null_mut(), |p| p.handle.as_ptr()));
                     let boxed = Box::new((attention, jobs));
                     let a_ptr = boxed.0.as_ptr();
@@ -1065,7 +1074,7 @@ impl State {
                 if p.states.len() != sequences || p.pos.len() != sequences
                     || p.embed_dim == 0 || p.embeds.len() != streams.len() * p.embed_dim
                     || !all_finite(&p.embeds)
-                    || p.kernel == 0 || p.ring_cap < (p.kernel - 1) * p.dilation + MAX_ROUTED_ROWS
+                    || p.kernel == 0 || p.ring_cap < (p.kernel - 1) * p.dilation + MAX_SINGLE_SPAN
                 {
                     scratch.work = work;
                     return Err("invalid GPU PLE route descriptor".into());
@@ -1090,10 +1099,10 @@ impl State {
                         )
                     }
                 };
-                let mut pos_arr = [0u32; 8];
+                let mut pos_arr = [0u32; 64];
                 pos_arr[..sequences].copy_from_slice(&p.pos);
                 let pl = PleLayer {
-                    states: [ptr::null_mut(); 8],
+                    states: [ptr::null_mut(); 64],
                     pos: pos_arr,
                     key_proj: ptr::null(),
                     value_proj: ptr::null(),
@@ -1129,10 +1138,12 @@ impl State {
             let (first, peers) = layer.states.split_first_mut().ok_or("missing routed state")?;
             let mut item = first.descriptor_ptr(gpu, slot.attention_ptr, 1.);
             item.sequences = sequences;
+            item.seq_pos[0] = positions[0] as u32;
             for (i, state) in peers.enumerate() {
                 state.bind_pool(gpu);
                 item.logs[i + 1] = state.log();
                 item.states[i + 1] = &mut state.memory;
+                item.seq_pos[i + 1] = positions[i + 1] as u32;
                 item.qsa_raw_states[i + 1] = &mut state.qsa_raw_k;
                 item.qsa_block_states[i + 1] = &mut state.qsa_block_k;
                 if state.from_backup {
@@ -1429,7 +1440,7 @@ impl State {
         let s = &self.shape;
         let qsa = self.qsa;
         if self.poisoned { return Err("invalid resident state after failed submission".into()); }
-        if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
+        if !(1..=MAX_SINGLE_SPAN).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
             return Err(format!("invalid resident attention input at position {pos}"));
         }
         let k = (s.nk * s.dk) as usize;
@@ -1465,7 +1476,7 @@ impl State {
         let s = &self.shape;
         let qsa = self.qsa;
         if self.poisoned { return Err("invalid resident state after failed submission".into()); }
-        if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
+        if !(1..=MAX_SINGLE_SPAN).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
             return Err(format!("invalid resident attention input at position {pos}"));
         }
         let k = (s.nk * s.dk) as usize;
@@ -1755,7 +1766,7 @@ mod tests {
         assert!(state.step(&gpu, &jobs, &[f32::NAN], 0, 0.).is_err());
         assert!(state.step(&gpu, &jobs, &[1.], 1, 0.).is_err());
         assert!(state.steps(&gpu, &jobs, &[], 0, 0.).is_err());
-        assert!(state.steps(&gpu, &jobs, &[&[1.][..]; MAX_ROUTED_ROWS + 1], 0, 0.).is_err());
+        assert!(state.steps(&gpu, &jobs, &[&[1.][..]; MAX_SINGLE_SPAN + 1], 0, 0.).is_err());
         assert!(state.steps(&gpu, &jobs, &[&[1.], &[1., 2.]], 0, 0.).is_err());
         assert!(state.steps(&gpu, &jobs, &[&[1.], &[f32::NAN]], 0, 0.).is_err());
         assert_eq!(gpu.waits(), 0);
@@ -2131,6 +2142,194 @@ mod tests {
                 pos = end;
             }
             eprintln!("gqa_{name} vs fp16 max_rel_rmse={max_rel_rmse:.4} min_cos={min_cos:.6} across pos=0..{total}");
+        }
+    }
+
+    #[test]
+    fn qwen4_routed_large_batch_and_mixed_pos_matches_serial() {
+        use crate::linear::Affine;
+        let gpu = Linear::new().unwrap();
+        let (width, channels, hidden) = (1024usize, 4096usize, 512usize);
+        let (nk, heads, dk, dv, rotary) = (2u32, 4u32, 256u32, 256u32, 64u32);
+        let (experts, k, hc_down_rows) = (256usize, 4usize, 256usize);
+        let eps = 1e-6_f32;
+        let base_shape = Shape {
+            nk, heads, dk, dv, conv: 0, gate: 2, rotary, pos: 0, eps, theta: 10000.0, offset: 0.0, rope_delta: 0,
+        };
+        let qk_norm = vec![0.1_f32; (2 * dk) as usize];
+        let mk_bf16 = |n: usize, seed: usize, scale: f32| -> Vec<u8> {
+            (0..n).flat_map(|i| {
+                let v = (((i.wrapping_mul(17) + seed * 31) % 13) as f32 - 6.0) * scale;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            }).collect()
+        };
+        let mk_u4 = |rows: usize, cols: usize, seed: usize, sc_val: f32| {
+            let codes: Vec<u8> = (0..rows * cols / 2)
+                .map(|i| ((i.wrapping_mul(29) + seed * 19 + i / 7) & 0xff) as u8)
+                .collect();
+            let ng = rows * (cols / 64);
+            let scales = mk_bf16(ng, seed + 3, sc_val);
+            let biases = mk_bf16(ng, seed + 7, sc_val * 0.5);
+            let packed = gpu.pack(cols, &codes, Some(Affine {
+                bits: 4, group: 64, dtype: Dtype::BF16, scales: &scales, biases: &biases,
+            }), 16 << 20).unwrap();
+            (codes, scales, biases, packed)
+        };
+        fn mk_mat<'a>(
+            rows: usize, cols: usize, data: &'a [u8], scales: &'a [u8], biases: &'a [u8],
+            packed: &'a super::super::Packed,
+        ) -> Matrix<'a> {
+            Matrix {
+                rows, width: cols, dtype: Dtype::U32, data,
+                affine: Some(Affine { bits: 4, group: 64, dtype: Dtype::BF16, scales, biases }),
+                packed: Some(packed), quant: None, native_quant: None,
+            }
+        }
+
+        // Attention matrices: Q (2*heads*dk=2048), K (512), V (512), O (1024x1024)
+        let q = mk_u4(2 * (heads * dk) as usize, width, 1, 0.002);
+        let kk = mk_u4((nk * dk) as usize, width, 2, 0.002);
+        let v = mk_u4((nk * dk) as usize, width, 3, 0.002);
+        let o = mk_u4(width, (heads * dk) as usize, 4, 0.002);
+
+        // Mixer + router matrices (all 4-bit g64 BF16)
+        let m0 = mk_u4(4, channels, 5, 0.001);
+        let m1 = mk_u4(hc_down_rows, channels, 6, 0.001);
+        let m2 = mk_u4(channels, hc_down_rows, 7, 0.001);
+        let m3 = mk_u4(4, channels, 8, 0.001);
+        let m4 = mk_u4(hc_down_rows, channels, 9, 0.001);
+        let m5 = mk_u4(channels, hc_down_rows, 10, 0.001);
+        let r_gate = mk_u4(experts, width, 11, 0.002);
+        let s_gate = mk_u4(1, width, 12, 0.002);
+
+        let n_unique = 4usize;
+        let mut exp_bufs = Vec::with_capacity(n_unique);
+        for e in 0..n_unique {
+            let g = mk_u4(hidden, width, 20 + e * 3, 0.002);
+            let u = mk_u4(hidden, width, 21 + e * 3, 0.002);
+            let d = mk_u4(width, hidden, 22 + e * 3, 0.002);
+            exp_bufs.push((g, u, d));
+        }
+        let mut addrs = Vec::with_capacity(experts + 1);
+        let mut resources = Vec::with_capacity(n_unique * 3);
+        for (g, u, d) in &exp_bufs {
+            resources.push(g.3.handle.as_ptr());
+            resources.push(u.3.handle.as_ptr());
+            resources.push(d.3.handle.as_ptr());
+        }
+        for e in 0..=experts {
+            let (g, u, d) = &exp_bufs[e % n_unique];
+            addrs.push([g.3.gpu_addr, u.3.gpu_addr, d.3.gpu_addr]);
+        }
+        let norm0: Cow<'_, [f32]> = Cow::Owned(vec![0.05_f32; channels]);
+        let norm1: Cow<'_, [f32]> = Cow::Owned(vec![0.05_f32; channels]);
+        let expert_names = [String::new(), String::new(), String::new()];
+
+        let make_binding = || RouteBinding::Dynamic {
+            attention: [
+                Some(mk_mat(2 * (heads * dk) as usize, width, &q.0, &q.1, &q.2, &q.3)),
+                Some(mk_mat((nk * dk) as usize, width, &kk.0, &kk.1, &kk.2, &kk.3)),
+                Some(mk_mat((nk * dk) as usize, width, &v.0, &v.1, &v.2, &v.3)),
+                Some(mk_mat(width, (heads * dk) as usize, &o.0, &o.1, &o.2, &o.3)),
+                None,
+            ],
+            attention_len: 4,
+            mixers: [
+                mk_mat(4, channels, &m0.0, &m0.1, &m0.2, &m0.3),
+                mk_mat(hc_down_rows, channels, &m1.0, &m1.1, &m1.2, &m1.3),
+                mk_mat(channels, hc_down_rows, &m2.0, &m2.1, &m2.2, &m2.3),
+                mk_mat(4, channels, &m3.0, &m3.1, &m3.2, &m3.3),
+                mk_mat(hc_down_rows, channels, &m4.0, &m4.1, &m4.2, &m4.3),
+                mk_mat(channels, hc_down_rows, &m5.0, &m5.1, &m5.2, &m5.3),
+                mk_mat(experts, width, &r_gate.0, &r_gate.1, &r_gate.2, &r_gate.3),
+                mk_mat(1, width, &s_gate.0, &s_gate.1, &s_gate.2, &s_gate.3),
+            ],
+            norms: [norm0.clone(), norm1.clone()],
+            norm_bufs: [None, None],
+            selector: Some((k, true)),
+        };
+        let make_cache = || Some((&expert_names, ResidentExperts {
+            addrs: Cow::Borrowed(&addrs),
+            table_buf: None,
+            slot_map: None,
+            resources: Cow::Borrowed(&resources),
+            hidden,
+            k,
+            normalize: true,
+            flags: 0,
+            selected_start: 0,
+            selected_end: 0,
+        }));
+
+        for bsz in [16usize, 32, 48] {
+            let positions: Vec<usize> = (0..bsz).map(|r| (r * 3) % 13).collect();
+            let make_state = || {
+                let mut s = State::new(base_shape, qk_norm.clone()).unwrap();
+                s.set_max_pos(64);
+                s
+            };
+            let mut bat_states: Vec<State> = (0..bsz).map(|_| make_state()).collect();
+            let mut ser_states: Vec<State> = (0..bsz).map(|_| make_state()).collect();
+
+            // Warm each sequence up to its own starting position pos_r.
+            for r in 0..bsz {
+                for p in 0..positions[r] {
+                    let warm_x: Vec<f32> = (0..channels)
+                        .map(|j| (((r * 17 + p * 31 + j) as f32) * 0.037).sin() * 0.2)
+                        .collect();
+                    let mut route_b = [Route {
+                        states: SmallStates::single(&mut bat_states[r]),
+                        binding: make_binding(), cache: make_cache(), capture: None, ple: None,
+                    }];
+                    let (_, out_b, _) = State::routed(&gpu, &mut route_b, &[warm_x.as_slice()], &[p], eps, &[], None, None).unwrap();
+                    assert!(out_b[0].complete && out_b[0].failure.is_none());
+                    let mut route_s = [Route {
+                        states: SmallStates::single(&mut ser_states[r]),
+                        binding: make_binding(), cache: make_cache(), capture: None, ple: None,
+                    }];
+                    let (_, out_s, _) = State::routed(&gpu, &mut route_s, &[warm_x.as_slice()], &[p], eps, &[], None, None).unwrap();
+                    assert!(out_s[0].complete && out_s[0].failure.is_none());
+                }
+            }
+
+            let xs_owned: Vec<Vec<f32>> = (0..bsz)
+                .map(|r| (0..channels).map(|j| (((r * 13 + j) as f32) * 0.051).cos() * 0.25).collect())
+                .collect();
+            let xs: Vec<&[f32]> = xs_owned.iter().map(Vec::as_slice).collect();
+
+            // Serial reference
+            let mut expected = Vec::with_capacity(bsz);
+            for r in 0..bsz {
+                let mut route_s = [Route {
+                    states: SmallStates::single(&mut ser_states[r]),
+                    binding: make_binding(), cache: make_cache(), capture: None, ple: None,
+                }];
+                let (_, out_s, _) = State::routed(&gpu, &mut route_s, &[xs[r]], &[positions[r]], eps, &[], None, None).unwrap();
+                assert!(out_s[0].complete && out_s[0].failure.is_none());
+                expected.push(out_s[0].residual.clone());
+            }
+
+            // Batched call (MUST be exactly 1 GPU wait)
+            let before_waits = gpu.waits();
+            let (first, rest) = bat_states.split_first_mut().unwrap();
+            let mut ss = SmallStates::single(first);
+            for s in rest.iter_mut() { ss.push(s); }
+            let mut route_b = [Route {
+                states: ss, binding: make_binding(), cache: make_cache(), capture: None, ple: None,
+            }];
+            let (adv, out_b, _) = State::routed(&gpu, &mut route_b, &xs, &positions, eps, &[], None, None).unwrap();
+            assert_eq!(gpu.waits() - before_waits, 1, "B={bsz} must execute in 1 wait");
+            assert_eq!(adv, 1);
+            assert_eq!(out_b.len(), bsz);
+            let mut max_abs = 0.0_f32;
+            for r in 0..bsz {
+                assert!(out_b[r].complete && out_b[r].failure.is_none(), "B={bsz} r={r} failed: {:?}", out_b[r].failure);
+                for (&a, &b) in out_b[r].residual.iter().zip(&expected[r]) {
+                    assert!(a.is_finite(), "B={bsz} r={r} non-finite");
+                    max_abs = max_abs.max((a - b).abs());
+                }
+            }
+            assert!(max_abs < 1e-2, "B={bsz} mixed-pos max_abs={max_abs}");
         }
     }
 }

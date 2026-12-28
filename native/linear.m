@@ -65,7 +65,7 @@ enum { SimdWidth = 32, ApplyBatchBytes = 32 * 1024 * 1024, BatchBytes = 64 * 102
 enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, DeltaGate,
        DeltaConvPrepare, DeltaUpdateGate, DeltaAllPair, DeltaAllHead, DeltaAllHead1,
        GqaPrepare, GqaScores, GqaSoftmax, GqaMix, GqaFused, GqaFused512, GqaFlash, GqaFlashSplit, GqaFlashSplit2, GqaFlashSplit3, GqaFlashSplit4, GqaFlashSplitH1, GqaFlashSplitH2, GqaFlashSplitH3, GqaFlashSplitH4, GqaFlashSplitSram, GqaFlashReduce, GqaAll1, HcNorm, HcNorm2048, HcNorm2048Moe, HcMix, AffineTile,
-       ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentExpert, ResidentCombine, ResidentDownCombine,
+       ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentBucket256, ResidentExpert, ResidentCombine, ResidentDownCombine,
        ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
        DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
@@ -376,7 +376,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"delta_update", @"delta_gate", @"delta_conv_prepare", @"delta_update_gate", @"delta_all_pair", @"delta_all_head", @"delta_all_head_1",
                              @"gqa_prepare", @"gqa_scores",
                              @"gqa_softmax", @"gqa_mix", @"gqa_fused", @"gqa_fused512", @"gqa_flash", @"gqa_flash_split", @"gqa_flash_split_2", @"gqa_flash_split_3", @"gqa_flash_split_4", @"gqa_flash_split_h1", @"gqa_flash_split_h2", @"gqa_flash_split_h3", @"gqa_flash_split_h4", @"gqa_flash_split_sram", @"gqa_flash_reduce", @"gqa_all_1", @"hc_norm", @"hc_norm_2048", @"hc_norm_2048_moe", @"hc_mix", @"affine_tile",
-                             @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_expert", @"resident_combine", @"resident_down_combine",
+                             @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_bucket_256", @"resident_expert", @"resident_combine", @"resident_down_combine",
                              @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
@@ -775,6 +775,37 @@ static bool plan_direct(const Projection *job, size_t inputs, size_t cursor, siz
     return true;
 }
 
+static bool plan_direct_shared(const Projection *job, size_t inputs, size_t shared_input, size_t cursor, size_t limit, Slice *slice) {
+    if (!job->packed) return false;
+    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)job->packed;
+    size_t base = job->packed_offset;
+    if (base > buffer.length) return false;
+    Slice trial = {0};
+    Layout s = job->layout;
+    if (s.quant_fmt != 0u) {
+        size_t total = 0;
+        if (!quant_layout_offsets(s.quant_fmt - 1u, (uint32_t)job->rows, s.cols, NULL, NULL, &total) ||
+            total > buffer.length - base ||
+            !region(&cursor, job->rows, inputs * sizeof(float), limit, &trial.result)) return false;
+        trial.input = shared_input;
+        trial.weights = base;
+        trial.end = cursor;
+        trial.direct = true;
+        *slice = trial;
+        return true;
+    }
+    if (!packed_regions(job->rows * s.weight_stride, job->rows * s.param_stride, buffer.length - base, &trial) ||
+        !region(&cursor, job->rows, inputs * sizeof(float), limit, &trial.result)) return false;
+    trial.input = shared_input;
+    trial.weights += base;
+    trial.scales += base;
+    trial.biases += base;
+    trial.end = cursor;
+    trial.direct = true;
+    *slice = trial;
+    return true;
+}
+
 static size_t fitting_rows(Layout s, size_t remaining, size_t inputs, size_t cursor, size_t limit, Slice *slice) {
     // The shader's grid row index is uint; split larger logical row counts.
     size_t low = 0, high = MIN(remaining, (size_t)UINT32_MAX);
@@ -851,6 +882,39 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
         for (size_t done = 0; done < inputs;) {
             size_t left = inputs - done;
             if (lanes) {
+                // Apple9 SIMD-group matrix GEMM for large batches (M >= 12) on 4-bit g64 BF16 weights.
+                if (!linear->has_native_nax && left >= 12 && count >= 256 && (s.cols % 64u) == 0u && linear->library != nil) {
+                    uint32_t bm = left >= 17 ? 32u : 16u;
+                    NSString *sgm_name = bm == 32u ? @"linear_u4_sgm_32x32" : @"linear_u4_sgm_16x32";
+                    id<MTLComputePipelineState> sgm_pso = nil;
+                    @synchronized(linear->quant_psos) {
+                        sgm_pso = linear->quant_psos[sgm_name];
+                        if (!sgm_pso) {
+                            id<MTLFunction> fn = [linear->library newFunctionWithName:sgm_name];
+                            if (fn) {
+                                NSError *err = nil;
+                                sgm_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:&err];
+                                if (sgm_pso) linear->quant_psos[sgm_name] = sgm_pso;
+                            }
+                        }
+                    }
+                    if (sgm_pso) {
+                        struct { uint32_t cols, rows, m; float silu_scale; } sp = {
+                            s.cols, (uint32_t)count, (uint32_t)left, s.silu_scale
+                        };
+                        [encoder setComputePipelineState:sgm_pso];
+                        [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                        [encoder setBuffer:weights offset:slice.weights atIndex:1];
+                        [encoder setBuffer:weights offset:slice.scales atIndex:2];
+                        [encoder setBuffer:weights offset:slice.biases atIndex:3];
+                        [encoder setBuffer:linear->staging offset:slice.result + done * count * sizeof(float) atIndex:4];
+                        [encoder setBytes:&sp length:sizeof(sp) atIndex:5];
+                        [encoder dispatchThreadgroups:MTLSizeMake((count + 31u) / 32u, (left + bm - 1u) / bm, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        done += left;
+                        continue;
+                    }
+                }
                 // Barrier-free R=2 S=2 half4 stream-X Pairs reading L2-hot pre-converted half x_h directly
                 // (0 barriers, 0 Split-K reduce!) for wide-K medium projections (attn_out 2048x4096) at M = 2..=8.
                 if (fast_reduce && x_h_ready && done == 0u && linear->nax_scratch &&
@@ -1803,6 +1867,31 @@ bool emlx_linear_apply_batch(void *handle, const Projection *jobs, size_t inputs
 uint64_t emlx_linear_batched_dispatches(void *handle) {
     EmlxLinear *linear = (__bridge EmlxLinear *)handle;
     return linear->batched_dispatches;
+}
+
+bool emlx_linear_apply_direct(void *handle, const Projection *job, const float *x, float *y,
+                              size_t count, char *error, size_t capacity) {
+    @autoreleasepool {
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        if (!ensure_staging(linear, error, capacity)) return false;
+        if (!job || !job->packed || !count) return false;
+        id<MTLBuffer> staging = linear->staging;
+        Slice slice = {0};
+        if (!plan_direct(job, count, 0, staging.length, &slice)) {
+            report(error, capacity, @"Direct projection exceeds staging capacity");
+            return false;
+        }
+        uint8_t *storage = staging.contents;
+        memcpy(storage + slice.input, x, count * job->layout.cols * sizeof(float));
+        id<MTLCommandBuffer> command = sync_command_buffer(linear->queue);
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!command || !encoder) return false;
+        project(linear, encoder, job, slice, 0, job->rows, count);
+        [encoder endEncoding];
+        if (!complete(linear, command, error, capacity)) return false;
+        memcpy(y, storage + slice.result, count * job->rows * sizeof(float));
+        return true;
+    }
 }
 
 uint64_t emlx_linear_waits(void *handle) {

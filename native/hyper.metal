@@ -34,7 +34,7 @@ kernel void hc_norm_2048(constant HcShape &s [[buffer(0)]],
     if (tid < 32) {
         float squares = simd_sum(lane < 16 ? partials[lane] : 0.0f);
         if (tid == 0) {
-            if (!isfinite(squares)) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+            if (!isfinite(squares)) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
             inv = 1.0f / sqrt(squares / 2048.0f + s.eps);
         }
     }
@@ -53,7 +53,7 @@ kernel void hc_norm_2048(constant HcShape &s [[buffer(0)]],
         if ((tid & 15u) == 0u) norm_xsum[group * 32u + (tid >> 4)] = ps;
         if ((group & 3u) == 0u && tid < 32u) norm_xsum[32768u + row * 32u + tid] = 0.0f;
     }
-    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
 }
 
 inline float hc_no_fma_madd(float acc, float a, float b) {
@@ -109,7 +109,7 @@ kernel void hc_norm_2048_moe(constant HcMoeShape &s [[buffer(0)]],
         if (ok_z) { if (isfinite(vz)) x.z = vz; else moe_bad = true; }
         if (ok_w) { if (isfinite(vw)) x.w = vw; else moe_bad = true; }
         if (simd_any(moe_bad) && lane == 0) {
-            atomic_fetch_or_explicit(moe_invalid, 1u << row, memory_order_relaxed);
+            atomic_fetch_or_explicit(&moe_invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
         }
         streams4[start4 + tid] = x;
     }
@@ -119,7 +119,7 @@ kernel void hc_norm_2048_moe(constant HcMoeShape &s [[buffer(0)]],
     if (tid < 32) {
         float squares = simd_sum(lane < 16 ? partials[lane] : 0.0f);
         if (tid == 0) {
-            if (!isfinite(squares)) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+            if (!isfinite(squares)) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
             inv = 1.0f / sqrt(squares / 2048.0f + s.eps);
         }
     }
@@ -138,7 +138,7 @@ kernel void hc_norm_2048_moe(constant HcMoeShape &s [[buffer(0)]],
         if ((tid & 15u) == 0u) norm_xsum[group * 32u + (tid >> 4)] = ps;
         if ((group & 3u) == 0u && tid < 32u) norm_xsum[32768u + row * 32u + tid] = 0.0f;
     }
-    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
 }
 
 kernel void hc_norm(constant HcShape &s [[buffer(0)]],
@@ -178,7 +178,7 @@ kernel void hc_norm(constant HcShape &s [[buffer(0)]],
         if (tid < 32) {
             float squares = simd_sum(lane < 16 ? partials[lane] : 0.0f);
             if (tid == 0) {
-                if (!isfinite(squares)) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+                if (!isfinite(squares)) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
                 inv = 1.0f / sqrt(squares / 2048.0f + s.eps);
             }
         }
@@ -193,7 +193,7 @@ kernel void hc_norm(constant HcShape &s [[buffer(0)]],
             bad |= !isfinite(x);
             normalized[start + i] = x;
         }
-        if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+        if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
         return;
     }
     float sum = 0;
@@ -216,7 +216,7 @@ kernel void hc_norm(constant HcShape &s [[buffer(0)]],
         }
         float squares = simd_sum(sum);
         if (tid == 0) {
-            if (!isfinite(squares)) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+            if (!isfinite(squares)) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
             inv = 1.0f / sqrt(squares / float(s.width) + s.eps);
         }
     }
@@ -228,7 +228,7 @@ kernel void hc_norm(constant HcShape &s [[buffer(0)]],
         bad |= !isfinite(x);
         normalized[start + i] = x;
     }
-    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
 }
 
 inline float mix_streams(device const float *normalized, device const float *logits,
@@ -241,7 +241,7 @@ inline float mix_streams(device const float *normalized, device const float *log
         bad |= !isfinite(up[j]) || !isfinite(logits[stream]);
         sum += normalized[stream * width + col] * logistic(up[j]) * 0.25f;
     }
-    if (bad || !isfinite(sum)) atomic_fetch_or_explicit(invalid, 1u << err_row, memory_order_relaxed);
+    if (bad || !isfinite(sum)) atomic_fetch_or_explicit(&invalid[err_row >> 5], 1u << (err_row & 31u), memory_order_relaxed);
     return sum;
 }
 
@@ -255,7 +255,7 @@ inline float mix_streams_h(device const half *norm_h, device const float *logits
         bad |= !isfinite(up[j]) || !isfinite(logits[stream]);
         sum += float(norm_h[stream * width + col]) * logistic(up[j]) * 0.25f;
     }
-    if (bad || !isfinite(sum)) atomic_fetch_or_explicit(invalid, 1u << err_row, memory_order_relaxed);
+    if (bad || !isfinite(sum)) atomic_fetch_or_explicit(&invalid[err_row >> 5], 1u << (err_row & 31u), memory_order_relaxed);
     return sum;
 }
 
@@ -494,7 +494,7 @@ kernel void ple_gate_norm(constant PleShape &s [[buffer(0)]],
         ring[ring_off + i] = c;
     }
     if (simd_any(bad) && lane == 0) {
-        atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+        atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
     }
 }
 
@@ -522,7 +522,7 @@ kernel void ple_conv_add(constant PleShape &s [[buffer(0)]],
         float local = sum * logistic(sum);
         ulong off = ulong(s.first + t) * channels + ch;
         float out = streams[off] + gated[off] + local;
-        if (!isfinite(out)) atomic_fetch_or_explicit(invalid, 1u << (s.first + t), memory_order_relaxed);
+        if (!isfinite(out)) atomic_fetch_or_explicit(&invalid[(s.first + t) >> 5], 1u << ((s.first + t) & 31u), memory_order_relaxed);
         streams[off] = out;
     }
 }
@@ -564,7 +564,7 @@ kernel void ple_conv_add_tree(constant PleShape &s [[buffer(0)]],
         float local = sum * logistic(sum);
         ulong off = ulong(s.first + t) * channels + ch;
         float out = streams[off] + gated[off] + local;
-        if (!isfinite(out)) atomic_fetch_or_explicit(invalid, 1u << (s.first + t), memory_order_relaxed);
+        if (!isfinite(out)) atomic_fetch_or_explicit(&invalid[(s.first + t) >> 5], 1u << ((s.first + t) & 31u), memory_order_relaxed);
         streams[off] = out;
     }
 }

@@ -427,6 +427,16 @@ unsafe extern "C" {
         capacity: usize,
     ) -> bool;
     fn emlx_linear_batched_dispatches(handle: *mut c_void) -> u64;
+    #[cfg(test)]
+    fn emlx_linear_apply_direct(
+        handle: *mut c_void,
+        job: *const NativeProjection,
+        x: *const f32,
+        y: *mut f32,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
     fn emlx_linear_destroy(handle: *mut c_void);
     fn emlx_linear_set_act_quant(handle: *mut c_void, mode: u32);
     fn emlx_clone_buffers(handle: *mut c_void, bufs: *const *mut c_void, count: usize) -> *mut c_void;
@@ -1681,5 +1691,72 @@ mod tests {
         assert!(linear.apply(&x, 1, Dtype::F16, &data, None).is_err());
         let unaligned = Affine { group: 5, ..params };
         assert!(linear.apply(&x[..10], 1, Dtype::U32, &[0; 5], Some(unaligned)).is_err());
+    }
+
+    #[test]
+    fn linear_u4_sgm_parity() {
+        let gpu = Linear::new().unwrap();
+        let (rows, cols) = (280usize, 512usize);
+        let ng = cols / 64;
+        let codes: Vec<u8> = (0..rows * cols / 2)
+            .map(|i| ((i.wrapping_mul(37) + i / 11 + 5) & 0xff) as u8)
+            .collect();
+        let scales_f32: Vec<f32> = (0..rows * ng)
+            .map(|i| 0.015625 * (1.0 + (i % 7) as f32 * 0.25))
+            .collect();
+        let biases_f32: Vec<f32> = (0..rows * ng)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.03125)
+            .collect();
+        let scales = encoded(Dtype::BF16, &scales_f32);
+        let biases = encoded(Dtype::BF16, &biases_f32);
+        let affine = Some(Affine { bits: 4, group: 64, dtype: Dtype::BF16, scales: &scales, biases: &biases });
+        let packed = gpu.pack(rows, &codes, affine, 4 << 20).unwrap();
+        let m = crate::checkpoint::Matrix {
+            rows, width: cols, dtype: Dtype::U32, data: &codes, affine,
+            packed: Some(&packed), quant: None, native_quant: None,
+        };
+        let mut job = NativeProjection::matrix(&m).unwrap();
+        for silu_scale in [0.0_f32, 0.25_f32] {
+            job.layout.silu_scale = silu_scale;
+            for count in [13usize, 16, 25, 32, 48, 64] {
+                let x: Vec<f32> = (0..count * cols)
+                    .map(|i| ((i as f32 * 0.173).sin()) * 0.5)
+                    .collect();
+                let mut y = vec![0.0_f32; count * rows];
+                let mut err = [0_u8; 4096];
+                let ok = unsafe {
+                    emlx_linear_apply_direct(
+                        gpu.handle.as_ptr(), &job, x.as_ptr(), y.as_mut_ptr(),
+                        count, err.as_mut_ptr().cast(), err.len(),
+                    )
+                };
+                assert!(ok, "silu={silu_scale} count={count}: {}", metal_error(&err));
+                let mut max_abs = 0.0_f32;
+                for t in 0..count {
+                    for r in 0..rows {
+                        let mut acc = 0.0_f32;
+                        for g in 0..ng {
+                            let sc = scales_f32[r * ng + g];
+                            let bi = biases_f32[r * ng + g];
+                            for j in 0..64 {
+                                let c = g * 64 + j;
+                                let byte = codes[(r * cols + c) / 2];
+                                let q = if (c & 1) == 0 { byte & 15 } else { byte >> 4 };
+                                let w = q as f32 * sc + bi;
+                                acc += x[t * cols + c] * w;
+                            }
+                        }
+                        let expected = if silu_scale != 0.0 {
+                            let xs = acc * silu_scale;
+                            xs / (1.0 + (-xs).exp())
+                        } else {
+                            acc
+                        };
+                        max_abs = max_abs.max((y[t * rows + r] - expected).abs());
+                    }
+                }
+                assert!(max_abs < 1e-2, "silu={silu_scale} count={count} max_abs={max_abs}");
+            }
+        }
     }
 }

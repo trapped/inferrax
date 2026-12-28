@@ -48,7 +48,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     Slice down_s = {0}, up_s = {0};
     // CPU-written scratch (inv, optional norm, zeros) must stay below cpu_limit
     // so earlier in-flight command buffers cannot overlap them.
-    if (!region(&cursor, 1, sizeof(uint32_t), cpu_limit, &inv_off) ||
+    if (!region(&cursor, 2, sizeof(uint32_t), cpu_limit, &inv_off) ||
         (!tail->norm_buf && !region(&cursor, channels, sizeof(float), cpu_limit, &norm_off)) ||
         !region(&cursor, 4, count * sizeof(float), cpu_limit, &zeros_off) ||
         !region(&cursor, channels, count * sizeof(float), limit, &normed_off) ||
@@ -59,28 +59,40 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     size_t scratch_cursor = cursor;
     if (!plan_direct(tail->down, count, scratch_cursor, limit, &down_s)) return false;
     scratch_cursor = down_s.end;
-    bool fused_up = count <= 16 && tail->up->layout.quant_fmt == 0u && tail->up->layout.cols == 256 &&
+    bool fused_up = tail->up->layout.quant_fmt == 0u && tail->up->layout.cols == 256 &&
         tail->up->layout.bits == 4 && tail->up->layout.group == 64 && tail->up->layout.format == 2;
     if (!plan_direct(tail->up, count, scratch_cursor, limit, &up_s)) return false;
 
     // Optionally plan packed greedy lm_head reusing scratch_cursor (after up/mix finish).
+    // Chunk when head_count logits would exceed staging headroom (e.g. 32/64 rows * 248K vocab).
     Slice head_s = {0};
-    size_t winners_off = 0, tiles = 0;
+    size_t winners_off = 0, tiles = 0, head_in_off = 0, head_chunk = 0;
     size_t head_count = tail->head_last_only ? sequences : count;
     bool run_head = false;
+    bool copy_head_in = tail->head_last_only && span > 1 && sequences > 1;
     if (tail->lm_head && tail->lm_head->packed && tail->tokens) {
         size_t head_cursor = cursor;
-        if (plan_direct(tail->lm_head, head_count, head_cursor, limit, &head_s)) {
-            uint32_t vocab = (uint32_t)tail->lm_head->rows;
-            tiles = (vocab + 511) / 512;
-            typedef struct { uint32_t score, id; } Winner;
-            if (region(&head_s.end, head_count * tiles, sizeof(Winner), limit, &winners_off)) {
-                run_head = true;
+        uint32_t vocab = (uint32_t)tail->lm_head->rows;
+        tiles = (vocab + 511) / 512;
+        typedef struct { uint32_t score, id; } Winner;
+        if (region(&head_cursor, head_count * tiles, sizeof(Winner), limit, &winners_off) &&
+            (!copy_head_in || region(&head_cursor, head_count * (size_t)width, sizeof(float), limit, &head_in_off))) {
+            size_t try_chunk = head_count;
+            while (try_chunk >= 1) {
+                Slice cand = {0};
+                if (plan_direct(tail->lm_head, try_chunk, head_cursor, limit, &cand)) {
+                    head_s = cand;
+                    head_chunk = try_chunk;
+                    run_head = true;
+                    break;
+                }
+                if (try_chunk == 1) break;
+                try_chunk = (try_chunk + 1) / 2;
             }
         }
     }
 
-    *(uint32_t *)(storage + inv_off) = 0;
+    memset(storage + inv_off, 0, 2 * sizeof(uint32_t));
     memset(storage + zeros_off, 0, 4 * count * sizeof(float));
     if (!tail->norm_buf) memcpy(storage + norm_off, tail->norm, channels * sizeof(float));
 
@@ -175,8 +187,10 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     if (count > 1) linear->batched_dispatches += fused_up ? 2 : 3;
 
     if (run_head) {
-        if (tail->head_last_only && span > 1 && sequences > 1) {
-            size_t row_bytes = (size_t)width * sizeof(float);
+        typedef struct { uint32_t score, id; } Winner;
+        size_t row_bytes = (size_t)width * sizeof(float);
+        size_t src_head_base = head_in_off;
+        if (copy_head_in) {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
             if (!command) {
                 if (@available(macOS 26.0, *)) {
@@ -187,7 +201,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
                     for (size_t s = 0; s < sequences; ++s) {
                         size_t src = mixed_off + ((s + 1) * span - 1) * row_bytes;
                         [m4e->enc4 copyFromBuffer:staging sourceOffset:src toBuffer:staging
-                                destinationOffset:head_s.input + s * row_bytes size:row_bytes];
+                                destinationOffset:head_in_off + s * row_bytes size:row_bytes];
                     }
                     [m4e->enc4 barrierAfterEncoderStages:MTLStageBlit
                                      beforeEncoderStages:MTLStageDispatch
@@ -202,7 +216,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 for (size_t s = 0; s < sequences; ++s) {
                     size_t src = mixed_off + ((s + 1) * span - 1) * row_bytes;
                     [blit copyFromBuffer:staging sourceOffset:src toBuffer:staging
-                       destinationOffset:head_s.input + s * row_bytes size:row_bytes];
+                       destinationOffset:head_in_off + s * row_bytes size:row_bytes];
                 }
                 [blit endEncoding];
                 encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -211,20 +225,25 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
             }
         } else {
             staging_barrier(linear, encoder);
-            head_s.input = (tail->head_last_only && span > 1)
-                ? mixed_off + (span - 1) * (size_t)width * sizeof(float)
+            src_head_base = (tail->head_last_only && span > 1)
+                ? mixed_off + (span - 1) * row_bytes
                 : mixed_off;
         }
         uint32_t vocab = (uint32_t)tail->lm_head->rows;
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfLmHead); encoder = *encoder_ref; }
-        project(linear, encoder, tail->lm_head, head_s, 0, vocab, head_count);
-        if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfGreedy); encoder = *encoder_ref; }
-        else staging_barrier(linear, encoder);
-        [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
-        [encoder setBuffer:staging offset:head_s.result atIndex:0];
-        [encoder setBuffer:staging offset:winners_off atIndex:1];
-        [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
-        [encoder dispatchThreadgroups:MTLSizeMake(tiles, head_count, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        for (size_t hd = 0; hd < head_count; hd += head_chunk) {
+            size_t take = MIN(head_chunk, head_count - hd);
+            head_s.input = src_head_base + hd * row_bytes;
+            project(linear, encoder, tail->lm_head, head_s, 0, vocab, take);
+            if (prof && prof->detailed && hd == 0) { prof_stage(prof, command, encoder_ref, ProfGreedy); encoder = *encoder_ref; }
+            else staging_barrier(linear, encoder);
+            [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
+            [encoder setBuffer:staging offset:head_s.result atIndex:0];
+            [encoder setBuffer:staging offset:winners_off + hd * tiles * sizeof(Winner) atIndex:1];
+            [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(tiles, take, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+            if (hd + take < head_count) staging_barrier(linear, encoder);
+        }
         if (head_count > 1) ++linear->batched_dispatches;
     }
 
@@ -246,7 +265,7 @@ bool emlx_final_mixer(void *handle, FinalTail *tail, const float *const *inputs,
         if (!tail) return false;
         tail->completed = false;
         tail->head_completed = false;
-        if (!count || count > 16 || !tail->down || !tail->up || !tail->down->packed || !tail->up->packed) return true;
+        if (!count || count > 64 || !tail->down || !tail->up || !tail->down->packed || !tail->up->packed) return true;
         if (!ensure_staging(linear, error, capacity)) return false;
         id<MTLBuffer> staging = linear->staging;
         uint8_t *storage = staging.contents;
@@ -272,7 +291,7 @@ bool emlx_final_mixer(void *handle, FinalTail *tail, const float *const *inputs,
         if (encoder) [encoder endEncoding];
         if (!encoded) return true;
         if (!complete(linear, command, error, capacity)) return false;
-        if (*(uint32_t *)(storage + invalid) == 0) {
+        if ((*(uint32_t *)(storage + invalid) | *(uint32_t *)(storage + invalid + sizeof(uint32_t))) == 0) {
             size_t width_bytes = (channels / 4) * sizeof(float);
             if (tail->hidden) memcpy(tail->hidden, storage + mixed, count * width_bytes);
             tail->completed = true;
@@ -282,8 +301,8 @@ bool emlx_final_mixer(void *handle, FinalTail *tail, const float *const *inputs,
 }
 
 typedef struct {
-    void **states[8];
-    uint32_t pos[8];
+    void **states[64];
+    uint32_t pos[64];
     const Projection *key_proj;
     const Projection *value_proj;
     const float *embeds;
@@ -413,6 +432,14 @@ static bool scratch_projection(const Projection *job, size_t count, size_t *top,
     return true;
 }
 
+static bool scratch_projection_shared(const Projection *job, size_t count, size_t shared_input, size_t *top, Slice *slice) {
+    if (!plan_direct_shared(job, count, 0, 0, *top, slice)) return false;
+    *top = (*top - slice->end) / BufferAlignment * BufferAlignment;
+    slice->input = shared_input;
+    slice->result += *top;
+    return true;
+}
+
 static bool plan_routes(const RouteChain *chain, size_t count, size_t cursor, size_t limit,
                         size_t *top, size_t streams, RoutePlan *plan) {
     size_t channels = chain->jobs[0].layout.cols;
@@ -420,16 +447,19 @@ static bool plan_routes(const RouteChain *chain, size_t count, size_t cursor, si
     if (!streams && !region(&cursor, channels, count * sizeof(float), limit, &plan->streams)) return false;
     for (size_t i = 0; i < 2; ++i)
         if (!chain->norm_buf[i] && !region(&cursor, channels, sizeof(float), limit, &plan->norm[i])) return false;
-    for (size_t i = 0; i < 6; ++i)
-        if (!scratch_projection(&chain->jobs[i], count, top, &plan->jobs[i])) return false;
+    if (!scratch_projection(&chain->jobs[0], count, top, &plan->jobs[0]) ||
+        !scratch_projection_shared(&chain->jobs[1], count, plan->jobs[0].input, top, &plan->jobs[1]) ||
+        !scratch_projection_shared(&chain->jobs[2], count, plan->jobs[1].result, top, &plan->jobs[2]) ||
+        !scratch_projection(&chain->jobs[3], count, top, &plan->jobs[3]) ||
+        !scratch_projection_shared(&chain->jobs[4], count, plan->jobs[3].input, top, &plan->jobs[4]) ||
+        !scratch_projection_shared(&chain->jobs[5], count, plan->jobs[4].result, top, &plan->jobs[5])) return false;
     // On a miss, the host needs this layer's injection, mixed input and
     // router outputs even if subsequent GPU layers have already run.
     limit = MIN(limit, *top);
     if (!region(&cursor, 4, count * sizeof(float), limit, &plan->jobs[3].result)) return false;
-    for (size_t i = 6; i < 8; ++i) {
-        if (!plan_direct(&chain->jobs[i], count, cursor, limit, &plan->jobs[i])) return false;
-        cursor = plan->jobs[i].end;
-    }
+    if (!plan_direct(&chain->jobs[6], count, cursor, limit, &plan->jobs[6])) return false;
+    cursor = plan->jobs[6].end;
+    if (!plan_direct_shared(&chain->jobs[7], count, plan->jobs[6].input, cursor, limit, &plan->jobs[7])) return false;
     return true;
 }
 
@@ -512,7 +542,7 @@ static bool encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
     // Project all four streams for a column and mix immediately for count <= 16 (in <= 2 tiles of <= 8):
     // 0 extra barriers, 0 intermediate DRAM; 1.08ms at M=16 vs 1.92ms NAX+HcMix!
     Layout up = jobs[2].layout;
-    if (count <= 16 && up.quant_fmt == 0u && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
+    if (up.quant_fmt == 0u && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
         id<MTLBuffer> weights = (__bridge id<MTLBuffer>)jobs[2].packed;
         uint32_t use_h = (write_h && linear->nax_scratch != nil) ? 1u : 0u;
         const size_t mixed_h_off = 327680u, mixed_xsum_off = 393216u;

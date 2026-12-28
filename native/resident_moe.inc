@@ -36,13 +36,13 @@ static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor,
         limit = MIN(limit, *top);
     }
     bool has_tbl = s.hidden && cache->table_buf != NULL;
-    size_t match_elems = MAX(slots, (size_t)1024u);
+    size_t match_elems = MAX(slots, (size_t)2560u);
     return (has_tbl || region(&cursor, s.experts + 1, 3 * sizeof(uint64_t), limit, &p->table)) &&
         region(&cursor, slots, sizeof(uint32_t), limit, &p->ids) &&
         region(&cursor, slots, sizeof(float), limit, &p->scores) &&
         region(&cursor, slots, 3 * sizeof(uint64_t), limit, &p->selected) &&
         (count == 1 || !s.hidden || region(&cursor, match_elems, sizeof(uint32_t), limit, &p->matches)) &&
-        region(&cursor, 2, sizeof(uint32_t), limit, &p->status);
+        region(&cursor, 3, sizeof(uint32_t), limit, &p->status);
 }
 
 static void use_void_resources(id<MTLComputeCommandEncoder> encoder, void *const *ptrs, size_t count) {
@@ -116,7 +116,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     if (shared_gate && shared_gate->enabled && shared_buf) {
         [encoder useResource:shared_buf usage:MTLResourceUsageRead];
     }
-    memset(storage + p->status, 0, 2 * sizeof(uint32_t));
+    memset(storage + p->status, 0, 3 * sizeof(uint32_t));
     [encoder setBytes:&s length:sizeof(s) atIndex:0];
     [encoder setBuffer:staging offset:route->jobs[6].result atIndex:1];
     [encoder setBuffer:staging offset:route->jobs[7].result atIndex:2];
@@ -130,13 +130,19 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     bool fast_sel = s.experts == 256 && s.k <= 8 && count >= 1;
     bool fused_sel_match = fast_sel && s.hidden && count >= 2 && count <= 16 &&
         linear->pipelines[ResidentSelectMatch256].maxTotalThreadsPerThreadgroup >= count * SimdWidth;
+    bool use_bucket_256 = fast_sel && s.hidden && count >= 17 && count <= 64 &&
+        s.flags == 0u && s.hidden == 512u && s.width >= 1024u && (s.width % 512u) == 0u &&
+        linear->pipelines[ResidentBucket256].maxTotalThreadsPerThreadgroup >= 256 &&
+        linear->pipelines[ResidentPairedGateUpLo].maxTotalThreadsPerThreadgroup >= 128 &&
+        linear->pipelines[ResidentPairedDownLo].maxTotalThreadsPerThreadgroup >= 128;
     bool is_serial = (encoder.dispatchType == MTLDispatchTypeSerial);
-    bool use_compact_ind = fused_sel_match && s.flags == 0u && s.hidden == 512u &&
+    bool use_compact_ind = (fused_sel_match || use_bucket_256) && s.flags == 0u && s.hidden == 512u &&
         s.width >= 1024u && (s.width % 512u) == 0u &&
         linear->pipelines[ResidentPairedGateUpLo].maxTotalThreadsPerThreadgroup >= 128 &&
         linear->pipelines[ResidentPairedDownLo].maxTotalThreadsPerThreadgroup >= 128;
     bool use_nax_gu = false;
-    bool use_nax_dn = use_compact_ind && x_h_ready && count >= 5 && linear->resident_down_nax &&
+    bool use_nax_dn = use_compact_ind && !use_bucket_256 && x_h_ready && count >= 5 && count <= 16 &&
+        linear->resident_down_nax &&
         linear->nax_scratch && (s.hidden % 256u == 0u) && (s.width % 64u == 0u) &&
         linear->resident_down_nax.maxTotalThreadsPerThreadgroup >= 64;
     bool nax_mid = false;
@@ -347,7 +353,17 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         return true;
     }
 
-    if (!fused_sel_match) {
+    if (use_bucket_256) {
+        uint32_t cnt_u32 = (uint32_t)count;
+        [encoder setComputePipelineState:linear->pipelines[ResidentBucket256]];
+        [encoder setBytes:&s length:sizeof(s) atIndex:0];
+        [encoder setBuffer:staging offset:p->ids atIndex:1];
+        [encoder setBuffer:staging offset:p->matches atIndex:2];
+        [encoder setBuffer:staging offset:p->status atIndex:3];
+        [encoder setBytes:&cnt_u32 length:sizeof(cnt_u32) atIndex:4];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        staging_barrier(linear, encoder);
+    } else if (!fused_sel_match) {
         [encoder setBuffer:staging offset:p->matches atIndex:2];
         [encoder setBuffer:staging offset:p->ids atIndex:4];
         dispatch(linear, encoder, ResidentMatch, count * (s.k + 1));

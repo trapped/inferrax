@@ -125,8 +125,11 @@ pub fn default_expert_cache_bytes() -> usize {
             return 24576 << 20;
         } else if gib >= 44 {
             return 16384 << 20;
+        } else if gib >= 35 {
+            // 36 GiB M4 Max: keep Qwen4-35B-A3B experts 100% resident out of the box.
+            return 19456 << 20;
         } else if gib >= 30 {
-            // Stay safely below macOS's ~21 GiB wired GPU cap on 32-36 GiB Macs.
+            // Stay safely below macOS's ~21 GiB wired GPU cap on 32 GiB Macs.
             return 8192 << 20;
         } else {
             let capped = ((mem as usize) / 4) & !((256 << 20) - 1);

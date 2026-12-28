@@ -500,11 +500,12 @@ impl Qwen4Mtp {
                 };
                 let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
                 let mut seq = [(&mut self.layers[i..end], tokens)];
+                let pos_slice = [start_pos];
                 let (advanced, batch, _, final_out) = routed_span(
                     c,
                     &mut seq,
                     &xs,
-                    start_pos,
+                    &pos_slice,
                     s.eps,
                     i,
                     &[],

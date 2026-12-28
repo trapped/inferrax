@@ -309,7 +309,7 @@ impl Decoder<'_> {
     /// If scratch memory is unavailable, process just the known input.
     pub fn verify_greedy(&mut self, input: u32, drafts: &[u32]) -> Result<Vec<u32>, String> {
         if drafts.is_empty() { return self.greedy(&[input]).map(|id| vec![id]); }
-        if drafts.len() >= Qwen4::BATCH_ROWS { return Err("too many draft tokens".into()); }
+        if drafts.len() >= crate::linear::attention::MAX_SINGLE_SPAN { return Err("too many draft tokens".into()); }
         let tokens: Vec<_> = std::iter::once(input).chain(drafts.iter().copied()).collect();
         Self::verify_chunks(&mut [(self, &tokens)]).pop().ok_or("missing verification result")?.map(|(ids, _, _)| ids)
     }
@@ -330,7 +330,7 @@ impl Decoder<'_> {
         parents: &[i8],
         capture_layers: Option<&[usize]>,
     ) -> Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String> {
-        if tokens.len() != parents.len() || !(2..=Qwen4::BATCH_ROWS).contains(&tokens.len()) {
+        if tokens.len() != parents.len() || !(2..=crate::linear::attention::MAX_SINGLE_SPAN).contains(&tokens.len()) {
             return Err("invalid speculative tree window".into());
         }
         let c = self.checkpoint;
@@ -398,7 +398,7 @@ impl Decoder<'_> {
                 } else {
                     let refs: Vec<&[f32]> = out.hidden.iter().map(Vec::as_slice).collect();
                     let mut ids = Vec::with_capacity(refs.len());
-                    for tile in refs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS)) {
+                    for tile in refs.chunks((4_194_304 / vocab).min(crate::linear::attention::MAX_SINGLE_SPAN)) {
                         ids.extend(c.greedy_head(&head, vocab, tile)?);
                     }
                     Ok(ids)
@@ -466,6 +466,10 @@ impl Decoder<'_> {
 
     pub(crate) fn is_muse_glimmer(&self) -> bool {
         matches!(self.state, State::MuseGlimmer(_))
+    }
+
+    pub(crate) fn is_qwen4(&self) -> bool {
+        matches!(self.state, State::Qwen4(_))
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
@@ -644,7 +648,7 @@ impl Decoder<'_> {
         }
         let vocab = first.vocab;
         let head = first.head().to_owned();
-        if rows.len() > 8 || rows.iter().any(|(_, x)| x.len() > Qwen4::BATCH_ROWS)
+        if rows.len() > Qwen4::BATCH_ROWS || rows.iter().any(|(_, x)| x.len() > crate::linear::attention::MAX_SINGLE_SPAN)
             || rows.iter().map(|(_, x)| x.len()).sum::<usize>() > Qwen4::BATCH_ROWS {
             return vec![Err("verification tile exceeds capacity".into()); rows.len()];
         }
@@ -667,7 +671,7 @@ impl Decoder<'_> {
             out.greedy.is_none().then_some(&out.hidden)
         }).flatten().map(Vec::as_slice).collect();
         let mut projected = Vec::new();
-        for tile in inputs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS)) {
+        for tile in inputs.chunks((4_194_304 / vocab).min(crate::linear::attention::MAX_SINGLE_SPAN)) {
             match c.greedy_head(&head, vocab, tile) {
                 Ok(ids) => projected.extend(ids.into_iter().map(Ok)),
                 Err(_) => projected.extend(tile.iter().map(|x| c.greedy_head(&head, vocab, &[*x]).map(|ids| ids[0]))),
@@ -1026,7 +1030,7 @@ impl Decoder<'_> {
                 destinations.push(result);
                 *tokens = rest;
                 remaining -= span.len();
-                if remaining == 0 || active.len() == 8 { break; }
+                if remaining == 0 || active.len() == Qwen4::BATCH_ROWS { break; }
             }
             if active.is_empty() { break; }
             let greedy_head = all_final_emit.then_some((head.as_str(), true));

@@ -62,7 +62,7 @@ inline uint delta_stride(constant AttentionShape &s) {
 }
 
 inline void attention_error(device atomic_uint *invalid, uint row) {
-    atomic_fetch_or_explicit(invalid, 1u << row, memory_order_relaxed);
+    atomic_fetch_or_explicit(&invalid[row >> 5], 1u << (row & 31u), memory_order_relaxed);
 }
 
 // State = [value-head memory, raw channel history oldest first, optional Q/K ping-pong].
