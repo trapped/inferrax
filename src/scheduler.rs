@@ -970,7 +970,9 @@ impl<'a> Scheduler<'a> {
             let target_ms = target_start.and_then(|t| {
                 (misses_delta == 0).then(|| t.elapsed().as_secs_f32() * 1000.0)
             });
-            for (i, chunk) in (first..last).zip(chunks) {
+            let mut draft_slots: Vec<Vec<i32>> = vec![Vec::new(); last - first];
+            let mut pending_dflash: Vec<(usize, Handle, u32, usize)> = Vec::new();
+            for (slot_idx, (i, chunk)) in (first..last).zip(chunks).enumerate() {
                 let handle = plan.handles[i];
                 let result = match chunk {
                     Ok((decoder, chunk_tokens)) => outputs.next().ok_or("missing decoder row")?.map(|row| (decoder, chunk_tokens, row)),
@@ -1132,18 +1134,7 @@ impl<'a> Scheduler<'a> {
                                             }
                                         }
                                     } else {
-                                        match df.propose(session, self.checkpoint, &self.head, anchor, cap) {
-                                            Ok(toks) => {
-                                                drafts.extend(
-                                                    toks.into_iter()
-                                                        .map(|id| id as i32)
-                                                        .take_while(|id| !self.stop_ids.contains(id)),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                eprintln!("warning: skipping DFlash2 linear draft for {}: {err}", sequence.id);
-                                            }
-                                        }
+                                        pending_dflash.push((slot_idx, handle, anchor, cap));
                                     }
                                 } else {
                                     let proposed: Vec<i32> = if self.builtin_mtp {
@@ -1179,7 +1170,7 @@ impl<'a> Scheduler<'a> {
                                     } else {
                                         lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
                                     };
-                                    drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                    draft_slots[slot_idx].extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
                                 }
                             }
                         }
@@ -1199,6 +1190,72 @@ impl<'a> Scheduler<'a> {
                 }
                 offsets.push(i32::try_from(sampled.len()).map_err(|_| "sample offsets exceed i32::MAX")?);
                 accepted.push(matches);
+            }
+            if let Some(df) = self.dflash {
+                if pending_dflash.len() == 1 {
+                    let (slot_idx, handle, anchor, cap) = pending_dflash[0];
+                    if let Some(sequence) = self.sequences.get_mut(&handle) {
+                        if let Some(session) = &mut sequence.dflash {
+                            match df.propose(session, self.checkpoint, &self.head, anchor, cap) {
+                                Ok(toks) => {
+                                    draft_slots[slot_idx].extend(
+                                        toks.into_iter()
+                                            .map(|id| id as i32)
+                                            .take_while(|id| !self.stop_ids.contains(id)),
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!("warning: skipping DFlash2 linear draft for {}: {err}", sequence.id);
+                                }
+                            }
+                        }
+                    }
+                } else if pending_dflash.len() >= 2 {
+                    let mut extracted: Vec<(usize, Handle, crate::dflash2::Session, u32, usize)> =
+                        Vec::with_capacity(pending_dflash.len());
+                    for (slot_idx, handle, anchor, cap) in pending_dflash {
+                        if let Some(sequence) = self.sequences.get_mut(&handle) {
+                            if let Some(session) = sequence.dflash.take() {
+                                extracted.push((slot_idx, handle, session, anchor, cap));
+                            }
+                        }
+                    }
+                    if !extracted.is_empty() {
+                        let mut refs: Vec<(&mut crate::dflash2::Session, u32, usize)> = extracted
+                            .iter_mut()
+                            .map(|(_, _, sess, anchor, cap)| (sess, *anchor, *cap))
+                            .collect();
+                        match df.propose_batch(&mut refs, self.checkpoint, &self.head) {
+                            Ok(batch_toks) => {
+                                drop(refs);
+                                for ((slot_idx, handle, session, _, _), toks) in
+                                    extracted.into_iter().zip(batch_toks)
+                                {
+                                    draft_slots[slot_idx].extend(
+                                        toks.into_iter()
+                                            .map(|id| id as i32)
+                                            .take_while(|id| !self.stop_ids.contains(id)),
+                                    );
+                                    if let Some(sequence) = self.sequences.get_mut(&handle) {
+                                        sequence.dflash = Some(session);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                drop(refs);
+                                eprintln!("warning: skipping DFlash2 batched linear draft: {err}");
+                                for (_, handle, session, _, _) in extracted {
+                                    if let Some(sequence) = self.sequences.get_mut(&handle) {
+                                        sequence.dflash = Some(session);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for slot in draft_slots {
+                drafts.extend(slot);
                 draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
             }
             first = last;

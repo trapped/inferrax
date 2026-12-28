@@ -144,6 +144,28 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
+    fn emlx_dflash2_step_batch(
+        linear: *mut c_void,
+        model: *mut c_void,
+        n_seq: u32,
+        state_handles: *const *mut c_void,
+        ctx_raw: *const f32,
+        ctx_base: *const u32,
+        ctx_count: *const u32,
+        ctx_min_valid: *const u32,
+        block_embeds: *const f32,
+        block_len: *const u32,
+        lm_head: *const NativeProjection,
+        head_prefix: u32,
+        head_tail_start: u32,
+        out_hidden: *mut f32,
+        out_proj: *mut f32,
+        out_topk_ids: *mut u32,
+        out_topk_vals: *mut f32,
+        used_gpu_head: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
 }
 
 /// Cumulative runtime metrics for DFlash2 drafting.
@@ -1829,6 +1851,322 @@ impl DFlash2 {
         self.drafted_tokens.set(self.drafted_tokens.get() + tokens.len());
         self.total_ms.set(self.total_ms.get() + elapsed_ms);
         Ok(tokens)
+    }
+
+    /// Batched linear DFlash2 drafting across multiple concurrent sessions in
+    /// one Metal command buffer and one GPU wait per wave (reads DFlash2 draft
+    /// weights and target `lm_head` once per wave instead of once per stream).
+    pub fn propose_batch(
+        &self,
+        items: &mut [(&mut Session, u32, usize)],
+        target: &Checkpoint,
+        head_name: &str,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (session, anchor, max_drafts) = &mut items[0];
+            return self
+                .propose(session, target, head_name, *anchor, *max_drafts)
+                .map(|t| vec![t]);
+        }
+
+        let head_m = match self.head_id {
+            Some(id) if head_name == self.head_base => target.projection_matrix_by_id(id, head_name)?,
+            _ => target.projection_matrix(head_name, None)?,
+        };
+        let hidden = self.cfg.hidden as usize;
+        if head_m.rows != self.vocab_size || head_m.width != hidden {
+            return Err(format!("DFlash2 target head {head_name} shape mismatch"));
+        }
+        let native_head = NativeProjection::matrix(&head_m)?;
+        let k = self.cfg.selector_top_k as usize;
+        let rank = self.cfg.selector_rank as usize;
+        let vocab_bytes = self.vocab_size.saturating_mul(std::mem::size_of::<f32>());
+        let max_draft_rows_by_staging = (56usize * 1024 * 1024) / vocab_bytes.max(1);
+        let max_draft_rows = max_draft_rows_by_staging.clamp(1, 56);
+
+        let mut results: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
+        let mut cursor = 0usize;
+
+        while cursor < items.len() {
+            let mut wave_blk = 0usize;
+            let mut wave_drafts = 0usize;
+            let mut wave_meta: Vec<(usize, usize, usize, u32)> = Vec::new(); // (item_idx, drafts, cap_drafts, anchor)
+
+            while cursor < items.len() {
+                let (session, anchor, max_drafts) = &mut items[cursor];
+                let cap_drafts = (*max_drafts).min(self.max_drafts());
+                if cap_drafts == 0 {
+                    cursor += 1;
+                    continue;
+                }
+                let drafts = if self.throughput_sizing && cap_drafts > 5 {
+                    if session.full_accept_streak > 0 {
+                        cap_drafts
+                    } else {
+                        ((session.ema_chosen + 2.5).ceil() as usize).clamp(4, cap_drafts)
+                    }
+                } else {
+                    cap_drafts
+                };
+                let bl = 1 + drafts;
+                if !wave_meta.is_empty()
+                    && (wave_blk + bl > 64 || wave_drafts + drafts > max_draft_rows || wave_meta.len() >= 64)
+                {
+                    break;
+                }
+                if self.throughput_sizing && cap_drafts > 5 && session.full_accept_streak > 0 {
+                    session.full_accept_streak -= 1;
+                }
+                wave_blk += bl;
+                wave_drafts += drafts;
+                wave_meta.push((cursor, drafts, cap_drafts, *anchor));
+                cursor += 1;
+            }
+
+            if wave_meta.is_empty() {
+                continue;
+            }
+            if wave_meta.len() == 1 {
+                let (idx, _drafts, cap_drafts, anchor) = wave_meta[0];
+                let (session, _, _) = &mut items[idx];
+                results[idx] = self.propose(session, target, head_name, anchor, cap_drafts)?;
+                continue;
+            }
+
+            let started = Instant::now();
+            let n_seq = wave_meta.len();
+            let mut state_handles: Vec<*mut c_void> = Vec::with_capacity(n_seq);
+            let mut ctx_flat: Vec<f32> = Vec::new();
+            let mut ctx_bases: Vec<u32> = Vec::with_capacity(n_seq);
+            let mut ctx_counts: Vec<u32> = Vec::with_capacity(n_seq);
+            let mut ctx_min_valids: Vec<u32> = Vec::with_capacity(n_seq);
+            let mut blk_flat: Vec<f32> = Vec::with_capacity(wave_blk * hidden);
+            let mut block_lens: Vec<u32> = Vec::with_capacity(n_seq);
+            let mut draft_offs: Vec<usize> = Vec::with_capacity(n_seq);
+            let mut any_bulk_ingest = false;
+            let mut max_prefix_tier: u32 = 0;
+            let mut need_full_vocab = !self.vocab_subset || self.valid_vocab_size < 163_840;
+            let mut batch_tail_start: u32 = 0;
+            let mut cur_draft_off = 0usize;
+
+            for &(idx, drafts, _cap_drafts, anchor) in &wave_meta {
+                if anchor as usize >= self.vocab_size {
+                    return Err("DFlash2 anchor token outside vocabulary".into());
+                }
+                let (session, _, _) = &mut items[idx];
+                let block_len = 1 + drafts;
+                let concat_dim = session.concat_dim;
+                let pending_rows = session.pending.len() / concat_dim;
+                let keep_ctx = session.window.saturating_sub(1);
+                if pending_rows > keep_ctx {
+                    let drop_rows = pending_rows - keep_ctx;
+                    session.pending.drain(..drop_rows * concat_dim);
+                    session.fed += drop_rows;
+                }
+                let mut remaining = session.pending.len() / concat_dim;
+                let mut offset_rows = 0usize;
+                if remaining > 16 {
+                    let bulk = remaining - 16;
+                    let mut error = [0_u8; 4096];
+                    let ok = unsafe {
+                        emlx_dflash2_ingest(
+                            self.linear_ptr,
+                            self.handle.as_ptr(),
+                            session.state.as_ptr(),
+                            session.pending.as_ptr(),
+                            session.fed as u32,
+                            bulk as u32,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error));
+                    }
+                    session.fed += bulk;
+                    offset_rows = bulk;
+                    remaining -= bulk;
+                    any_bulk_ingest = true;
+                    self.ingest_tokens.set(self.ingest_tokens.get() + bulk);
+                }
+                state_handles.push(session.state.as_ptr());
+                ctx_bases.push(session.fed as u32);
+                ctx_counts.push(remaining as u32);
+                ctx_min_valids.push(session.valid_from as u32);
+                if remaining > 0 {
+                    ctx_flat.extend_from_slice(&session.pending[offset_rows * concat_dim..]);
+                }
+
+                let mut anchor_emb = match self.embed_id {
+                    Some(id) => target.row_by_id(id, self.embed_base, anchor as usize)?,
+                    None => target.row(self.embed_base, anchor as usize)?,
+                };
+                if anchor_emb.len() != hidden {
+                    return Err("DFlash2 anchor embedding width mismatch".into());
+                }
+                if let Some((ref w, en_eps)) = self.embed_norm {
+                    if w.len() == anchor_emb.len() {
+                        apply_rms_norm(&mut anchor_emb, w, en_eps);
+                    }
+                }
+                blk_flat.extend_from_slice(&anchor_emb);
+                for _ in 1..block_len {
+                    blk_flat.extend_from_slice(&self.mask_embedding);
+                }
+                block_lens.push(block_len as u32);
+                draft_offs.push(cur_draft_off);
+                cur_draft_off += drafts;
+
+                session.observe_tokens(&[anchor]);
+                if !need_full_vocab {
+                    let max_reg = session.seen_max_regular as usize;
+                    let tail = session.tail_start as usize;
+                    let tail_len = self.valid_vocab_size - tail;
+                    let tier = if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.valid_vocab_size {
+                        98_304u32
+                    } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.valid_vocab_size {
+                        147_456u32
+                    } else {
+                        0u32
+                    };
+                    if tier == 0 {
+                        need_full_vocab = true;
+                    } else {
+                        max_prefix_tier = max_prefix_tier.max(tier);
+                        batch_tail_start = session.tail_start;
+                    }
+                }
+            }
+
+            let (head_prefix, head_tail_start) = if need_full_vocab {
+                (0u32, 0u32)
+            } else {
+                (max_prefix_tier, batch_tail_start)
+            };
+
+            let mut out_hidden = if native_head.is_packed() {
+                Vec::new()
+            } else {
+                vec![0.0f32; wave_drafts * hidden]
+            };
+            let mut out_proj = vec![0.0f32; wave_drafts * rank];
+            let mut topk_ids = vec![0u32; wave_drafts * k];
+            let mut topk_vals = vec![0.0f32; wave_drafts * k];
+            let mut used_gpu_head = false;
+            let mut error = [0_u8; 4096];
+
+            // SAFETY: all input/output slices are sized for `wave_meta` and stay live across completion.
+            let ok = unsafe {
+                emlx_dflash2_step_batch(
+                    self.linear_ptr,
+                    self.handle.as_ptr(),
+                    n_seq as u32,
+                    state_handles.as_ptr(),
+                    if ctx_flat.is_empty() { ptr::null() } else { ctx_flat.as_ptr() },
+                    ctx_bases.as_ptr(),
+                    ctx_counts.as_ptr(),
+                    ctx_min_valids.as_ptr(),
+                    blk_flat.as_ptr(),
+                    block_lens.as_ptr(),
+                    &native_head,
+                    head_prefix,
+                    head_tail_start,
+                    if out_hidden.is_empty() { ptr::null_mut() } else { out_hidden.as_mut_ptr() },
+                    out_proj.as_mut_ptr(),
+                    topk_ids.as_mut_ptr(),
+                    topk_vals.as_mut_ptr(),
+                    &mut used_gpu_head,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if !ok {
+                return Err(metal_error(&error));
+            }
+            if !all_finite(&out_proj) {
+                return Err("non-finite DFlash2 batched selector projection".into());
+            }
+            if !used_gpu_head {
+                if out_hidden.is_empty() {
+                    return Err("DFlash2 GPU head fallback requires host hidden buffer".into());
+                }
+                if !all_finite(&out_hidden) {
+                    return Err("non-finite DFlash2 batched draft hidden state".into());
+                }
+                let jobs: Vec<_> = out_hidden
+                    .chunks_exact(hidden)
+                    .map(|row| (head_name, None, row))
+                    .collect();
+                let logits = target.project_many(&jobs)?;
+                for (p, row) in logits.iter().enumerate() {
+                    let top = cpu_topk(&row[..self.valid_vocab_size.min(row.len())], k)?;
+                    for (c, (id, val)) in top.into_iter().enumerate() {
+                        topk_ids[p * k + c] = id;
+                        topk_vals[p * k + c] = val;
+                    }
+                }
+            }
+
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let amort_ms = (elapsed_ms / n_seq as f64) as f32;
+
+            for (wi, &(idx, drafts, cap_drafts, anchor)) in wave_meta.iter().enumerate() {
+                let (session, _, _) = &mut items[idx];
+                let rem = ctx_counts[wi] as usize;
+                session.fed += rem;
+                session.pending.clear();
+                self.ingest_tokens.set(self.ingest_tokens.get() + rem);
+
+                let doff = draft_offs[wi];
+                let p_slice = &out_proj[doff * rank..(doff + drafts) * rank];
+                let i_slice = &topk_ids[doff * k..(doff + drafts) * k];
+                let v_slice = &topk_vals[doff * k..(doff + drafts) * k];
+                let mut probs = [0.0f32; 16];
+                let (mut tokens, n_probs) = if self.use_selector {
+                    self.select_candidates(
+                        anchor,
+                        drafts,
+                        p_slice,
+                        i_slice,
+                        v_slice,
+                        &mut session.ph,
+                        &mut probs,
+                    )?
+                } else {
+                    self.select_unary(drafts, i_slice, v_slice, &mut probs)
+                };
+                if !any_bulk_ingest {
+                    let clamped = amort_ms.clamp(0.3, 40.0);
+                    session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
+                    session.depth_model.last_draft_ms = clamped;
+                }
+                if self.throughput_sizing {
+                    let best_j = choose_optimal_depth(
+                        &probs[..n_probs],
+                        self.min_drafts.min(n_probs),
+                        session.sharp,
+                        session.est_draft_ms,
+                        &session.depth_model,
+                    );
+                    session.ema_chosen = 0.72 * session.ema_chosen + 0.28 * (best_j as f32);
+                    if best_j == drafts && drafts < cap_drafts {
+                        session.full_accept_streak = session.full_accept_streak.max(1);
+                    }
+                    tokens.truncate(best_j);
+                }
+                session.last_proposed = tokens.len();
+                session.last_probs[..tokens.len()].copy_from_slice(&probs[..tokens.len()]);
+                self.calls.set(self.calls.get() + 1);
+                self.drafted_tokens.set(self.drafted_tokens.get() + tokens.len());
+                results[idx] = tokens;
+            }
+            self.total_ms.set(self.total_ms.get() + elapsed_ms);
+        }
+
+        Ok(results)
     }
 
     /// Ingest any buffered target context for `session` and build a hybrid
@@ -3835,6 +4173,150 @@ mod tests {
             assert!(hc > 0.99 && pc > 0.99, "blen={blen} Q4 SGM vs BF16 mismatch: h_cos={hc:.5} p_cos={pc:.5}");
         }
         drop((d_bf, d_q4, target));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dflash2_batched_propose_matches_serial_bit_exact() {
+        let root = std::env::temp_dir().join(format!("inferrax-df2-batch-{}", std::process::id()));
+        let target_dir = root.join("target");
+        let draft_dir = root.join("draft");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let (d, inter, nq, nk, hd, vocab, ks, gs, rank, top_k) =
+            (256usize, 256usize, 4usize, 2usize, 64usize, 1024usize, 2usize, 16usize, 64usize, 8usize);
+        let (mask_id, eps, theta) = (100u32, 1e-5f32, 10000.0f32);
+        let vals = |n: usize, seed: u32, amp: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as u32).wrapping_mul(2654435761) ^ seed) % 2001) as f32 / 1000.0 * amp - amp)
+                .collect()
+        };
+        let pos_vals = |n: usize, seed: u32| -> Vec<f32> {
+            (0..n)
+                .map(|i| 0.7 + (((i as u32).wrapping_mul(40503) ^ seed) % 100) as f32 * 0.005)
+                .collect()
+        };
+
+        let embed_w = vals(vocab * d, 1, 0.2);
+        let head_f32 = vals(vocab * d, 2, 0.15);
+        fs::write(
+            target_dir.join("config.json"),
+            json!({
+                "model_type": "qwen3", "hidden_size": d, "intermediate_size": inter,
+                "num_hidden_layers": 4, "num_attention_heads": nq, "num_key_value_heads": nk,
+                "head_dim": hd, "vocab_size": vocab, "rms_norm_eps": eps
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_safetensors(
+            &target_dir.join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", &[vocab, d], embed_w.clone()),
+                ("lm_head.weight", &[vocab, d], head_f32),
+            ],
+        );
+
+        let st_d: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("candidate_selector.predecessor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 11, 0.1)),
+            ("candidate_selector.successor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 12, 0.1)),
+            ("candidate_selector.hidden_projection.weight".into(), vec![rank, d], vals(rank * d, 13, 0.1)),
+            ("fc.weight".into(), vec![d, d], vals(d * d, 14, 0.08)),
+            ("hidden_norm.weight".into(), vec![d], pos_vals(d, 15)),
+            ("norm.weight".into(), vec![d], pos_vals(d, 16)),
+            ("layers.0.input_layernorm.weight".into(), vec![d], pos_vals(d, 20)),
+            ("layers.0.post_attention_layernorm.weight".into(), vec![d], pos_vals(d, 21)),
+            ("layers.0.attention_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 22, 0.15)),
+            ("layers.0.attention_conv.kernel_projection.weight".into(), vec![2 * ks * (d / gs), d], vals(2 * ks * (d / gs) * d, 23, 0.05)),
+            ("layers.0.mlp_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 24, 0.15)),
+            ("layers.0.mlp_conv.kernel_projection.weight".into(), vec![2 * ks * (d / gs), d], vals(2 * ks * (d / gs) * d, 25, 0.05)),
+            ("layers.0.self_attn.q_proj.weight".into(), vec![nq * hd, d], vals(nq * hd * d, 26, 0.1)),
+            ("layers.0.self_attn.k_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 27, 0.1)),
+            ("layers.0.self_attn.v_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 28, 0.1)),
+            ("layers.0.self_attn.o_proj.weight".into(), vec![d, nq * hd], vals(d * nq * hd, 29, 0.1)),
+            ("layers.0.self_attn.q_norm.weight".into(), vec![hd], pos_vals(hd, 30)),
+            ("layers.0.self_attn.k_norm.weight".into(), vec![hd], pos_vals(hd, 31)),
+            ("layers.0.mlp.gate_proj.weight".into(), vec![inter, d], vals(inter * d, 32, 0.1)),
+            ("layers.0.mlp.up_proj.weight".into(), vec![inter, d], vals(inter * d, 33, 0.1)),
+            ("layers.0.mlp.down_proj.weight".into(), vec![d, inter], vals(d * inter, 34, 0.1)),
+        ];
+        fs::write(
+            draft_dir.join("config.json"),
+            json!({
+                "hidden_size": d, "intermediate_size": inter, "num_hidden_layers": 1,
+                "num_attention_heads": nq, "num_key_value_heads": nk, "head_dim": hd,
+                "vocab_size": vocab, "block_size": 8, "sliding_window": 128,
+                "is_causal": false, "rms_norm_eps": eps, "rope_theta": theta,
+                "dflash_config": {
+                    "block_size": 8, "target_layer_ids": [2], "mask_token_id": mask_id,
+                    "conv_kernel_size": ks, "conv_group_size": gs,
+                    "selector_rank": rank, "selector_top_k": top_k
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refs: Vec<(&str, &[usize], Vec<f32>)> =
+            st_d.iter().map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone())).collect();
+        write_safetensors(&draft_dir.join("model.safetensors"), &refs);
+
+        let mut target = unsafe { Checkpoint::open(&target_dir) }.unwrap();
+        target.set_shared_cache_bytes(32 << 20);
+        let draft = unsafe { DFlash2::open_with_format(&draft_dir, &target, QuantFormat::Int4Affine) }.unwrap();
+
+        for &batch_size in &[4usize, 8usize] {
+            let mut serial_sessions = Vec::new();
+            let mut batch_sessions = Vec::new();
+            let mut anchors = Vec::new();
+            let mut draft_lens = Vec::new();
+            for s in 0..batch_size {
+                let mut ss = draft.session().unwrap();
+                let mut bs = draft.session().unwrap();
+                let ctx_len = (s * 2 + 1) % 6; // mixed 0..5 context rows
+                let ctx: Vec<Vec<f32>> = (0..ctx_len)
+                    .map(|c| vals(d, 70 + s as u32 * 13 + c as u32, 0.3))
+                    .collect();
+                if !ctx.is_empty() {
+                    ss.push_context(&ctx).unwrap();
+                    bs.push_context(&ctx).unwrap();
+                }
+                serial_sessions.push(ss);
+                batch_sessions.push(bs);
+                anchors.push(((s * 17 + 5) % vocab) as u32);
+                draft_lens.push(if s % 3 == 0 { 7 } else if s % 3 == 1 { 4 } else { 6 });
+            }
+
+            let mut serial_out = Vec::new();
+            for s in 0..batch_size {
+                let toks = draft
+                    .propose(&mut serial_sessions[s], &target, "lm_head", anchors[s], draft_lens[s])
+                    .unwrap();
+                serial_out.push(toks);
+            }
+
+            let waits_before = target.gpu().unwrap().waits();
+            let mut items: Vec<(&mut Session, u32, usize)> = batch_sessions
+                .iter_mut()
+                .zip(anchors.iter().copied().zip(draft_lens.iter().copied()))
+                .map(|(sess, (a, dl))| (sess, a, dl))
+                .collect();
+            let batch_out = draft.propose_batch(&mut items, &target, "lm_head").unwrap();
+            let waits_delta = target.gpu().unwrap().waits() - waits_before;
+
+            assert_eq!(batch_out.len(), batch_size);
+            assert_eq!(waits_delta, 1, "B={batch_size} batched propose must use 1 Metal wait, got {waits_delta}");
+            for s in 0..batch_size {
+                assert_eq!(
+                    batch_out[s], serial_out[s],
+                    "B={batch_size} seq={s} mismatch: batch={:?} serial={:?}",
+                    batch_out[s], serial_out[s]
+                );
+            }
+        }
+
+        drop((draft, target));
         let _ = fs::remove_dir_all(&root);
     }
 }
