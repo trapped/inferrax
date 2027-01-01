@@ -2951,6 +2951,9 @@ impl Server {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    if cfg_for_thread.reframe.is_some() && model_type != "qwen4_moe_text" {
+                        return Err(format!("--reframe requires resident Qwen4 attention, got {model_type}"));
+                    }
                     let (rec_shared, _) = recommended_cache_budgets(&model);
                     let shared_budget = if !cfg_for_thread.shared_cache_explicit
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)

@@ -724,6 +724,8 @@ impl State {
         self.kv = Some(block);
     }
 
+    pub(crate) fn has_bound_kv(&self) -> bool { self.kv.is_some() }
+
     pub(crate) fn kv_view(&self) -> KvView {
         self.kv.as_ref().map_or_else(KvView::default, |b| b.view())
     }

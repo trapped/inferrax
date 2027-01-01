@@ -1593,7 +1593,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             }
                             SP_MARK(2); // qsa_score
 
-                            [enc setComputePipelineState:(a->pso_qsa_topk_fast ?: a->pso_qsa_topk_blocks)];
+                            // Use the same ordered top-k selection as decode for ReFrame.
+                            qp.ordered_topk = desc->kv.buffer != NULL;
+                            [enc setComputePipelineState:(qp.ordered_topk ? a->pso_qsa_topk_blocks :
+                                (a->pso_qsa_topk_fast ?: a->pso_qsa_topk_blocks))];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:1];
                             [enc setBuffer:a->qsa_scores offset:0 atIndex:2];

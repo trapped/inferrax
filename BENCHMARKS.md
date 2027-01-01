@@ -4,6 +4,8 @@ All numbers below were measured on Apple Silicon hardware using release builds (
 
 ## Test Hardware & Software
 
+For the M4 Max configuration and KV pressure trace, see [ReFrame on M4 Max](#reframe-on-m4-max). The primary comparison uses the setup below.
+
 - **Machine**: Apple M5 Max (40-core GPU, 18-core CPU, 64 GiB unified memory)
 - **OS / GPU**: macOS 27.3, Metal 4.1 (NAX `tensor_ops::matmul2d` enabled)
 - **inferrax**: **`v0.1.1`** (and `v0.1.0` baseline for version-to-version deltas), Rust + native Metal Shading Language + Objective-C bridge
@@ -55,6 +57,61 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
     <img src="docs/speedup-light.gif" alt="Inferrax vs Apple MLX Animated Benchmark Comparison" width="740">
   </picture>
 </p>
+
+---
+
+## ReFrame on M4 Max
+
+Apple M4 Max, 36 GiB unified memory, macOS 27.2.1, Rust 1.100.1, release builds. The [scheduler trace](examples/reframe_trace.rs) submits four different service logs at once to `Qwen4-35B-A3B-MLX-4bit`. Each has 6,080 input tokens and generates 64 greedy IDs. A 512-token prefill and four-token generation warm the model first. All runs use FP16 KV, a 6,144-token context, a 24,576-token scheduling budget, 2 GiB of shared weight cache, a 4 GiB expert cap, no drafting and no prefix reuse.
+
+Static scheduling assigns one full-context page per slot. We configured one slot to model a fixed KV budget, forcing three requests to queue even with physical memory available. ReFrame has two slots and one 128 MiB shared KV slab. Each request reserves 6,143 positions across ten layers at 2,048 bytes per position per layer (119.98 MiB). A second request needs a loan. The two-slab control keeps the same concurrency with an extra 128 MiB of shared KV.
+
+| Run | Slots | Trace (s) | p95 TTFT (s) | TPOT (ms) | RSS (GiB) | Footprint (GiB) | Metal (GiB) | Borrow / return / planes restored | IDs matching first static run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Static `f194c10` | 1 | 51.929 | 48.279 | 62.853 | 5.947 | 7.267 | 6.919 | 0/0/0 | 256/256 |
+| Static replay | 1 | 54.770 | 51.280 | 70.275 | 5.050 | 7.216 | 6.879 | 0/0/0 | 77/256 |
+| Branch default (off) | 1 | 53.621 | 49.577 | 65.549 | 5.940 | 7.259 | 6.919 | 0/0/0 | 110/256 |
+| ReFrame, one shared slab | 2 | 46.827 | 41.510 | 98.157 | 5.608 | 7.178 | 6.823 | 2/2/296 | 20/256 |
+| ReFrame, two shared slabs | 2 | 44.807 | 39.947 | 85.464 | 5.931 | 7.292 | 6.954 | 0/0/0 | 20/256 |
+
+Each row is one fresh process. Times run from submission through the last scheduler tick, including synchronous restores and excluding tokenization, loading and warmup. With four requests the nearest-rank p95 is the slowest first token. TPOT is the sum of last-minus-first token times divided by 252 intervals. RSS and Mach physical footprint are process lifetime peaks. Metal is the maximum `currentAllocatedSize` sampled after warmup and each tick, so it can miss transient allocations. The three memory measures overlap. The host already had swap in use.
+
+Against the first static run, ReFrame finished 9.8% sooner and reduced p95 TTFT by 14.0%, while TPOT increased 56.2%. The first request waited longer (14.162 vs 7.711 s) because a tick returns both prefills together.
+
+Before admission the warm ReFrame expert cache held 3.958 GiB. One cold slab changed ownership in each wave, with at most one outstanding loan. The final expert budget was 4 GiB with zero active loans, live blocks or waiters. The 296 restores count individual projection planes reloaded on return. Compared with the two-slab control, lending saved one shared slab and cost 2.020 s. Expert reads during the timed trace totaled 75.96 GiB vs 71.59 GiB static.
+
+**Exact parity against the old static binary failed.** We compared raw token IDs by request and position. The original binary also changed its own answers on replay (77/256 matches). ReFrame orders sparse attention blocks and groups experts by ID to reduce sensitivity to GPU scheduling and cache residency. A separate replay of the one-slab ReFrame configuration reproduced all 256 IDs. Its timing is excluded because the test suite ran concurrently.
+
+With the same two-slot scheduler, lending and the two-slab control matched 218/256 IDs. Two sequences matched completely. The other two first differed at generated tokens 30 and 42 (one-based). The cause of the remaining divergence is unresolved.
+
+The default path used no loans and its trace, p95 and TPOT fell within the two static measurements. These samples cannot establish zero regression.
+
+Before the scheduling fix, two long prompts shared a tick and bypassed layer-major prefill. The engine revisited the experts in eight-token spans. We stopped both the two-slot `f194c10` control and the original two-slot `3b0b751` ReFrame run after 65 seconds without a first token. ReFrame now prefills those prompts separately within the tick and batches decode. The comparison with one static slot includes both the scheduling change and greater concurrency.
+
+A separate release-server check submitted two concurrent 5,603-token prompts to `/v1/completions`. Both completed with eight output tokens. Afterward `/health` showed one loan, one return, 81 restored planes and no reserved KV bytes. Inkling-2-Mini and Muse-Glimmer rejected `--reframe` with a Qwen4-only startup error.
+
+### Reproduce the trace
+
+Set `MODEL` to an immutable local copy of the checkpoint. The baseline uses the same example compiled against the older API. It has no ReFrame flag.
+
+```bash
+set -e
+base=$(mktemp -d)
+git worktree add --detach "$base" f194c10
+(cd "$base" && cargo build --release)
+cp examples/reframe_trace.rs "$base/examples/"
+(cd "$base" && cargo rustc --release --example reframe_trace -- --cfg baseline)
+cargo build --release --example reframe_trace
+args=(--model "$MODEL" --expert-cap 4g --shared-cache-mib 2048 --kv-cache fp16 --no-draft --prefix-cache-entries 0)
+trace=target/release/examples/reframe_trace
+"$base/$trace" "${args[@]}" --cc 1
+"$base/$trace" "${args[@]}" --cc 1
+rm "$base/examples/reframe_trace.rs"
+git worktree remove "$base"
+"$trace" "${args[@]}" --cc 1
+"$trace" "${args[@]}" --cc 2 --reframe
+"$trace" "${args[@]}" --cc 2 --reframe --reframe-kv-frames 2
+```
 
 ---
 

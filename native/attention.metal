@@ -3871,7 +3871,7 @@ struct QsaShape {
 
 struct QsaRunParams {
     uint pos0, span, score_stride, max_blocks;
-    uint tok_first, pad0, pad1, pad2;
+    uint tok_first, pad0, pad1, ordered_topk;
 };
 
 // Normalize + partial-RoPE indexer queries in-place inside `qk`, and append
@@ -4357,6 +4357,35 @@ inline uint qsa_fast_bin(uint ord) {
     return 1u + ((ord - 0xBC000000u) >> 16);
 }
 
+// Preserve block order across threadgroup schedules. A radix cutoff leaves
+// exactly "ties" slots for scores at the cutoff. Keep the earliest such
+// blocks after the strictly higher scores, with each set in position order.
+inline void qsa_emit_ordered(device const float *scores, device uint *dst,
+                             uint count, uint k, uint threshold, uint ties,
+                             threadgroup uint *totals, uint tid, uint lane, uint sg) {
+    uint above = 0u, equal = 0u;
+    for (uint base = 0u; base < count; base += 256u) {
+        uint b = base + tid;
+        uint key = b < count ? qsa_float_to_ord(scores[b]) : 0u;
+        // Two independent 16-bit counters, each bounded by the 256 lanes.
+        uint vote = b >= count ? 0u : (key > threshold ? 1u : (key == threshold ? 65536u : 0u));
+        uint offset = simd_prefix_exclusive_sum(vote);
+        uint sum = simd_sum(vote);
+        if (lane == 0u) totals[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint batch = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            if (i < sg) offset += totals[i];
+            batch += totals[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint pos = vote == 1u ? above + (offset & 65535u) : k - ties + equal + (offset >> 16);
+        if (vote && pos < k) dst[pos] = b;
+        above += batch & 65535u;
+        equal += batch >> 16;
+    }
+}
+
 // Exact 2-pass 2048-bin FP32 radix top-k block selection per token.
 // Grid: (span, 1, 1), threads: (256, 1, 1).
 kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
@@ -4451,7 +4480,7 @@ kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < 4u; ++j) {
                 uint bin = qsa_fast_bin(ks[j]);
-                if (bin > p0) {
+                if (bin > p0 && !p.ordered_topk) {
                     uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
                     if (pos < qsa.block_topk) dst[pos] = b0 + j;
                 } else if (bin == p0) {
@@ -4463,7 +4492,7 @@ kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
         for (uint b = (nb4 << 2) + tid; b < complete_blocks; b += 256u) {
             uint k = qsa_float_to_ord(sc[b]);
             uint bin = qsa_fast_bin(k);
-            if (bin > p0) {
+            if (bin > p0 && !p.ordered_topk) {
                 uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
                 if (pos < qsa.block_topk) dst[pos] = b;
             } else if (bin == p0) {
@@ -4504,6 +4533,10 @@ kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         uint thresh = tg_pfx;
+        if (p.ordered_topk) {
+            qsa_emit_ordered(sc, dst, complete_blocks, qsa.block_topk, thresh, tg_rem, tg_sg, tid, lane, sg);
+            return;
+        }
         for (uint ci = tid; ci < n_cand; ci += 256u) {
             if (tg_k[ci] > thresh) {
                 uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
@@ -4550,6 +4583,10 @@ kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint thresh = tg_pfx;
+    if (p.ordered_topk) {
+        qsa_emit_ordered(sc, dst, complete_blocks, qsa.block_topk, thresh, tg_rem, tg_sg, tid, lane, sg);
+        return;
+    }
     for (uint b = tid; b < complete_blocks; b += 256u) {
         if (qsa_float_to_ord(sc[b]) > thresh) {
             uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);

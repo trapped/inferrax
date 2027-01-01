@@ -76,6 +76,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC
 
 The HUD and `GET /health` expose live reservations and loans. The `reframe` JSON object reports aligned block reservations in `reserved_kv_bytes` and whole borrowed capacity as `active_loans × frame_bytes`. These measure different things and should not be added together. Plain server logs emit JSON snapshots on loan and return.
 
+The [M4 Max pressure trace](BENCHMARKS.md#reframe-on-m4-max) shows the trade-off between queue time and per-token latency. Greedy token IDs differed from the static baseline on long prompts. Unsupported models report an error at startup.
+
 ### `.rax` checkpoints, Hugging Face Hub & agent harnesses
 
 - **`.rax` pre-packed format (`pack` / `convert` / `inspect --verify`)**: stores 256-byte-aligned pre-quantized tensors (`mxfp4`, `mxfp8`, `nvfp4`, `int4`, `int8`, `bf16`, `fp16`) alongside embedded `config.json`, `tokenizer.json`, `preprocessor_config.json`, and `hadamard.json` with SHA-256 header/payload/tensor checksums. Vision towers (`visual.*`), routers, norms, and `lm_head` (under 4-bit) automatically stay native precision unless `--quant-lm-head` is passed.

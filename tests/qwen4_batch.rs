@@ -1873,6 +1873,29 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
         assert_eq!(sched.reframe_stats().unwrap().returned_frames, 1);
     }
 
+    // Two long prompts in one plan must still use layer-major prefill.
+    // Routing both prompts in eight-token spans causes repeated expert reads.
+    {
+        let mut warm = f.open();
+        warm.set_kv_cache(inferrax::KvCacheMode::Fp16);
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(256 << 20).unwrap();
+        let mut sched = Scheduler::with_reframe(&warm, inferrax::scheduler::SchedulerOptions {
+            max_sequences: 2, token_budget: 256, max_model_len: Some(128),
+            prefix_cache_entries: 0, lookahead: 0,
+        }, Default::default()).unwrap();
+        sched.submit("left", prompt.clone(), 8).unwrap();
+        sched.submit("right", prompt.clone(), 8).unwrap();
+        let before = warm.metal_waits();
+        let mut events = sched.tick().unwrap();
+        assert_eq!(events.len(), 2);
+        let waits = warm.metal_waits() - before;
+        assert!(waits <= 24, "expected two layer-major prefills, got {waits} waits");
+        events.extend(drain(&mut sched));
+        assert_sequence(&events, "left", &oracle_tokens);
+        assert_sequence(&events, "right", &oracle_tokens);
+    }
+
     // 4) Multi-sequence concurrent batched GPU QSA decoding (2 sequences past sparse boundary).
     let mut warm2 = f.open();
     warm2.set_shared_cache_bytes(256 << 20);

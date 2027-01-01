@@ -90,6 +90,11 @@ pub(crate) struct PrefillOut {
 }
 
 impl Qwen4 {
+    pub(crate) fn is_prefill_span(tokens: usize) -> bool {
+        let min = prefill_min_tokens();
+        min != 0 && tokens >= min
+    }
+
     /// Attempt fast layer-major Metal 4.1 NAX batched prefill for a single long prompt chunk.
     /// Returns `Ok(None)` cleanly if the prompt is short or any model/cache prerequisite
     /// isn't satisfied, letting callers fall back to the existing `routed_span` path.
@@ -109,8 +114,7 @@ impl Qwen4 {
             }
             Ok(None)
         };
-        let min_tok = prefill_min_tokens();
-        if min_tok == 0 || tokens.len() < min_tok || self.width != 2048 || !c.supports_resident_projections() {
+        if !Self::is_prefill_span(tokens.len()) || self.width != 2048 || !c.supports_resident_projections() {
             return skip("min_tok_or_width");
         }
         let gpu = match c.gpu() {
@@ -127,10 +131,12 @@ impl Qwen4 {
         // Validate every layer has resident state, stacked 4-bit g64 MoE, resident
         // shared projections, and GPU-ready PLE (if present) before mutating any state.
         let mut layer_bindings = Vec::with_capacity(num_layers);
+        let mut elastic = false;
         for (li, layer) in self.layers.iter_mut().enumerate() {
             let Some(st) = layer.block.resident_state() else {
                 return skip(&format!("layer{li}_no_state"));
             };
+            elastic |= st.has_bound_kv();
             if !st.is_clean_for_prefill(start, tokens.len()) {
                 return skip(&format!("layer{li}_not_clean(pos={},want={},span={})", st.shape_val().pos, start, tokens.len()));
             }
@@ -518,11 +524,13 @@ impl Qwen4 {
                 // overlap GPU NAX compute on hits/chunk_g with background NVMe reads of chunk_{g+1}.
                 hit_experts.clear();
                 miss_experts.clear();
-                for &eid_u32 in &unique_experts {
-                    if c.expert_triple_ready_addrs(&switch_names_owned, eid_u32 as usize, expected_bytes) {
-                        hit_experts.push(eid_u32);
-                    } else {
-                        miss_experts.push(eid_u32);
+                if !elastic {
+                    for &eid_u32 in &unique_experts {
+                        if c.expert_triple_ready_addrs(&switch_names_owned, eid_u32 as usize, expected_bytes) {
+                            hit_experts.push(eid_u32);
+                        } else {
+                            miss_experts.push(eid_u32);
+                        }
                     }
                 }
                 ordered_experts.clear();
@@ -543,7 +551,10 @@ impl Qwen4 {
                         group_ranges.push((s, ordered_experts.len()));
                     }
                 } else {
-                    for chunk in unique_experts.chunks(max_exp_per_group) {
+                    // Lending changes cache hits. Keep the floating-point reduction
+                    // order independent of hits while overlapping reads of the next group.
+                    let group_size = if elastic { max_exp_per_group.min(64) } else { max_exp_per_group };
+                    for chunk in unique_experts.chunks(group_size) {
                         let s = ordered_experts.len();
                         ordered_experts.extend_from_slice(chunk);
                         group_ranges.push((s, ordered_experts.len()));

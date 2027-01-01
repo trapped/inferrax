@@ -158,6 +158,19 @@ fn http_call(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> 
 }
 
 #[test]
+fn reframe_rejects_non_qwen4_before_tokenizer_setup() {
+    let f = Fixture::new();
+    fs::remove_file(f.0.join("tokenizer.json")).unwrap();
+    let mut cfg = ServerConfig::new(f.0.clone());
+    cfg.port = 0;
+    cfg.prefix_cache_entries = 0;
+    cfg.reframe = Some(Default::default());
+    // SAFETY: the fixture remains immutable throughout startup.
+    let err = unsafe { Server::start(cfg) }.err().expect("unsupported model");
+    assert!(err.contains("--reframe requires resident Qwen4 attention, got qwen3_next"), "{err}");
+}
+
+#[test]
 fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     let f = Fixture::new();
     let mut cfg = ServerConfig::new(f.0.clone());

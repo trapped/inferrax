@@ -17,7 +17,7 @@ typedef struct {
 
 typedef struct {
     uint32_t pos0, span, score_stride, max_blocks;
-    uint32_t tok_first, pad0, pad1, pad2;
+    uint32_t tok_first, pad0, pad1, ordered_topk;
 } QsaRunParams;
 
 static id<MTLBuffer> qsa_grow_batched(EmlxLinear *linear, id<MTLCommandBuffer> command,
@@ -995,7 +995,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 size_t t = r * span;
                 uint32_t pos_r = item->seq_pos[r];
                 uint32_t max_blk_r = is_tree ? (pos_r / qsa.compress_ratio) : ((pos_r + (uint32_t)span) / qsa.compress_ratio);
-                QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
+                QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, item->kv[r].buffer != NULL};
                 [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
                 [encoder setBuffer:linear->qsa_scores offset:t * (size_t)qsa_score_stride * sizeof(float) atIndex:2];
                 [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:3];

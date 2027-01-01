@@ -287,7 +287,12 @@ fn cli_serve_launcher_spawns_xerxes_against_live_rax_server() {
 fn reframe_is_opt_in_bounded_and_excludes_clones() {
     let parse = |args: &str| inferrax::cli::parse_serve_args(
         &args.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
-    assert!(parse("model").unwrap().reframe.is_none());
+    let default = parse("model").unwrap();
+    let off = parse("model --reframe=off").unwrap();
+    assert!(default.reframe.is_none() && off.reframe.is_none());
+    assert_eq!(off.no_draft, default.no_draft);
+    assert_eq!(off.prefix_cache_entries, default.prefix_cache_entries);
+    assert_eq!(off.lookahead, default.lookahead);
     let args = parse("model --elastic-memory --reframe-max-loans=1 --reframe-kv-frames 3").unwrap();
     assert!(args.no_draft);
     assert_eq!(args.prefix_cache_entries, 0);

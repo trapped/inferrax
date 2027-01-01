@@ -923,6 +923,13 @@ impl<'a> Scheduler<'a> {
             let mut last = first + 1;
             let mut positions = plan.scheduled[first] as usize;
             while last < plan.len() && last - first < group_size && plan.drafts(last).is_empty() != verify {
+                // Qwen4's layer-major prefill needs a single row. Co-batching a
+                // long prompt forces repeated expert scans in eight-token spans.
+                // Keep decode rows together and preserve the static scheduler.
+                if self.reframe.is_some() && (Qwen4::is_prefill_span(plan.scheduled[first] as usize)
+                    || Qwen4::is_prefill_span(plan.scheduled[last] as usize)) {
+                    break;
+                }
                 positions += plan.scheduled[last] as usize;
                 if verify && positions > verify_cap { break; }
                 last += 1;
