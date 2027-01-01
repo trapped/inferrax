@@ -51,6 +51,7 @@ pub struct ServerConfig {
     /// True when the caller explicitly requested `shared_cache_bytes` (prevents auto-sizing override).
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
+    pub reframe: Option<crate::reframe::Config>,
     /// Maximum concurrently active sequences (concurrency / `--cc`).
     pub max_sequences: usize,
     /// Maximum context length per request (`--max-model-len`).
@@ -207,6 +208,7 @@ impl ServerConfig {
             shared_cache_bytes: 2048 << 20,
             shared_cache_explicit: false,
             expert_cache_bytes: default_expert_cache_bytes(),
+            reframe: None,
             max_sequences: 8,
             max_model_len: None,
             token_budget: 24576,
@@ -230,6 +232,7 @@ impl ServerConfig {
 /// Snapshot of live server metrics for shutdown summaries and dashboards.
 #[derive(Clone, Default)]
 pub struct ServerStats {
+    pub reframe: Option<crate::reframe::Stats>,
     pub prefix: PrefixCacheStats,
     pub draft: DraftStats,
     pub expert_resident_bytes: usize,
@@ -2632,6 +2635,7 @@ struct InFlightTrack {
 
 #[derive(Clone, Default)]
 struct LiveStats {
+    reframe: Option<crate::reframe::Stats>,
     prefix: PrefixCacheStats,
     draft: DraftStats,
     expert_resident_bytes: usize,
@@ -2691,6 +2695,7 @@ impl ServerTelemetry {
             draft_accepted: st.draft.accepted,
             draft_replayed: st.draft.replayed,
             expert_resident_bytes: st.expert_resident_bytes,
+            reframe: st.reframe,
             expert_hits: st.expert_hits,
             expert_misses: st.expert_misses,
             shared_cache_bytes: st.shared_cache_bytes,
@@ -2904,6 +2909,9 @@ impl Server {
     /// Checkpoint and draft checkpoint files must remain immutable for the lifetime of the server.
     pub unsafe fn start(config: ServerConfig) -> Result<Self, String> {
         crate::clear_interrupt();
+        if config.reframe.is_some() && (config.draft_dir.is_some() || config.lookahead != 0 || config.prefix_cache_entries != 0) {
+            return Err("ReFrame requires drafting and prefix caching disabled".into());
+        }
         let harness = resolve_harness(&config.harness)?;
         let bind_host = if config.host.contains(':') && !config.host.starts_with('[') {
             format!("[{}]", config.host)
@@ -3023,6 +3031,17 @@ impl Server {
 
                 let mut builtin_mtp_depth = 0usize;
                 let sched_res = match &draft {
+                    None if cfg_for_thread.reframe.is_some() => Scheduler::with_reframe(
+                        &model,
+                        SchedulerOptions {
+                            max_sequences: cfg_for_thread.max_sequences,
+                            token_budget: cfg_for_thread.token_budget,
+                            lookahead: 0,
+                            max_model_len: effective_max_model_len,
+                            prefix_cache_entries: 0,
+                        },
+                        cfg_for_thread.reframe.unwrap(),
+                    ),
                     Some(df) => {
                         let draft_limit = df.max_tree_drafts();
                         let max_d = if cfg_for_thread.lookahead > 0 {
@@ -3099,6 +3118,7 @@ impl Server {
                         let resolved_max_len = s.max_model_len();
                         if let Ok(mut st) = stats_thread.lock() {
                             st.prefix = s.prefix_cache_stats();
+                            st.reframe = s.reframe_stats();
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
@@ -3116,6 +3136,17 @@ impl Server {
                 let mut last_mem_sync = Instant::now();
                 let mut sync_stats = |sched: &Scheduler<'_>, model: &Checkpoint, active: usize, total: u64, force_mem: bool| {
                     if let Ok(mut st) = stats_thread.lock() {
+                        let reframe = sched.reframe_stats();
+                        if cfg_for_thread.log_requests {
+                            if let Some(r) = reframe {
+                                if st.reframe.is_none_or(|old| old.borrowed_frames != r.borrowed_frames
+                                    || old.returned_frames != r.returned_frames)
+                                {
+                                    eprintln!("{}", json!({"reframe": r}));
+                                }
+                            }
+                        }
+                        st.reframe = reframe;
                         st.prefix = sched.prefix_cache_stats();
                         st.draft = sched.draft_stats();
                         if let Some(es) = model.expert_stats() {
@@ -3371,6 +3402,7 @@ impl Server {
             prefix: st.prefix,
             draft: st.draft,
             expert_resident_bytes: st.expert_resident_bytes,
+            reframe: st.reframe,
             expert_hits: st.expert_hits,
             expert_misses: st.expert_misses,
             shared_cache_bytes: st.shared_cache_bytes,
@@ -3919,6 +3951,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                         "misses": st.prefix.misses,
                         "cached_tokens_read": st.prefix.cached_tokens_read,
                     },
+                    "reframe": st.reframe,
                     "expert_cache": {
                         "resident_bytes": st.expert_resident_bytes,
                         "hits": st.expert_hits,

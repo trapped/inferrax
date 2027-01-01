@@ -89,6 +89,23 @@ static inline size_t gqa_kv_token_bytes(AttentionShape s) {
     return 2u * (size_t)s.nk * (size_t)s.dk * ((s.gate == 2u) ? sizeof(uint16_t) : sizeof(float));
 }
 
+// A non-null view borrows a pinned subrange. It must never enter the
+// private buffer pool, grow, or replace a retained decoder state.
+typedef struct {
+    void *buffer;
+    size_t offset, bytes;
+} KvView;
+
+size_t emlx_kv_token_bytes(AttentionShape shape) {
+    return gqa_kv_token_bytes(shape);
+}
+
+static bool valid_kv_view(KvView view, AttentionShape shape, size_t tokens) {
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)view.buffer;
+    return !shape.conv && view.offset <= buf.length && view.bytes <= buf.length - view.offset
+        && tokens * gqa_kv_token_bytes(shape) <= view.bytes;
+}
+
 // One retained private allocation per layer per decoder. Grow interleaved KV
 // or zero-fill fresh Delta state into a shared blit encoder so fresh requests
 // never split compute encoders per layer.
@@ -205,6 +222,7 @@ static bool fits_log(DeltaLog log, AttentionShape s) {
 
 typedef struct {
     void **states[64];
+    KvView kv[64];
     void *sources[64];
     DeltaLog logs[64];
     uint32_t qk_slots[64];
@@ -335,6 +353,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             uint32_t max_pos = 0u, min_pos = UINT32_MAX;
             for (size_t r = 0; r < sequences; ++r) {
                 uint32_t pr = item->seq_pos[r];
+                if (item->kv[r].buffer && !valid_kv_view(item->kv[r], *shape, (size_t)pr + span)) {
+                    report(error, capacity, @"Attention exceeds reserved KV block");
+                    goto failed;
+                }
                 if (pr > max_pos) max_pos = pr;
                 if (pr < min_pos) min_pos = pr;
             }
@@ -532,7 +554,8 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         AttentionShape s_r = s;
                         s_r.pos = item->seq_pos[r] + (uint32_t)span - 1u;
                         id<MTLBuffer> old = (__bridge id<MTLBuffer>)*item->states[r];
-                        memories[layer][r] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, s_r);
+                        memories[layer][r] = item->kv[r].buffer ? (__bridge id<MTLBuffer>)item->kv[r].buffer
+                            : attention_memory_mtl4(linear, m4, enc4, &did_blit, old, s_r);
                         if (!memories[layer][r]) {
                             report(error, capacity, @"Could not allocate private Metal attention state");
                             goto failed;
@@ -592,7 +615,8 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     AttentionShape s_r = s;
                     s_r.pos = item->seq_pos[r] + (uint32_t)span - 1u;
                     id<MTLBuffer> old = (__bridge id<MTLBuffer>)*item->states[r];
-                    memories[layer][r] = attention_memory_batched(linear, command, &blit, old, s_r);
+                    memories[layer][r] = item->kv[r].buffer ? (__bridge id<MTLBuffer>)item->kv[r].buffer
+                        : attention_memory_batched(linear, command, &blit, old, s_r);
                     if (!memories[layer][r]) {
                         if (blit) [blit endEncoding];
                         report(error, capacity, @"Could not allocate private Metal attention state");
@@ -925,7 +949,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 uint32_t window[] = {(uint32_t)span, (uint32_t)t, 0u, 0u, 0u, 0u};
                 [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                 [encoder setBytes:window length:sizeof(window) atIndex:10];
-                [encoder setBuffer:memories[layer][r] offset:0 atIndex:1];
+                [encoder setBuffer:memories[layer][r] offset:item->kv[r].offset atIndex:1];
                 if (sequences > 1) {
                     for (size_t i = 0; i < last; ++i)
                         [encoder setBufferOffset:slices[i].result + t * jobs[i].rows * sizeof(float) atIndex:3 + i];
@@ -1038,7 +1062,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         size_t part_off = scores + t * (size_t)s.heads * gqa_splits * (size_t)(s.dk + 4u) * sizeof(float);
                         [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
-                        [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
+                        [encoder setBuffer:memories[layer][r] offset:item->kv[r].offset atIndex:3];
                         [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
                         [encoder setBuffer:linear->qsa_sel_blocks offset:u_off atIndex:5];
                         [encoder setBuffer:linear->staging offset:part_off atIndex:6];
@@ -1060,7 +1084,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         size_t part_off = scores + t * (size_t)s.heads * gqa_splits * (size_t)(s.dk + 4u) * sizeof(float);
                         [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
-                        [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
+                        [encoder setBuffer:memories[layer][r] offset:item->kv[r].offset atIndex:3];
                         [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
                         [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:5];
                         [encoder setBuffer:linear->staging offset:part_off atIndex:6];
@@ -1105,7 +1129,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     QsaRunParams qp = {pos_r, (uint32_t)span, qsa_score_stride, max_blk_r, (uint32_t)t, 0u, tree_flag, 0u};
                     [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                     [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
-                    [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
+                    [encoder setBuffer:memories[layer][r] offset:item->kv[r].offset atIndex:3];
                     [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
                     [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:5];
                     [encoder setBuffer:linear->staging offset:slices[last].input + t * jobs[last].layout.cols * sizeof(float) atIndex:6];
@@ -1162,7 +1186,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                 [encoder setBytes:&zero_qsa length:sizeof(zero_qsa) atIndex:1];
                 [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
-                [encoder setBuffer:memories[layer][0] offset:0 atIndex:3];
+                [encoder setBuffer:memories[layer][0] offset:item->kv[0].offset atIndex:3];
                 [encoder setBuffer:linear->staging offset:slices[0].result atIndex:4];
                 [encoder setBuffer:linear->staging offset:stop atIndex:5];
                 [encoder setBuffer:linear->staging offset:slices[last].input atIndex:6];
@@ -1192,7 +1216,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         [encoder setBytes:&shape_r length:sizeof(shape_r) atIndex:0];
                     }
                     [encoder setBytes:window length:sizeof(window) atIndex:10];
-                    [encoder setBuffer:memories[layer][r] offset:0 atIndex:1];
+                    [encoder setBuffer:memories[layer][r] offset:item->kv[r].offset atIndex:1];
                     // For ordinary in-place updates bind an unused read-only
                     // slice, not a second alias of the writable state buffer.
                     if (s.conv) {
@@ -1427,7 +1451,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         }
         for (size_t r = 0; r < sequences; ++r) {
             void **state = layers[i].states[r];
-            if (memories[i][r] != (__bridge id<MTLBuffer>)*state) {
+            if (!layers[i].kv[r].buffer && memories[i][r] != (__bridge id<MTLBuffer>)*state) {
                 if (*state) {
                     id<MTLBuffer> old_s = (__bridge_transfer id<MTLBuffer>)*state;
                     mtl4_untrack_buffer(old_s);

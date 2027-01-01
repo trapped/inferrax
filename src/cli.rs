@@ -227,6 +227,7 @@ pub struct ServeArgs {
     pub shared_cache_bytes: usize,
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
+    pub reframe: Option<crate::reframe::Config>,
     pub max_sequences: usize,
     pub max_model_len: Option<usize>,
     pub token_budget: usize,
@@ -265,6 +266,7 @@ impl ServeArgs {
         cfg.shared_cache_bytes = self.shared_cache_bytes;
         cfg.shared_cache_explicit = self.shared_cache_explicit;
         cfg.expert_cache_bytes = self.expert_cache_bytes;
+        cfg.reframe = self.reframe;
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
         cfg.token_budget = self.token_budget;
@@ -516,6 +518,10 @@ fn parse_serve_args_with_harness(
     let mut draft_clip: Option<f32> = None;
     let mut default_thinking: Option<String> = None;
     let mut prefix_cache_entries: usize = 4;
+    let mut explicit_prefix = false;
+    let mut elastic = false;
+    let mut reframe = crate::reframe::Config::default();
+    let mut reframe_options = false;
     let mut kv_cache = KvCacheMode::Fp16;
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
@@ -626,7 +632,20 @@ fn parse_serve_args_with_harness(
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 default_thinking = Some(parse_thinking_effort(flag, val)?);
             }
+            "--reframe" | "--elastic-memory" => elastic = parse_bool_flag(flag, eq_val)?,
+            "--reframe-max-loans" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                reframe.max_loans = positive(flag, val, 64)?;
+                reframe_options = true;
+            }
+            "--reframe-kv-frames" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                reframe.shared_frames = Some(val.parse::<usize>().ok().filter(|&n| n <= 1024)
+                    .ok_or("--reframe-kv-frames must be in 0..=1024")?);
+                reframe_options = true;
+            }
             "--prefix-cache-entries" => {
+                explicit_prefix = true;
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 prefix_cache_entries = val
                     .parse()
@@ -667,7 +686,18 @@ fn parse_serve_args_with_harness(
         None => resolve_harness(&harness)?.default_thinking().to_owned(),
     };
 
+    if reframe_options && !elastic {
+        return Err("ReFrame options require --reframe".into());
+    }
+    if elastic {
+        if draft.is_some() || lookahead != 0 || (explicit_prefix && prefix_cache_entries != 0) {
+            return Err("--reframe is incompatible with drafting and prefix caching".into());
+        }
+        no_draft = true;
+        prefix_cache_entries = 0;
+    }
     Ok(ServeArgs {
+        reframe: elastic.then_some(reframe),
         model,
         model_name,
         harness,

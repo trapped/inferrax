@@ -429,6 +429,13 @@ fn ple_layers(cfg: &Value, count: usize) -> Result<Vec<bool>, String> {
 }
 
 impl Qwen4 {
+    pub(crate) fn kv_layers(&mut self) -> Result<Vec<&mut State>, String> {
+        let layers = self.layers.iter_mut().map(|layer| layer.block.resident_state())
+            .collect::<Option<Vec<_>>>().ok_or("ReFrame requires resident Qwen4 attention")?;
+        Ok(layers.into_iter().filter(|s| s.shape_val().conv == 0).collect())
+    }
+
+
     pub(crate) const BATCH_TOKENS: usize = 8;
     pub(crate) const BATCH_ROWS: usize = crate::linear::attention::MAX_ROUTED_ROWS;
 

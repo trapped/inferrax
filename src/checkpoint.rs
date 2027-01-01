@@ -692,6 +692,11 @@ impl Checkpoint {
         self.shared_budget != 0 && self.prism.is_none()
     }
 
+    pub(crate) fn elastic_cache(&self) -> Result<std::cell::RefMut<'_, ExpertCache>, String> {
+        self.experts.as_ref().ok_or("ReFrame requires an expert cache")?
+            .try_borrow_mut().map_err(|_| "expert cache is in use".into())
+    }
+
     pub(crate) fn expert_cache(&self) -> Option<std::cell::Ref<'_, ExpertCache>> {
         self.experts.as_ref().map(RefCell::borrow).filter(|cache| cache.stable())
     }

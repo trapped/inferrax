@@ -19,6 +19,7 @@ pub mod ops;
 mod qwen;
 mod qwen35;
 mod qwen4;
+pub mod reframe;
 pub mod rax;
 pub mod scheduler;
 pub mod server;

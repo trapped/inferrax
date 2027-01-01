@@ -83,7 +83,21 @@ struct LruNode {
     delivered: bool,
 }
 
+// Retain shard coordinates, never a second copy of displaced weights.
+struct Source {
+    ranges: Vec<(usize, Range<usize>)>,
+    lane_bytes: usize,
+}
+
+struct Displaced {
+    key: String,
+    expert: usize,
+    bytes: usize,
+    source: Source,
+}
+
 struct Entry {
+    source: Option<Box<Source>>,
     key: String,
     expert: usize,
     bytes: usize,
@@ -135,6 +149,8 @@ pub(crate) struct ExpertCache {
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
     pinned_prefix: Option<String>,
+    elastic: bool,
+    loans: HashMap<usize, Vec<Displaced>>,
 }
 
 impl ExpertCache {
@@ -192,8 +208,135 @@ impl ExpertCache {
             slab_cursors: Vec::new(), slab_live: Vec::new(),
             free_slices: std::collections::BTreeMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
             has_unslabbed: false,
-            pinned_prefix: None,
+            pinned_prefix: None, elastic: false, loans: HashMap::new(),
         })
+    }
+
+    pub(crate) fn frame_bytes(&self) -> usize { self.slab_bytes }
+
+    pub(crate) fn allocated_frames(&self) -> usize { self.slabs.len() }
+
+    pub(crate) fn enable_elastic(&mut self) -> Result<(), String> {
+        if self.elastic || !self.loans.is_empty() || self.slab_bytes == 0
+            || self.budget / self.slab_bytes < 2 || self.slabs.len() > self.budget / self.slab_bytes
+        {
+            return Err("ReFrame needs an exclusive expert cache with at least two slabs".into());
+        }
+        if self.reserved != 0 && self.entries.iter().flatten().any(|e| e.slab_id.is_some() && e.source.is_none()) {
+            return Err("enable ReFrame before expert warmup".into());
+        }
+        self.elastic = true;
+        Ok(())
+    }
+
+    pub(crate) fn disable_elastic(&mut self) {
+        if self.loans.is_empty() { self.elastic = false; }
+    }
+
+    /// Synchronous Metal submissions have completed at scheduler entry. Drain
+    /// readers, exclude prepared projections and detached slices, then rank
+    /// slabs by their hottest member in probationary/protected LRU order.
+    pub(crate) fn cold_slabs(&mut self, cap: usize) -> Result<Vec<(usize, Arc<Slab>)>, String> {
+        let cap = cap.min((self.budget / self.slab_bytes).saturating_sub(1));
+        if cap == 0 { return Ok(Vec::new()); }
+        self.drain_returned();
+        let mut heat = vec![0; self.slabs.len()];
+        let mut held = self.slab_live.clone();
+        let mut occupied = vec![0; self.slabs.len()];
+        let mut rank = 0;
+        for queue in self.queues {
+            let mut cursor = queue.head;
+            while cursor != LRU_NONE {
+                let slot = cursor as usize;
+                cursor = self.lru[slot].next;
+                let Some(sid) = self.entries[slot].as_ref().unwrap().slab_id else { continue };
+                self.resolve(slot)?;
+                let e = self.entries[slot].as_ref().unwrap();
+                occupied[sid] += e.bytes;
+                if matches!(&e.state, State::Ready(data) if Rc::strong_count(data) == 1)
+                    && e.source.is_some()
+                    && !self.pinned_prefix.as_ref().is_some_and(|p| e.key.starts_with(p))
+                {
+                    held[sid] -= 1;
+                }
+                rank += 1;
+                heat[sid] = rank;
+            }
+        }
+        let mut ids: Vec<_> = (0..self.slabs.len())
+            .filter(|sid| held[*sid] == 0 && !self.loans.contains_key(sid)).collect();
+        ids.sort_by_key(|&sid| heat[sid]);
+        // Don't displace unrelated entries to pay for a partially empty slab.
+        let mut reserved = self.reserved;
+        let mut out = Vec::new();
+        for sid in ids.into_iter().take(cap) {
+            reserved -= occupied[sid];
+            if reserved > self.budget - (out.len() + 1) * self.slab_bytes { break; }
+            out.push((sid, self.slabs[sid].clone()));
+        }
+        Ok(out)
+    }
+
+    /// Called only under the same exclusive borrow as cold_slabs. Removing
+    /// every slot invalidates cached indirect address tables via key_generation.
+    pub(crate) fn retire_slab(&mut self, sid: usize) {
+        let mut displaced = Vec::new();
+        for slot in 0..self.entries.len() {
+            let Some(e) = self.entries[slot].as_mut().filter(|e| e.slab_id == Some(sid)) else { continue };
+            displaced.push(Displaced {
+                key: e.key.clone(), expert: e.expert, bytes: e.bytes,
+                source: *e.source.take().unwrap(),
+            });
+            drop(self.remove(slot));
+            self.counters.evictions += 1;
+        }
+        self.drain_returned();
+        assert_eq!(self.slab_live[sid], 0);
+        self.reset_empty_slab(sid);
+        self.slab_handles.retain(|&p| p != self.slabs[sid].handle_ptr());
+        self.budget -= self.slab_bytes;
+        self.loans.insert(sid, displaced);
+    }
+
+    /// Rebuild in place from the original shard handles. The exclusive cache
+    /// borrow prevents publication to routing until all reads have succeeded.
+    pub(crate) fn restore_slab(&mut self, sid: usize) -> Result<usize, String> {
+        let mut slots = Vec::new();
+        let mut error = None;
+        for i in 0..self.loans[&sid].len() {
+            let d = &self.loans[&sid][i];
+            // A miss during the loan may already have reloaded this plane.
+            if let Some(slot) = self.lookup(&d.key, d.expert) {
+                if let Err(e) = self.resolve(slot) {
+                    error = Some(e);
+                    break;
+                }
+                continue;
+            }
+            let source = Source { ranges: d.source.ranges.clone(), lane_bytes: d.source.lane_bytes };
+            let (key, expert, bytes) = (d.key.clone(), d.expert, d.bytes);
+            let buf = ExpertBuffer::from_slab(self.slabs[sid].clone(), sid, self.slab_cursors[sid],
+                bytes, self.free_return.clone());
+            self.slab_cursors[sid] += bytes;
+            self.slab_live[sid] += 1;
+            match self.enqueue(&key, expert, bytes, Some(buf), source) {
+                Ok(slot) => slots.push(slot),
+                Err(e) => { error = Some(e); break; }
+            }
+        }
+        for &slot in &slots {
+            if let Err(e) = self.resolve(slot) { error = Some(e); }
+        }
+        if let Some(e) = error {
+            for slot in slots { self.remove(slot); }
+            self.drain_returned();
+            self.reset_empty_slab(sid);
+            return Err(e);
+        }
+        self.loans.remove(&sid);
+        self.budget += self.slab_bytes;
+        self.slab_handles.push(self.slabs[sid].handle_ptr());
+        Ok(slots.len())
     }
 
     pub(crate) fn set_pinned_prefix(&mut self, prefix: Option<&str>) {
@@ -256,6 +399,7 @@ impl ExpertCache {
             );
         }
         for sid in (0..self.slabs.len()).rev() {
+            if self.elastic && self.loans.contains_key(&sid) { continue; }
             if self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= self.slabs[sid].bytes) {
                 let offset = self.slab_cursors[sid];
                 self.slab_cursors[sid] += bytes;
@@ -269,6 +413,7 @@ impl ExpertCache {
             }
         }
         for sid in 0..self.slabs.len() {
+            if self.elastic && self.loans.contains_key(&sid) { continue; }
             if self.slab_live[sid] == 0 && bytes <= self.slabs[sid].bytes {
                 self.reset_empty_slab(sid);
                 self.slab_cursors[sid] = bytes;
@@ -302,7 +447,13 @@ impl ExpertCache {
                 );
             }
         }
-        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(3 * self.slab_bytes) {
+        // Elastic mode has a fixed physical ceiling, including borrowed slabs.
+        let limit = if self.elastic {
+            self.budget / self.slab_bytes + self.loans.len()
+        } else {
+            self.budget.saturating_add(3 * self.slab_bytes).div_ceil(self.slab_bytes)
+        };
+        if self.slabs.len() >= limit {
             return (None, false);
         }
         let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
@@ -575,7 +726,7 @@ impl ExpertCache {
             && !self.slabs.is_empty()
         {
             if os_alloc_failed {
-                let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+                let slab_cap = (self.slabs.len() - self.loans.len()).saturating_mul(self.slab_bytes);
                 self.clamp_budget(slab_cap);
             }
             storage = self.reclaim_slab_for(key, bytes)?;
@@ -588,18 +739,26 @@ impl ExpertCache {
             }
         }
         let storage = storage.or_else(|| direct.and_then(|(gpu, w, p, _, has_bias)| {
-            if !has_bias { return None; }
+            if !has_bias || self.elastic { return None; }
             let buf = gpu.expert_storage(w, p)?;
             if !buf.is_slabbed() { self.has_unslabbed = true; }
             Some(buf)
         }));
-        // Never cache a host-memory fallback for MXFP4 GPU-only planes (has_bias == false)
-        // when slabbed GPU execution is active; leaving it absent lets callers reclaim and retry.
-        if storage.is_none() && self.slab_bytes > 0 && direct.is_some_and(|(_, _, _, _, has_bias)| !has_bias) {
+        // Keep GPU-only and elastic direct planes out of host fallback storage.
+        // Leave misses absent so resident callers can reclaim and retry.
+        if storage.is_none() && self.slab_bytes > 0
+            && direct.is_some_and(|(_, _, _, _, has_bias)| !has_bias || self.elastic)
+        {
             return Ok(());
         }
-        let slab_id = storage.as_ref().and_then(ExpertBuffer::slab_id);
         let lane_bytes = direct.map_or(0, |(_, w, _, lanes, _)| if lanes { w } else { 0 });
+        self.enqueue(key, expert, bytes, storage, Source { ranges, lane_bytes }).map(|_| ())
+    }
+
+    fn enqueue(&mut self, key: &str, expert: usize, bytes: usize, storage: Option<ExpertBuffer>,
+               source: Source) -> Result<usize, String> {
+        let slab_id = storage.as_ref().and_then(ExpertBuffer::slab_id);
+        let Source { ranges, lane_bytes } = source;
         let (result, receiver) = mpsc::channel();
         let slot = self.free.pop().unwrap_or_else(|| {
             self.entries.push(None);
@@ -608,6 +767,9 @@ impl ExpertCache {
         });
         self.entries[slot] = Some(Entry {
             key: key.to_owned(), expert, bytes, slab_id, state: State::Pending(receiver),
+            source: (self.elastic && slab_id.is_some()).then(|| Box::new(Source {
+                ranges: ranges.clone(), lane_bytes,
+            })),
         });
         self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false };
         self.index.entry(key.to_owned()).or_default().insert(expert, slot);
@@ -617,7 +779,7 @@ impl ExpertCache {
             self.remove(slot);
             return Err("expert reader stopped before scheduling".into());
         }
-        Ok(())
+        Ok(slot)
     }
 
     pub(crate) fn get(&mut self, key: &str, expert: usize) -> Result<Option<Rc<Payload>>, String> {
@@ -1202,6 +1364,49 @@ mod tests {
         assert_eq!(addrs[1].0, addrs[0].0 + plane as u64);
         assert_eq!(addrs[2].0, addrs[0].0 + 2 * plane as u64);
         assert_eq!(addrs[3].0, 0);
+    }
+
+    #[test]
+    fn reframe_excludes_held_and_pinned_planes_and_rolls_back_failed_restores() {
+        let gpu = Linear::new().unwrap();
+        let plane = 18432;
+        let file = input(&vec![7; 2 * plane]);
+        let writer = file.try_clone().unwrap();
+        let mut cache = ExpertCache::new(vec![file], 128 << 20).unwrap();
+        cache.enable_elastic().unwrap();
+        for i in 0..2 {
+            let start = i * plane;
+            let cuts = [start, start + 16384, start + 17408, start + plane];
+            let ranges = cuts.windows(2).map(|p| (0, p[0]..p[1])).collect();
+            cache.schedule("p", i, ranges, Some((&gpu, false))).unwrap();
+        }
+        let held = cache.get("p", 0).unwrap().unwrap();
+        let address = held.packed().unwrap().gpu_addr;
+        assert!(cache.cold_slabs(1).unwrap().is_empty());
+        drop(held);
+        cache.set_pinned_prefix(Some("p"));
+        assert!(cache.cold_slabs(1).unwrap().is_empty());
+        cache.set_pinned_prefix(None);
+        let sid = cache.cold_slabs(1).unwrap()[0].0;
+        let generation = cache.key_generation("p");
+        cache.retire_slab(sid);
+        assert!(cache.key_generation("p") > generation);
+        assert!(cache.ready_addrs("p").is_none());
+        assert!(cache.slab_handles().is_empty());
+        assert_eq!(cache.stats().resident_bytes, 0);
+        // Force one successful read and one I/O failure in the same frame.
+        writer.set_len(plane as u64).unwrap();
+        assert!(cache.restore_slab(sid).is_err());
+        assert!(cache.ready_addrs("p").is_none());
+        assert!(cache.slab_handles().is_empty());
+        assert_eq!((cache.reserved, cache.stats().resident_bytes), (0, 0));
+        assert!(cache.cold_slabs(1).unwrap().is_empty());
+        writer.write_all_at(&vec![9; plane], plane as u64).unwrap();
+        assert_eq!(cache.restore_slab(sid).unwrap(), 2);
+        assert_eq!(cache.ready_addrs("p").unwrap()[0].0, address);
+        assert!(cache.get("p", 1).unwrap().unwrap().iter().all(|&b| b == 9));
+        assert_eq!(cache.stats().resident_bytes, 2 * plane);
+        assert_eq!(cache.budget(), 128 << 20);
     }
 
     #[test]

@@ -56,6 +56,7 @@ typedef struct {
 
 typedef struct {
     void **attn_state;
+    KvView kv;
     uint32_t *qk_slot;
     AttentionShape shape;
     const float *attn_weights;
@@ -831,6 +832,13 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         size_t need_toks = (size_t)desc->shape.pos + P;
         size_t target_toks = MAX(need_toks + 256u, (size_t)desc->kv_reserve_toks);
         id<MTLBuffer> old_mem = *desc->attn_state ? (__bridge id<MTLBuffer>)*desc->attn_state : nil;
+        if (desc->kv.buffer) {
+            if (!valid_kv_view(desc->kv, desc->shape, need_toks)) {
+                report(error, capacity, @"Prefill exceeds reserved KV block");
+                return false;
+            }
+            old_mem = (__bridge id<MTLBuffer>)desc->kv.buffer;
+        }
         if (desc->shape.conv == 0) {
             size_t need_bytes = need_toks * gqa_kv_token_bytes(desc->shape);
             if (!old_mem || old_mem.length < need_bytes) {
@@ -843,7 +851,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         } else {
             grow_shape.pos += (uint32_t)P - 1u;
         }
-        id<MTLBuffer> mem = attention_memory_batched(linear, cmd, &blit, old_mem, grow_shape);
+        id<MTLBuffer> mem = desc->kv.buffer ? old_mem : attention_memory_batched(linear, cmd, &blit, old_mem, grow_shape);
         if (!mem) {
             if (blit) [blit endEncoding];
             report(error, capacity, @"Could not grow attention state for prefill");
@@ -991,7 +999,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                         };
                         uint32_t g_mode = desc->shape.gate;
                         [enc setComputePipelineState:a->pso_kv_sub4_to_half];
-                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:mem offset:desc->kv.offset atIndex:0];
                         [enc setBuffer:a->kv_h offset:0 atIndex:1];
                         [enc setBytes:dims length:sizeof(dims) atIndex:2];
                         [enc setBytes:&g_mode length:sizeof(g_mode) atIndex:3];
@@ -1005,7 +1013,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             (uint32_t)gqa_kv_token_bytes(desc->shape),
                         };
                         [enc setComputePipelineState:a->pso_kv_int4_to_half];
-                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:mem offset:desc->kv.offset atIndex:0];
                         [enc setBuffer:a->kv_h offset:0 atIndex:1];
                         [enc setBytes:dims length:sizeof(dims) atIndex:2];
                         [enc dispatchThreadgroups:MTLSizeMake(desc->shape.nk, desc->shape.pos, 1)
@@ -1018,7 +1026,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             (uint32_t)gqa_kv_token_bytes(desc->shape),
                         };
                         [enc setComputePipelineState:a->pso_kv_int8_to_half];
-                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:mem offset:desc->kv.offset atIndex:0];
                         [enc setBuffer:a->kv_h offset:0 atIndex:1];
                         [enc setBytes:dims length:sizeof(dims) atIndex:2];
                         [enc dispatchThreadgroups:MTLSizeMake(desc->shape.nk, desc->shape.pos, 1)
@@ -1026,7 +1034,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     } else {
                         uint32_t n4 = (uint32_t)(((size_t)desc->shape.pos * kv_stride) >> 2);
                         [enc setComputePipelineState:a->pso_f32_to_half_bulk];
-                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:mem offset:desc->kv.offset atIndex:0];
                         [enc setBuffer:a->kv_h offset:0 atIndex:1];
                         [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
                         [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1488,13 +1496,13 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 PrefillGqaParams gp = {s.nk, s.heads, s.dk, m, s.pos, s.gate, s.rotary, q_grp, s.eps, s.theta, s.offset, s.rope_delta};
                 [enc setComputePipelineState:has_mrope ? a->pso_gqa_prepare_mrope : a->pso_gqa_prepare];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:0];
-                [enc setBuffer:mem offset:0 atIndex:1];
+                [enc setBuffer:mem offset:desc->kv.offset atIndex:1];
                 [enc setBuffer:attn_w_buf offset:0 atIndex:2];
                 [enc setBuffer:a->qkv offset:0 atIndex:3];
                 [enc setBuffer:a->z_or_k offset:0 atIndex:4];
                 [enc setBuffer:a->b_or_v offset:0 atIndex:5];
                 [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
-                [enc setBuffer:kv_half_buf offset:0 atIndex:7];
+                [enc setBuffer:kv_half_buf offset:(kv_half_buf == mem ? desc->kv.offset : 0) atIndex:7];
                 [enc setBuffer:a->q_h offset:0 atIndex:8];
                 if (has_mrope) {
                     [enc setBuffer:a->mrope_pos offset:off * 3u * sizeof(uint32_t) atIndex:9];
@@ -1506,7 +1514,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 if (!slab_sparse) {
                     [enc setComputePipelineState:a->pso_gqa_flash_nax];
                     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
-                    [enc setBuffer:kv_half_buf offset:0 atIndex:1];
+                    [enc setBuffer:kv_half_buf offset:(kv_half_buf == mem ? desc->kv.offset : 0) atIndex:1];
                     [enc setBuffer:a->q_h offset:0 atIndex:2];
                     [enc setBuffer:a->qkv offset:0 atIndex:3];
                     [enc setBuffer:a->attn_out offset:0 atIndex:4];
@@ -1614,7 +1622,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&uqp length:sizeof(uqp) atIndex:2];
-                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:(qsa_kv_buf == mem ? desc->kv.offset : 0) atIndex:3];
                             [enc setBuffer:a->q_h offset:0 atIndex:4];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:5];
                             [enc setBuffer:a->qsa_union_blks offset:0 atIndex:6];
@@ -1630,7 +1638,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:(qsa_kv_buf == mem ? desc->kv.offset : 0) atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];
@@ -1643,7 +1651,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:(qsa_kv_buf == mem ? desc->kv.offset : 0) atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];
@@ -1655,7 +1663,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:(qsa_kv_buf == mem ? desc->kv.offset : 0) atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];

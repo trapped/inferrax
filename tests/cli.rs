@@ -282,3 +282,19 @@ fn cli_serve_launcher_spawns_xerxes_against_live_rax_server() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reframe_is_opt_in_bounded_and_excludes_clones() {
+    let parse = |args: &str| inferrax::cli::parse_serve_args(
+        &args.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    assert!(parse("model").unwrap().reframe.is_none());
+    let args = parse("model --elastic-memory --reframe-max-loans=1 --reframe-kv-frames 3").unwrap();
+    assert!(args.no_draft);
+    assert_eq!(args.prefix_cache_entries, 0);
+    assert_eq!(args.reframe.unwrap(), inferrax::reframe::Config { shared_frames: Some(3), max_loans: 1 });
+    for flags in ["--reframe-max-loans 1", "--reframe --reframe-max-loans 0",
+        "--reframe --reframe-max-loans 65", "--reframe --lookahead 1", "--reframe --draft other",
+        "--reframe --prefix-cache-entries 1", "--reframe --reframe-kv-frames 1025"] {
+        assert!(parse(&format!("model {flags}")).is_err());
+    }
+}

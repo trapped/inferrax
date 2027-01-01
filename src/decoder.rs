@@ -176,6 +176,13 @@ impl Checkpoint {
 }
 
 impl Decoder<'_> {
+    pub(crate) fn kv_layers(&mut self) -> Result<Vec<&mut crate::linear::attention::State>, String> {
+        match &mut self.state {
+            State::Qwen4(q) => q.kv_layers(),
+            _ => Err("ReFrame requires resident Qwen4 attention".into()),
+        }
+    }
+
     pub fn vocab_size(&self) -> usize { self.vocab }
 
     /// Attach optional multimodal image features and 3D MRoPE positions for the upcoming prompt.

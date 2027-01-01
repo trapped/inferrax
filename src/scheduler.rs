@@ -150,6 +150,7 @@ pub struct SchedulerOptions {
 pub struct Scheduler<'a> {
     checkpoint: &'a Checkpoint,
     core: EngineCore,
+    reframe: Option<crate::reframe::Arena>,
     sequences: HashMap<Handle, Sequence<'a>>,
     ids: HashMap<String, Handle>,
     deferred: VecDeque<DeferredSubmit>,
@@ -224,6 +225,36 @@ impl<'a> Scheduler<'a> {
         )
     }
 
+    /// Configure an exclusive arena before warming experts. No cached clones
+    /// or speculative branches may retain an owner's private KV blocks.
+    pub fn with_reframe(checkpoint: &'a Checkpoint, opts: SchedulerOptions,
+                        config: crate::reframe::Config) -> Result<Self, String> {
+        if opts.lookahead != 0 || opts.prefix_cache_entries != 0 {
+            return Err("ReFrame requires zero lookahead and prefix cache entries".into());
+        }
+        let mut decoder = checkpoint.decoder_with_max_model_len(opts.max_model_len)?;
+        let mut scheduler = Self::with_options(checkpoint, None, opts)?;
+        scheduler.reframe = Some(crate::reframe::Arena::new(checkpoint, &mut decoder, config)?);
+        Ok(scheduler)
+    }
+
+    pub fn reframe_stats(&self) -> Option<crate::reframe::Stats> {
+        let arena = self.reframe.as_ref()?;
+        let cache = self.checkpoint.elastic_cache().ok()?;
+        Some(arena.stats(&cache, self.deferred.len()))
+    }
+
+    fn release_frames(&mut self) -> Result<(), String> {
+        if let Some(arena) = &mut self.reframe {
+            let mut cache = self.checkpoint.elastic_cache()?;
+            if let Err(e) = arena.reap(&mut cache) {
+                self.failure = Some(e.clone());
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn build(checkpoint: &'a Checkpoint, dflash: Option<&'a DFlash2>, max_sequences: usize,
              token_budget: usize, lookahead: usize, max_model_len: Option<usize>,
              prefix_cache_cap: usize) -> Result<Self, String> {
@@ -275,7 +306,7 @@ impl<'a> Scheduler<'a> {
         let stop_ids = checkpoint.eos_ids().iter().copied()
             .filter(|&token| token < vocab).map(|token| token as i32).collect();
         Ok(Self {
-            checkpoint, core, sequences: HashMap::new(), ids: HashMap::new(),
+            checkpoint, core, reframe: None, sequences: HashMap::new(), ids: HashMap::new(),
             deferred: VecDeque::new(),
             pending: Vec::new(), stop_ids, vocab, max_sequences,
             max_model_len_override: max_model_len, context_limit, digits: None, dflash, builtin_mtp, head,
@@ -295,8 +326,9 @@ impl<'a> Scheduler<'a> {
 
     /// Enable bounded LRU reuse of finished GPU decoder states when a subsequent
     /// request's prompt extends a previously processed token sequence. Disabled
-    /// (`0`) by default so isolated callers keep fresh decoders per request.
+    /// (`0`) by default and always disabled with request-private ReFrame KV.
     pub fn set_prefix_cache_capacity(&mut self, max_entries: usize) {
+        if self.reframe.is_some() { return; }
         self.prefix_cache_cap = max_entries;
         while self.prefix_cache.len() > self.prefix_cache_cap {
             self.prefix_cache.pop_front();
@@ -449,6 +481,30 @@ impl<'a> Scheduler<'a> {
     ) -> Result<CacheLookup, String> {
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
+        // SurgeCore has one logical full-context page per row. Gate entry
+        // separately on actual GPU backing, before committing that row.
+        let mut bound = None;
+        if let Some(arena) = &mut self.reframe {
+            if tokens.is_empty() || tokens.len() > self.context_limit || max_new == 0 {
+                return Err("invalid prompt length or generation limit".into());
+            }
+            if self.sequences.len() < self.max_sequences {
+                let mut decoder = self.checkpoint.decoder_with_max_model_len(self.max_model_len_override)?;
+                let positions = tokens.len().saturating_add(max_new - 1).min(self.context_limit);
+                if arena.admit(self.checkpoint, &mut decoder, positions)? {
+                    bound = Some(decoder);
+                }
+            }
+            if bound.is_none() {
+                if self.sequences.is_empty() {
+                    return Err("insufficient contiguous ReFrame KV capacity even with available loans".into());
+                }
+                self.deferred.push_back(DeferredSubmit {
+                    id: id.to_owned(), tokens, max_new, checkpoints: Vec::new(), multimodal, wait_lcp: 0,
+                });
+                return Ok(CacheLookup::default());
+            }
+        }
         let mut matched: Option<(PrefixEntry<'a>, bool)> = None;
         let mut best_miss_lcp = 0usize;
         let mut best_miss_len = 0usize;
@@ -626,6 +682,8 @@ impl<'a> Scheduler<'a> {
                 if let Some((entry, _)) = matched {
                     self.prefix_cache.push_back(entry);
                 }
+                drop(bound);
+                self.release_frames()?;
                 return Err(e.to_string());
             }
         };
@@ -640,7 +698,7 @@ impl<'a> Scheduler<'a> {
                 if self.prefix_cache_cap > 0 {
                     self.prefix_misses += 1;
                 }
-                (None, None, Vec::new(), Vec::new())
+                (bound, None, Vec::new(), Vec::new())
             }
         };
         if let Some(session) = &mut dflash {
@@ -756,6 +814,7 @@ impl<'a> Scheduler<'a> {
         }
         let count = self.deferred.len();
         for _ in 0..count {
+            if self.reframe.is_some() && self.sequences.len() >= self.max_sequences { break; }
             let Some(def) = self.deferred.pop_front() else { break };
             let def_keys: Vec<ImageSpanKey> = def.multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
             let cached_now = self.best_cached_match_len(&def.tokens, &def_keys);
@@ -790,6 +849,7 @@ impl<'a> Scheduler<'a> {
         }
         self.ids.remove(id);
         self.pending.push(Event { id: id.to_owned(), token: None, finished: true, error: Some("cancelled".into()) });
+        self.release_frames()?;
         self.drain_ready_deferred();
         Ok(())
     }
@@ -822,6 +882,13 @@ impl<'a> Scheduler<'a> {
         if self.sequences.is_empty() && !self.deferred.is_empty() {
             self.drain_ready_deferred();
         }
+        let active_before = self.sequences.len();
+        // A running row can cause the lazy expert cache to grow. Retry KV
+        // waiters on new physical supply as well as on completion, without
+        // repeatedly scanning cold entries on every decode step.
+        let watch_supply = self.reframe.is_some() && !self.deferred.is_empty()
+            && active_before < self.max_sequences;
+        let supply = if watch_supply { self.checkpoint.elastic_cache()?.allocated_frames() } else { 0 };
         let plan = self.core.schedule().map_err(|e| e.to_string())?;
         if !plan.preempted.is_empty() || !plan.snapshot_restores.is_empty() {
             return Err("unexpected preemption or prefix restore without matching decoder state".into());
@@ -1294,7 +1361,12 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
-        self.drain_ready_deferred();
+        if self.reframe.is_none() || self.sequences.len() < active_before
+            || (watch_supply && self.checkpoint.elastic_cache()?.allocated_frames() > supply)
+        {
+            self.release_frames()?;
+            self.drain_ready_deferred();
+        }
         if plan.is_empty() && !self.sequences.is_empty() {
             return Err("core made no progress with live requests".into());
         }
@@ -1410,6 +1482,20 @@ impl<'a> Scheduler<'a> {
             }
         }
         Ok((decoder, tokens))
+    }
+}
+
+impl Drop for Scheduler<'_> {
+    fn drop(&mut self) {
+        if self.reframe.is_some() {
+            self.sequences.clear();
+            if let Err(error) = self.release_frames() {
+                eprintln!("ReFrame teardown: {error}");
+            }
+            if let Ok(mut cache) = self.checkpoint.elastic_cache() {
+                cache.disable_elastic();
+            }
+        }
     }
 }
 

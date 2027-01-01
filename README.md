@@ -60,6 +60,22 @@ Or connect any client manually to a running server (`--config-only` writes the h
 ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY="" claude --model Qwen4-35B-A3B
 ```
 
+### Elastic expert and KV memory
+
+[ReFrame](https://arxiv.org/abs/2612.41967) is opt-in for resident Qwen4 serving. For example, to allow up to two concurrent slab loans, run
+
+```bash
+./target/release/inferrax serve --model ./local-model --reframe \
+  --max-model-len 16k --expert-cap 4g --reframe-max-loans 2
+```
+
+- `--reframe` (alias `--elastic-memory`) disables automatic drafting and prefix reuse. Explicit drafts, positive lookahead and nonzero prefix-cache settings conflict with private request ownership.
+- SurgeCore reserves one logical page per sequence. The Metal allocator reserves one contiguous, 256-byte-aligned KV block per full-attention layer for the prompt plus up to `max_tokens - 1` additional positions, capped at the context limit. Each block must fit in one 64 or 128 MiB expert slab. Reduce `--max-model-len` if a layer would exceed that size. QSA indexes, Delta state and scratch buffers remain separate.
+- Shared KV slabs are allocated **in addition to** the expert budget. By default they fit one maximum-length sequence. `--reframe-kv-frames N` overrides the count (0–1024). Zero requires every request to borrow. Expert slabs are allocated lazily within the expert cap. At least two slabs of budget are required and one slab of budget always stays available to experts.
+- When shared capacity runs out, admission immediately borrows the shortest feasible prefix of idle slabs ordered by their most recently used expert. `--reframe-max-loans N` limits outstanding loans globally (1–64, default 2). The borrower uses its private blocks first. Requests that cannot fit wait for active requests to release capacity or fail if the arena is idle. On completion, failure or cancellation, the engine reloads displaced weights from the checkpoint unless already resident elsewhere. These reads can add latency.
+
+The HUD and `GET /health` expose live reservations and loans. The `reframe` JSON object reports aligned block reservations in `reserved_kv_bytes` and whole borrowed capacity as `active_loans × frame_bytes`. These measure different things and should not be added together. Plain server logs emit JSON snapshots on loan and return.
+
 ### `.rax` checkpoints, Hugging Face Hub & agent harnesses
 
 - **`.rax` pre-packed format (`pack` / `convert` / `inspect --verify`)**: stores 256-byte-aligned pre-quantized tensors (`mxfp4`, `mxfp8`, `nvfp4`, `int4`, `int8`, `bf16`, `fp16`) alongside embedded `config.json`, `tokenizer.json`, `preprocessor_config.json`, and `hadamard.json` with SHA-256 header/payload/tensor checksums. Vision towers (`visual.*`), routers, norms, and `lm_head` (under 4-bit) automatically stay native precision unless `--quant-lm-head` is passed.

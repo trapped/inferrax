@@ -413,6 +413,7 @@ impl Qwen4 {
                     };
                     let pre_desc = PrefillPreMoeDesc {
                         attn_state: state.memory_ptr_mut(),
+                        kv: state.kv_view(),
                         qk_slot: state.qk_slot_ptr_mut(),
                         shape,
                         attn_weights: w_ptr,

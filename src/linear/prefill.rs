@@ -39,6 +39,7 @@ pub(crate) struct PrefillPleDesc {
 #[repr(C)]
 pub(crate) struct PrefillPreMoeDesc {
     pub attn_state: *mut *mut c_void,
+    pub kv: super::attention::KvView,
     pub qk_slot: *mut u32,
     pub shape: Shape,
     pub attn_weights: *const f32,

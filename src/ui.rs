@@ -1182,6 +1182,7 @@ pub struct DashboardSample {
     pub draft_accepted: usize,
     pub draft_replayed: usize,
     pub expert_resident_bytes: usize,
+    pub reframe: Option<crate::reframe::Stats>,
     pub expert_hits: usize,
     pub expert_misses: usize,
     pub shared_cache_bytes: usize,
@@ -1526,8 +1527,9 @@ impl DashboardState {
 
         // 3) TACTICAL SUBSYSTEM HUD GAUGES (EXPERTS • PREFIX CACHE • SPECULATION • UNIFIED RAM)
         let bar_w = if wide { 14 } else { 10 };
-        let exp_ratio = if meta.expert_budget_bytes > 0 {
-            s.expert_resident_bytes as f64 / meta.expert_budget_bytes as f64
+        let expert_budget = s.reframe.map_or(meta.expert_budget_bytes, |r| r.expert_budget_bytes);
+        let exp_ratio = if expert_budget > 0 {
+            s.expert_resident_bytes as f64 / expert_budget as f64
         } else {
             0.0
         };
@@ -1544,7 +1546,7 @@ impl DashboardState {
             st.white_bold(&format!(
                 "{}/{}",
                 fmt_bytes(s.expert_resident_bytes),
-                fmt_bytes(meta.expert_budget_bytes)
+                fmt_bytes(expert_budget)
             )),
             st.muted(&format!("hit:{exp_hit_pct:.0}%")),
         );
@@ -1611,7 +1613,7 @@ impl DashboardState {
             )),
         );
 
-        let gauge_lines = if wide {
+        let mut gauge_lines = if wide {
             let col_w = (w.saturating_sub(6)) / 2;
             vec![
                 format!("{}  {}", fit_ansi(&g_expert, col_w), fit_ansi(&g_prefix, col_w)),
@@ -1620,6 +1622,11 @@ impl DashboardState {
         } else {
             vec![g_expert, g_prefix, g_spec, g_ram]
         };
+        if let Some(r) = s.reframe {
+            gauge_lines.push(format!("{}  KV {}  loans {}/{}  returned {}  waiting {}",
+                st.cyan_bold("REFRAME"), fmt_bytes(r.reserved_kv_bytes), r.active_loans,
+                r.loan_cap, r.returned_frames, r.waiting_requests));
+        }
         lines_out.extend(render_hud_panel(
             st,
             &st.indigo_bold("SUBSYSTEM TELEMETRY"),
@@ -1950,6 +1957,9 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16; turbo3/polar3/qjl2 <3.2 bpw)"));
+            s.push_str(&flag("--reframe, --elastic-memory", "Resident Qwen4 elastic expert/KV slabs (disables drafting and prefix reuse)"));
+            s.push_str(&flag("--reframe-kv-frames <N>", "Shared KV slabs (default: one maximum-length sequence)"));
+            s.push_str(&flag("--reframe-max-loans <N>", "Global expert slab loan cap (1..64, default: 2)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
@@ -2267,6 +2277,7 @@ mod tests {
             draft_accepted: 320,
             draft_replayed: 0,
             expert_resident_bytes: 12usize << 30,
+            reframe: None,
             expert_hits: 950,
             expert_misses: 50,
             shared_cache_bytes: 2300 << 20,

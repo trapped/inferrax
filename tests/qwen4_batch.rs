@@ -1855,6 +1855,24 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
         );
     }
 
+    // Also cross the sparse boundary using a borrowed slab for layer-major
+    // prefill. The persistent INT8 KV and transient FP16 scratch are distinct.
+    {
+        let mut warm = f.open();
+        warm.set_kv_cache(inferrax::KvCacheMode::Int8);
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(256 << 20).unwrap();
+        let mut sched = Scheduler::with_reframe(&warm, inferrax::scheduler::SchedulerOptions {
+            max_sequences: 1, token_budget: 128, max_model_len: Some(128),
+            prefix_cache_entries: 0, lookahead: 0,
+        }, inferrax::reframe::Config { shared_frames: Some(0), max_loans: 1 }).unwrap();
+        let before = warm.metal_waits();
+        sched.submit("elastic-qsa", prompt.clone(), 8).unwrap();
+        assert_sequence(&drain(&mut sched), "elastic-qsa", &oracle_tokens);
+        assert!(warm.metal_waits() - before <= 45);
+        assert_eq!(sched.reframe_stats().unwrap().returned_frames, 1);
+    }
+
     // 4) Multi-sequence concurrent batched GPU QSA decoding (2 sequences past sparse boundary).
     let mut warm2 = f.open();
     warm2.set_shared_cache_bytes(256 << 20);
@@ -2887,4 +2905,112 @@ fn qwen4_native_mtp_matches_serial_and_speculates() {
     }
     assert!(sched.is_empty());
     assert_eq!(got2, expected2, "Qwen4 native MTP prefix-cached output diverged");
+}
+
+#[test]
+fn reframe_real_expert_slab_runs_kv_and_drains_waiters_on_cancel_and_finish() {
+    let f = Fixture::packed(false, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(128 << 20).unwrap();
+    let mut s = Scheduler::with_reframe(&c, inferrax::scheduler::SchedulerOptions {
+        max_sequences: 3, token_budget: 4, max_model_len: Some(32),
+        prefix_cache_entries: 0, lookahead: 0,
+    }, inferrax::reframe::Config { shared_frames: Some(0), max_loans: 1 }).unwrap();
+    // Warm both routes and compute independent answers on ordinary private Metal KV.
+    let a = reference(&c, &[0, 0, 0], 4);
+    let b = reference(&c, &[1, 1, 1], 4);
+    assert_ne!(a, b);
+    let resident = c.expert_stats().unwrap().resident_bytes;
+    assert!(resident > 0);
+    s.submit("first", vec![0, 0, 0], 4).unwrap();
+    let active = s.reframe_stats().unwrap();
+    assert_eq!((active.active_loans, active.live_blocks, active.shared_blocks_allocated), (1, 2, 0));
+    assert_eq!(active.expert_budget_bytes, 64 << 20);
+    assert_eq!((active.arena_bytes, active.kv_frames, active.expert_frames), (64 << 20, 1, 0));
+    assert_eq!(c.expert_stats().unwrap().resident_bytes, 0);
+    s.submit("next", vec![1, 1, 1], 4).unwrap();
+    assert_eq!(s.reframe_stats().unwrap().waiting_requests, 1);
+    let events = drain(&mut s);
+    assert_sequence(&events, "first", &a);
+    assert_sequence(&events, "next", &b);
+    let done = s.reframe_stats().unwrap();
+    assert_eq!((done.active_loans, done.borrowed_frames, done.returned_frames), (0, 2, 2));
+    assert_eq!((done.live_blocks, done.reserved_kv_bytes, done.waiting_requests), (0, 0, 0));
+    assert_eq!(done.expert_budget_bytes, 128 << 20);
+    assert_eq!((done.arena_bytes, done.kv_frames, done.expert_frames), (128 << 20, 0, 2));
+    assert!(done.restored_planes > 0);
+    assert!(c.expert_stats().unwrap().resident_bytes >= resident);
+    s.submit("cancel", vec![0; 8], 2).unwrap();
+    s.submit("late", vec![1; 3], 4).unwrap();
+    s.tick().unwrap();
+    s.cancel("cancel").unwrap();
+    assert_sequence(&drain(&mut s), "late", &b);
+    assert_eq!(s.reframe_stats().unwrap().returned_frames, 4);
+    assert_eq!(reference(&c, &[0; 3], 4), a);
+}
+
+#[test]
+fn reframe_shared_subranges_preserve_concurrent_causal_histories() {
+    let f = Fixture::new(true);
+    let mut c = f.open();
+    c.set_expert_cache_bytes(128 << 20).unwrap();
+    let mut s = Scheduler::with_reframe(&c, inferrax::scheduler::SchedulerOptions {
+        max_sequences: 2, token_budget: 8, max_model_len: Some(32),
+        prefix_cache_entries: 0, lookahead: 0,
+    }, Default::default()).unwrap();
+    let a = reference(&c, &[0, 0, 0, 1], 4);
+    let b = reference(&c, &[1], 4);
+    assert_ne!(a, b);
+    s.submit("a", vec![0, 0, 0, 1], 4).unwrap();
+    s.submit("b", vec![1], 4).unwrap();
+    assert_eq!(s.reframe_stats().unwrap().reserved_kv_bytes, 4 * 256);
+    let events = drain(&mut s);
+    assert_sequence(&events, "a", &a);
+    assert_sequence(&events, "b", &b);
+    let stats = s.reframe_stats().unwrap();
+    assert_eq!((stats.live_blocks, stats.borrowed_frames, stats.shared_blocks_allocated), (0, 0, 4));
+}
+
+#[test]
+fn reframe_releases_after_model_error_and_scheduler_drop() {
+    let f = Fixture::new(false);
+    let mut c = f.open();
+    c.set_expert_cache_bytes(128 << 20).unwrap();
+    let make = || Scheduler::with_reframe(&c, inferrax::scheduler::SchedulerOptions {
+        max_sequences: 2, token_budget: 8, max_model_len: Some(32),
+        prefix_cache_entries: 0, lookahead: 0,
+    }, inferrax::reframe::Config { shared_frames: Some(0), max_loans: 1 }).unwrap();
+    let mut s = make();
+    s.submit("bad", vec![2], 1).unwrap();
+    let events = drain(&mut s);
+    assert!(events[0].error.is_some());
+    assert_eq!(s.reframe_stats().unwrap().active_loans, 0);
+    s.submit("interrupted", vec![0], 4).unwrap();
+    assert_eq!(s.reframe_stats().unwrap().active_loans, 1);
+    drop(s);
+    let next = make();
+    assert_eq!(next.reframe_stats().unwrap().expert_budget_bytes, 128 << 20);
+}
+
+#[test]
+fn reframe_waiter_can_borrow_newly_available_slab_before_leader_finishes() {
+    let f = Fixture::packed(false, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(192 << 20).unwrap();
+    let mut s = Scheduler::with_reframe(&c, inferrax::scheduler::SchedulerOptions {
+        max_sequences: 2, token_budget: 8, max_model_len: Some(32),
+        prefix_cache_entries: 0, lookahead: 0,
+    }, inferrax::reframe::Config { shared_frames: Some(0), max_loans: 2 }).unwrap();
+    s.submit("a", vec![0], 4).unwrap();
+    s.submit("b", vec![1], 4).unwrap();
+    assert_eq!(s.reframe_stats().unwrap().waiting_requests, 1);
+    let mut events = s.tick().unwrap();
+    let r = s.reframe_stats().unwrap();
+    assert_eq!((r.active_loans, r.waiting_requests, r.live_blocks), (2, 0, 4));
+    events.extend(drain(&mut s));
+    assert_eq!(s.reframe_stats().unwrap().returned_frames, 2);
+    assert_sequence(&events, "a", &reference(&c, &[0], 4));
+    assert_sequence(&events, "b", &reference(&c, &[1], 4));
 }

@@ -143,6 +143,7 @@ pub(crate) struct State {
     weights_buf: Option<Rc<super::Packed>>,
     pool: *mut c_void,
     memory: *mut c_void,
+    kv: Option<crate::reframe::Block>,
     backup: *mut c_void,
     qsa_raw_k: *mut c_void,
     qsa_block_k: *mut c_void,
@@ -486,8 +487,21 @@ struct RouteWork {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KvView {
+    pub buffer: *mut c_void,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+unsafe extern "C" {
+    fn emlx_kv_token_bytes(shape: Shape) -> usize;
+}
+
+#[repr(C)]
 struct AttentionLayer {
     states: [*mut *mut c_void; 64],
+    kv: [KvView; 64],
     sources: [*mut c_void; 64],
     logs: [DeltaLog; 64],
     qk_slots: [u32; 64],
@@ -671,7 +685,7 @@ impl State {
         }
         Ok(Self {
             shape, qsa, weights: Rc::new(weights), weights_buf: None, pool: ptr::null_mut(),
-            memory: ptr::null_mut(), backup: ptr::null_mut(),
+            memory: ptr::null_mut(), kv: None, backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
             qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
         })
@@ -684,7 +698,7 @@ impl State {
     pub(crate) fn from_validated(shape: Shape, qsa: QsaShape, weights: Rc<Vec<f32>>, weights_buf: Option<Rc<super::Packed>>) -> Self {
         Self {
             shape, qsa, weights, weights_buf, pool: ptr::null_mut(),
-            memory: ptr::null_mut(), backup: ptr::null_mut(),
+            memory: ptr::null_mut(), kv: None, backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
             qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
         }
@@ -698,6 +712,20 @@ impl State {
         if self.shape.conv == 0 {
             self.shape.rope_delta = delta;
         }
+    }
+
+    pub(crate) fn kv_stride(&self) -> usize {
+        // SAFETY: the same validated repr(C) shape is passed to the kernels.
+        unsafe { emlx_kv_token_bytes(self.shape) }
+    }
+
+    pub(crate) fn bind_kv(&mut self, block: crate::reframe::Block) {
+        assert!(self.memory.is_null() && self.kv.is_none() && self.shape.conv == 0);
+        self.kv = Some(block);
+    }
+
+    pub(crate) fn kv_view(&self) -> KvView {
+        self.kv.as_ref().map_or_else(KvView::default, |b| b.view())
     }
 
     pub(crate) fn shape_val(&self) -> Shape { self.shape }
@@ -891,8 +919,10 @@ impl State {
         states[0] = &mut self.memory;
         qsa_raw_states[0] = &mut self.qsa_raw_k;
         qsa_block_states[0] = &mut self.qsa_block_k;
+        let mut kv = [KvView::default(); 64];
+        kv[0] = self.kv_view();
         AttentionLayer {
-            states, sources, logs, qk_slots, seq_pos, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
+            states, kv, sources, logs, qk_slots, seq_pos, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
             weights: self.weights.as_ptr(),
             weights_buf: self.weights_buf.as_ref().map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
             weight_count: self.weights.len(),
@@ -1142,6 +1172,7 @@ impl State {
             for (i, state) in peers.enumerate() {
                 state.bind_pool(gpu);
                 item.logs[i + 1] = state.log();
+                item.kv[i + 1] = state.kv_view();
                 item.states[i + 1] = &mut state.memory;
                 item.seq_pos[i + 1] = positions[i + 1] as u32;
                 item.qsa_raw_states[i + 1] = &mut state.qsa_raw_k;
