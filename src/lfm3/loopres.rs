@@ -35,10 +35,16 @@ impl LoopRes {
         let count = 3 * width + 1;
         let d = cfg.hidden_size;
         let rows = 3 * count + width + 1;
-        if c.shape("loopres.weight")? != [rows, d] {
-            return Err(format!("loopres.weight: expected [{rows}, {d}]"));
+        // Temper exports the recurrent weights under the model namespace.
+        let name = if c.has("model.loopres.weight") {
+            "model.loopres.weight"
+        } else {
+            "loopres.weight"
+        };
+        if c.shape(name)? != [rows, d] {
+            return Err(format!("{name}: expected [{rows}, {d}]"));
         }
-        let phi = c.values("loopres.weight")?;
+        let phi = c.values(name)?;
         let row = |i: usize| &phi[i * d..(i + 1) * d];
         let gpu = c.gpu()?;
         let mut reads = Vec::with_capacity(count);

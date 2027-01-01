@@ -198,6 +198,11 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new(format: &str, loops: bool) -> Self {
+        Self::with_loopres_key(format, loops.then_some("loopres.weight"))
+    }
+
+    fn with_loopres_key(format: &str, loopres: Option<&str>) -> Self {
+        let loops = loopres.is_some();
         let root = std::env::temp_dir().join(format!(
             "inferrax-lfm3-{}-{format}-{loops}-{:?}",
             std::process::id(),
@@ -234,7 +239,11 @@ impl Fixture {
         };
         let mut put = |base: &str, shape: &[usize]| {
             let len = shape.iter().product::<usize>();
-            let name = format!("{base}.weight");
+            let name = if base == "loopres" {
+                loopres.unwrap().to_owned()
+            } else {
+                format!("{base}.weight")
+            };
             let mut values = Vec::new();
             if bits > 0 && shape.len() == 2 && base != "loopres" {
                 let cols = shape[1];
@@ -605,6 +614,30 @@ fn three_pass_loopres_matches_scalar_reads_and_decode() {
     let mut dec = ck.decoder().unwrap();
     dec.advance(&IDS[..IDS.len() - 1]).unwrap();
     close(&dec.step(*IDS.last().unwrap()).unwrap(), &want, 0.003);
+}
+
+#[test]
+fn temper_model_loopres_survives_quantized_pack() {
+    let f = Fixture::with_loopres_key("bf16", Some("model.loopres.weight"));
+    let ck = f.open();
+    let want = f.reference();
+    close(&ck.decoder().unwrap().prefill(IDS).unwrap(), &want, 0.003);
+
+    let path = f.root.join("loop.rax");
+    let opts = crate::rax::PackOptions {
+        quant: Some(crate::quant::QuantFormat::Int8Affine),
+        min_cols: D,
+        min_rows: 1,
+        ..Default::default()
+    };
+    let report = crate::rax::pack_checkpoint(&f.root, &path, &opts, None).unwrap();
+    assert!(report.prepacked_tensors > 0);
+    // SAFETY: immutable pack output inside the fixture.
+    let packed = unsafe { Checkpoint::open(&path) }.unwrap();
+    assert_eq!(
+        packed.values("model.loopres.weight").unwrap(),
+        ck.values("model.loopres.weight").unwrap()
+    );
 }
 
 #[test]

@@ -2022,7 +2022,7 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
     let Ok(m) = ckpt.inspect_matrix(base) else {
         return false;
     };
-    let is_tiny_or_special = base == "loopres"
+    let is_tiny_or_special = matches!(base, "loopres" | "model.loopres")
         || base.starts_with("mtp.")
         || base.contains(".mtp.")
         || base.ends_with(".eagle_linear")
