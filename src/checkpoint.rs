@@ -197,6 +197,7 @@ pub struct Checkpoint {
     is_standalone_file: bool,
     rax_default_quant: Option<String>,
     rax_assets: HashMap<String, Vec<u8>>,
+    pub(crate) eagle: Option<crate::lfm3::Eagle>,
     neutrino2_file: Option<std::sync::Arc<crate::neutrino2::Neutrino2File>>,
 }
 
@@ -207,6 +208,28 @@ fn json(path: &Path) -> Result<Value, String> {
     }
     serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn text_config(config: &Value) -> &Value {
+    config.get("text_config").filter(|v| v.is_object()).unwrap_or(config)
+}
+
+fn initial_shared_budget(config: &Value) -> usize {
+    if text_config(config)["model_type"] == "lfm3" { crate::lfm3::SHARED_BYTES } else { 0 }
+}
+
+fn eos_ids(config: &Value, gen_cfg: &Value) -> Result<Vec<u32>, String> {
+    if text_config(config)["model_type"] == "lfm3" {
+        return Ok(vec![crate::lfm3::IM_END]);
+    }
+    let eos = [gen_cfg, config, &config["text_config"]].into_iter()
+        .find_map(|v| v.get("eos_token_id").filter(|item| !item.is_null()));
+    match eos {
+        Some(Value::Array(ids)) => ids.as_slice(),
+        Some(id) => std::slice::from_ref(id),
+        None => &[],
+    }.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid eos_token_id"))
+        .collect::<Result<Vec<_>, _>>().map_err(String::from)
 }
 
 fn floats(dtype: Dtype, bytes: &[u8]) -> Result<Vec<f32>, String> {
@@ -308,7 +331,7 @@ impl Checkpoint {
                 wsp_adapter: None, loop_cfg: LoopConfig::default(),
                 draft_min_prob: 0.0, moe_top_p: 1.0,
                 is_rax: false, is_standalone_file: dir.is_file(), rax_default_quant: None, rax_assets: HashMap::new(),
-                neutrino2_file: Some(nf),
+                eagle: None, neutrino2_file: Some(nf),
             });
         }
         let config = json(&dir.join("config.json"))?;
@@ -384,14 +407,8 @@ impl Checkpoint {
         let gen_cfg = if generation.try_exists().map_err(|e| e.to_string())? {
             json(&generation)?
         } else { Value::Null };
-        let eos = [&gen_cfg, &config, &config["text_config"]].into_iter()
-            .find_map(|v| v.get("eos_token_id").filter(|item| !item.is_null()));
-        let eos = match eos {
-            Some(Value::Array(ids)) => ids.as_slice(),
-            Some(id) => std::slice::from_ref(id),
-            None => &[],
-        }.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid eos_token_id"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let eos = eos_ids(&config, &gen_cfg)?;
+        let shared_budget = initial_shared_budget(&config);
         let auto_mtp = config
             .get("mtp_config")
             .is_some_and(Value::is_object)
@@ -404,13 +421,13 @@ impl Checkpoint {
             dspark_model: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
-            shared_budget: 0, shared_used: Cell::new(0),
+            shared_budget, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
             wsp_adapter: None, loop_cfg: LoopConfig::default(),
             draft_min_prob: 0.0, moe_top_p: 1.0,
             is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new(),
-            neutrino2_file: None })
+            eagle: None, neutrino2_file: None })
     }
 
     unsafe fn open_rax(path: &Path) -> Result<Self, String> {
@@ -420,21 +437,8 @@ impl Checkpoint {
         let config = parts.config;
         let gen_cfg = parts.generation_config;
         let dir = parts.dir;
-        let eos = [&gen_cfg, &config, &config["text_config"]]
-            .into_iter()
-            .find_map(|v| v.get("eos_token_id").filter(|item| !item.is_null()));
-        let eos = match eos {
-            Some(Value::Array(ids)) => ids.as_slice(),
-            Some(id) => std::slice::from_ref(id),
-            None => &[],
-        }
-        .iter()
-        .map(|v| {
-            v.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or("invalid eos_token_id")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        let eos = eos_ids(&config, &gen_cfg)?;
+        let shared_budget = initial_shared_budget(&config);
         let mut entries = Vec::with_capacity(parts.entries.len());
         let mut entry_index = HashMap::with_capacity(parts.entries.len());
         let mut entry_names = Vec::with_capacity(parts.entries.len());
@@ -494,7 +498,7 @@ impl Checkpoint {
             experts: None,
             prism,
             gpu: OnceCell::new(),
-            shared_budget: 0,
+            shared_budget,
             shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             shared_generation: 0,
@@ -510,7 +514,7 @@ impl Checkpoint {
             is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
             rax_assets: parts.assets,
-            neutrino2_file: None,
+            eagle: None, neutrino2_file: None,
         })
     }
 
@@ -805,7 +809,11 @@ impl Checkpoint {
     }
 
     pub fn text(&self) -> &Value {
-        self.config.get("text_config").filter(|v| v.is_object()).unwrap_or(&self.config)
+        text_config(&self.config)
+    }
+
+    pub(crate) fn is_lfm3_head(&self, base: &str) -> bool {
+        base == crate::lfm3::HEAD && self.text()["model_type"] == "lfm3"
     }
 
     pub fn summary(&self) -> String {
@@ -1442,7 +1450,7 @@ impl Checkpoint {
         // 0) Pre-packed `.rax` QuantMatrix payload: direct zero-requant Metal buffer upload.
         if let Some(rq) = entry.rax_quant {
             if entry.packed.get().is_none() {
-                let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+                let is_lm_head = base.ends_with(".lm_head") || base == "lm_head" || self.is_lfm3_head(base);
                 let override_allowed = self.target_quant.filter(|&tq| {
                     let is_4bit = matches!(
                         tq,
@@ -1550,7 +1558,7 @@ impl Checkpoint {
                 || base.contains(".block_inject_weight");
             // Qwen4's singular `.shared_expert.` runs through resident_moe's affine indirect table.
             let is_qwen4_resident_shared = base.contains(".shared_expert.");
-            let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+            let is_lm_head = base.ends_with(".lm_head") || base == "lm_head" || self.is_lfm3_head(base);
             let eligible = eff_fmt.is_some_and(|fmt| {
                 let is_4bit = matches!(
                     fmt,
@@ -2497,9 +2505,9 @@ impl Checkpoint {
     }
 
     /// Recommended default MTP draft depth (`4` for Inkling-2 MoE DSpark,
-    /// `3` for Neutrino-2 FEAG3M01 / Mistral5 / Qwen4; override with `--lookahead`).
+    /// `3` for Temper Eagle / Neutrino-2 FEAG3M01 / Mistral5 / Qwen4; override with `--lookahead`).
     pub fn default_mtp_lookahead(&self) -> usize {
-        if self.has_neutrino2_mtp() || self.has_mistral5_mtp() || self.has_qwen4_mtp() {
+        if self.eagle.is_some() || self.has_neutrino2_mtp() || self.has_mistral5_mtp() || self.has_qwen4_mtp() {
             3
         } else if self.has_inkling2_mtp() {
             let bs = self
@@ -2529,17 +2537,20 @@ impl Checkpoint {
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
-        self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp() || self.has_neutrino2_mtp()
+        self.eagle.is_some() || self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp() || self.has_neutrino2_mtp()
     }
 
     /// Total effective layer visits (equals `num_hidden_layers` for non-looped models,
-    /// or `num_hidden_layers + (num_loops - 1) * (loop_end - loop_start)` for `inkling2_loop`).
+    /// including each visit to a shared core for Inkling-2 and LFM3 LoopRes).
     pub fn num_layer_visits(&self) -> usize {
         let text = self.text();
         let n_layers = text
             .get("num_hidden_layers")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+        if text["model_type"] == "lfm3" && self.config["temper_loop_passes"] == 3 {
+            return n_layers.saturating_add((n_layers - 2 * (n_layers / 4)).saturating_mul(2));
+        }
         let is_ink_loop = self
             .config
             .get("model_type")

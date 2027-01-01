@@ -430,7 +430,11 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         let _ = model.prewarm_experts();
     }
     if let Some(dpath) = resolved_draft.as_deref() {
-        if model.is_neutrino2() || (model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath)) {
+        if model.text()["model_type"] == "lfm3" {
+            // SAFETY: draft and target checkpoints remain immutable during generation.
+            model.attach_temper_eagle(unsafe { Checkpoint::open(dpath) }?)?;
+            resolved_draft = None;
+        } else if model.is_neutrino2() || (model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath)) {
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
             model.set_mtp_path(dpath, fmt)?;
             resolved_draft = None;
@@ -1273,7 +1277,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             rec_shared
         };
         model.set_shared_cache_bytes(effective_shared);
-        model.set_expert_cache_bytes(expert_bytes)?;
+        if model_type != "lfm3" { model.set_expert_cache_bytes(expert_bytes)?; }
         model.set_kv_cache(kv_cache);
         if model_type == "mistral_large5" {
             model.preflight_expert_slab()?;
@@ -1281,7 +1285,11 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         let _ = model.prewarm_experts();
         let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
         let (draft, eff_draft_fmt) = if let Some(dpath) = &draft_dir {
-            if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
+            if model_type == "lfm3" {
+                // SAFETY: immutable draft checkpoint for the duration of chat.
+                model.attach_temper_eagle(unsafe { Checkpoint::open(dpath) }?)?;
+                (None, draft_format)
+            } else if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
                 let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
                 model.set_mtp_path(dpath, fmt)?;
                 (None, fmt)
@@ -1492,7 +1500,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                             "off" | "none" => Some("off"),
                             "low" | "minimal" => Some("low"),
                             "medium" => Some("medium"),
-                            "high" => Some("high"),
+                            "high" | "on" => Some("high"),
                             "xhigh" | "max" => Some("xhigh"),
                             _ => None,
                         };
@@ -1500,7 +1508,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                             thinking = canonical.to_owned();
                             eprintln!("  {} Reasoning effort → {}", st.green("✓"), st.amber_bold(&thinking));
                         } else {
-                            eprintln!("  {} Expected one of: off, low, medium, high, xhigh", st.amber("!"));
+                            eprintln!("  {} Expected off, on, low, medium, high, or xhigh", st.amber("!"));
                         }
                     } else {
                         eprintln!("  Current reasoning effort: {}", st.amber_bold(&thinking));

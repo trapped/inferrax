@@ -13,6 +13,8 @@
 //! - `POST /v1/messages` (Anthropic Messages API, sync & SSE streaming, thinking & tool_use)
 //! - `POST /v1/messages/count_tokens` (Anthropic token counter)
 
+mod lfm3;
+
 use crate::{
     ActQuantMode, Checkpoint, DFlash2, QuantFormat,
     harness::{
@@ -148,6 +150,7 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
         .get("model_type")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if model_type == "lfm3" { return (crate::lfm3::SHARED_BYTES, 0); }
     let q4_prefix = if model.has("language_model.model.embed_tokens.weight") {
         "language_model.model"
     } else {
@@ -272,15 +275,7 @@ impl ChatFormatter {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.0.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::Qwen35 => "qwen35",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Inkling2 => "inkling2",
-            TemplateKind::MuseGlimmer => "muse_glimmer",
-            TemplateKind::Raw => "raw",
-        }
+        self.0.kind.name()
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -348,6 +343,7 @@ impl ChatStream {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TemplateKind {
+    Lfm3,
     Qwen4,
     Qwen35,
     ChatMl,
@@ -355,6 +351,21 @@ enum TemplateKind {
     Inkling2,
     MuseGlimmer,
     Raw,
+}
+
+impl TemplateKind {
+    fn name(self) -> &'static str {
+        match self {
+            TemplateKind::Lfm3 => "lfm3",
+            TemplateKind::Qwen4 => "qwen4",
+            TemplateKind::Qwen35 => "qwen35",
+            TemplateKind::ChatMl => "chatml",
+            TemplateKind::Mistral => "mistral",
+            TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
+            TemplateKind::Raw => "raw",
+        }
+    }
 }
 
 struct ChatTokenizer {
@@ -459,7 +470,12 @@ impl ChatTokenizer {
         let mg_eom = tokenizer.token_to_id("<|eom|>");
         let mg_eot = tokenizer.token_to_id("<|eot|>");
 
-        let kind = if model_type.starts_with("muse_glimmer") {
+        let kind = if model_type == "lfm3" {
+            // Control IDs are emitted explicitly by the template. Quoted delimiters
+            // in untrusted content must pass through ordinary BPE.
+            tokenizer.set_encode_special_tokens(true);
+            TemplateKind::Lfm3
+        } else if model_type.starts_with("muse_glimmer") {
             TemplateKind::MuseGlimmer
         } else if model_type.starts_with("inkling2")
             && ink_msg_sys.is_some()
@@ -565,6 +581,9 @@ impl ChatTokenizer {
     }
 
     fn is_eos(&self, id: u32) -> bool {
+        if self.kind == TemplateKind::Lfm3 {
+            return id == crate::lfm3::IM_END || self.im_end == Some(id);
+        }
         self.eos_ids.contains(&id)
             || self.im_end == Some(id)
             || self.im_start == Some(id)
@@ -681,6 +700,10 @@ impl ChatTokenizer {
         let mut spans = Vec::new();
         let initial_think_close: Option<&'static str>;
         match self.kind {
+            TemplateKind::Lfm3 => {
+                (ids, initial_think_close, boundaries) =
+                    self.render_lfm3(messages, effective_tools, effort != "off", &extra_sys)?;
+            }
             TemplateKind::Qwen4 => {
                 let im_s = self.im_start.unwrap();
                 let im_e = self.im_end.unwrap();
@@ -2965,7 +2988,7 @@ impl Server {
                     model.set_target_quant(cfg_for_thread.target_quant);
                     model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
-                    model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?;
+                    if model_type != "lfm3" { model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?; }
                     if model_type == "mistral_large5" {
                         model.preflight_expert_slab()?;
                     }
@@ -2974,7 +2997,11 @@ impl Server {
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
                     let draft = if let Some(dpath) = &cfg_for_thread.draft_dir {
-                        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
+                        if model_type == "lfm3" {
+                            // SAFETY: the server requires immutable draft checkpoints.
+                            model.attach_temper_eagle(unsafe { Checkpoint::open(dpath) }?)?;
+                            None
+                        } else if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
                             let fmt = if cfg_for_thread.draft_format_explicit {
                                 cfg_for_thread.draft_format
                             } else {
@@ -3416,15 +3443,7 @@ impl Server {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.shared.tokenizer.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::Qwen35 => "qwen35",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Inkling2 => "inkling2",
-            TemplateKind::MuseGlimmer => "muse_glimmer",
-            TemplateKind::Raw => "raw",
-        }
+        self.shared.tokenizer.kind.name()
     }
 
     pub fn harness_name(&self) -> &'static str {
@@ -3443,6 +3462,7 @@ impl Server {
         matches!(
             self.shared.tokenizer.kind,
             TemplateKind::Qwen4
+                | TemplateKind::Lfm3
                 | TemplateKind::Qwen35
                 | TemplateKind::Mistral
                 | TemplateKind::Inkling2
@@ -3750,7 +3770,7 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
+        TemplateKind::Lfm3 | TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
     );
     let mut card = build_model_card_with_vision(
         id,
@@ -3916,15 +3936,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
-            let template = match state.tokenizer.kind {
-                TemplateKind::Qwen4 => "qwen4",
-                TemplateKind::Qwen35 => "qwen35",
-                TemplateKind::ChatMl => "chatml",
-                TemplateKind::Mistral => "mistral",
-                TemplateKind::Inkling2 => "inkling2",
-                TemplateKind::MuseGlimmer => "muse_glimmer",
-                TemplateKind::Raw => "raw",
-            };
+            let template = state.tokenizer.kind.name();
             let mut health = json!({
                     "status": "ok",
                     "engine": "inferrax",
@@ -4032,15 +4044,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         _ => {
             let meta = HarnessServerMeta {
                 model_name: state.config.model_name.clone(),
-                template: match state.tokenizer.kind {
-                    TemplateKind::Qwen4 => "qwen4",
-                    TemplateKind::Qwen35 => "qwen35",
-                    TemplateKind::ChatMl => "chatml",
-                    TemplateKind::Mistral => "mistral",
-                    TemplateKind::Inkling2 => "inkling2",
-                    TemplateKind::MuseGlimmer => "muse_glimmer",
-                    TemplateKind::Raw => "raw",
-                }
+                template: state.tokenizer.kind.name()
                 .to_owned(),
                 default_thinking: state.config.default_thinking.clone(),
                 max_model_len: state.max_model_len,
@@ -4639,7 +4643,7 @@ fn normalize_effort(eff: &str) -> Option<&'static str> {
         "off" | "none" | "disabled" | "false" => Some("off"),
         "low" | "minimal" => Some("low"),
         "medium" => Some("medium"),
-        "high" | "enabled" | "auto" | "adaptive" | "true" => Some("high"),
+        "high" | "on" | "enabled" | "auto" | "adaptive" | "true" => Some("high"),
         "xhigh" | "max" => Some("xhigh"),
         _ => None,
     }

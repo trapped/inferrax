@@ -9,6 +9,7 @@ mod experts;
 pub mod harness;
 pub mod hf;
 mod inkling2;
+mod lfm3;
 mod linear;
 mod prism;
 pub mod quant;

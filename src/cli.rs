@@ -158,10 +158,10 @@ fn parse_thinking_effort(flag: &str, val: &str) -> Result<String, String> {
         "off" | "none" => Ok("off".to_owned()),
         "low" | "minimal" => Ok("low".to_owned()),
         "medium" => Ok("medium".to_owned()),
-        "high" => Ok("high".to_owned()),
+        "high" | "on" => Ok("high".to_owned()),
         "xhigh" | "max" => Ok("xhigh".to_owned()),
         _ => Err(format!(
-            "invalid {flag} value: '{val}' (expected off, low, medium, high, xhigh)"
+            "invalid {flag} value: '{val}' (expected off, on, low, medium, high, xhigh)"
         )),
     }
 }

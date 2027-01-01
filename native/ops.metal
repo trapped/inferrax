@@ -3390,13 +3390,75 @@ kernel void ops_message_gate_apply(device const float *x [[buffer(0)]],
     out[gid] = (1.0f - f) * x[gid] + g * msg[gid];
 }
 
-// Elementwise sigmoid gate multiply: out[i] = x[i] * sigmoid(gate[i]).
+// Temper LoopRes reads up to five partial sums. The first five parameters
+// are query-key dot products, followed by the scaled content vector.
+kernel void ops_loop_read(device const float *a [[buffer(0)]],
+                          device const float *b [[buffer(1)]],
+                          device const float *c [[buffer(2)]],
+                          device const float *d [[buffer(3)]],
+                          device const float *e [[buffer(4)]],
+                          device const float *params [[buffer(5)]],
+                          device float *out [[buffer(6)]],
+                          constant uint &count [[buffer(7)]],
+                          constant uint &dim [[buffer(8)]],
+                          uint t [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    device const float *src[5] = {a, b, c, d, e};
+    float scores[5];
+    float peak = -INFINITY;
+    for (uint i = 0; i < count; ++i) {
+        float sq = 0, content = 0;
+        for (uint j = lane; j < dim; j += 32) {
+            float x = src[i][t * dim + j];
+            sq += x * x;
+            content += x * params[5 + j];
+        }
+        scores[i] = params[i] + simd_sum(content) * rsqrt(simd_sum(sq) / float(dim) + 1e-6f);
+        peak = max(peak, scores[i]);
+    }
+    float total = 0;
+    for (uint i = 0; i < count; ++i) {
+        scores[i] = exp(scores[i] - peak);
+        total += scores[i];
+    }
+    for (uint j = lane; j < dim; j += 32) {
+        float y = 0;
+        for (uint i = 0; i < count; ++i) y += scores[i] * src[i][t * dim + j];
+        out[t * dim + j] = y / total;
+    }
+}
+
+// Each thread owns one channel and carries six B*x samples across chunks.
+// The depthwise kernel is stored oldest tap first in both HF and MLX.
+kernel void ops_lfm3_conv(device const float *raw [[buffer(0)]],
+                          device const float *weights [[buffer(1)]],
+                          device float *history [[buffer(2)]],
+                          device float *out [[buffer(3)]],
+                          constant uint &count [[buffer(4)]],
+                          constant uint &dim [[buffer(5)]],
+                          uint j [[thread_position_in_grid]]) {
+    float h[6];
+    for (uint i = 0; i < 6; ++i) h[i] = history[i * dim + j];
+    for (uint t = 0; t < count; ++t) {
+        uint at = t * 3 * dim + j;
+        float bx = raw[at] * raw[at + 2 * dim];
+        float y = weights[7 * j + 6] * bx;
+        for (uint i = 0; i < 6; ++i) y += weights[7 * j + i] * h[i];
+        out[t * dim + j] = raw[at + dim] * y;
+        for (uint i = 0; i < 5; ++i) h[i] = h[i + 1];
+        h[5] = bx;
+    }
+    for (uint i = 0; i < 6; ++i) history[i * dim + j] = h[i];
+}
+
+// Broadcast each gate over a group of contiguous channels.
 kernel void ops_sigmoid_gate_mul(device float *x [[buffer(0)]],
                                  device const float *gate [[buffer(1)]],
                                  constant uint &total [[buffer(2)]],
+                                 constant uint &group [[buffer(3)]],
                                  uint gid [[thread_position_in_grid]]) {
     if (gid >= total) return;
-    float g = gate[gid];
+    float g = gate[gid / group];
     x[gid] = x[gid] / (1.0f + exp(-g));
 }
 
@@ -13634,7 +13696,7 @@ struct OpsQkRopeParams {
     uint has_norm;
     float eps;
     float rope_theta;
-    uint pad0;
+    uint has_table;
 };
 
 // In-place per-head RMSNorm (has_norm: 0=none, 1=weighted gamma[head_dim], 2=weightless)
@@ -13644,6 +13706,7 @@ kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
                              device const float *gamma [[buffer(1)]],
                              constant OpsQkRopeParams &p [[buffer(2)]],
                              constant OpsTreeMeta &tree [[buffer(3)]],
+                             device const float2 *table [[buffer(4)]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]]) {
     uint h = tgid.x;
@@ -13675,10 +13738,17 @@ kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
         if (d < half_hd) {
             float a = lo[e] * inv * ((p.has_norm == 1u) ? gamma[d] : 1.0f);
             float b = hi[e] * inv * ((p.has_norm == 1u) ? gamma[half_hd + d] : 1.0f);
-            if (do_rope) {
-                float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
-                float s = sin(ang);
-                float c = cos(ang);
+            if (do_rope || p.has_table) {
+                float s, c;
+                if (p.has_table) {
+                    float2 sc = table[t * half_hd + d];
+                    s = sc.x;
+                    c = sc.y;
+                } else {
+                    float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
+                    s = sin(ang);
+                    c = cos(ang);
+                }
                 buf[base + d]           = a * c - b * s;
                 buf[base + half_hd + d] = b * c + a * s;
             } else {

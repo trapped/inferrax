@@ -7,8 +7,9 @@
 //! all 6 KV cache formats (`fp16 | int8 | int4 | turbo3 | polar3 | qjl2`), linear & tree speculative
 //! verification with DFlash2 hidden-state capture, and prefix-cache snapshots / live cloning.
 
-use crate::checkpoint::{Checkpoint, KvCacheMode};
+use crate::checkpoint::Checkpoint;
 use crate::linear::{Linear, NativeProjection};
+use crate::ops::kv::{LayerCache, kv_mode_id};
 use crate::ops::{
     OpsAttnParams, OpsBatchAttnParams, OpsBatchKvDesc, OpsBatchRowMeta, OpsBuf, OpsBuffer, OpsTape,
     OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
@@ -127,16 +128,6 @@ impl MuseGlimmerConfig {
     }
 }
 
-fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize, usize, usize) {
-    match kv_mode {
-        5 => (nk * (hd / 32) * 12, nk * (hd / 32) * 8, nk * 4, nk * 2),
-        3 | 4 => (nk * (hd / 32) * 12, nk * (hd / 32) * 12, nk * 2, nk * 2),
-        2 => (nk * (hd / 2), nk * (hd / 2), nk * (hd / 32) * 4, nk * (hd / 32) * 4),
-        1 => (nk * hd, nk * hd, nk * 2, nk * 2),
-        _ => (nk * hd * 2, nk * hd * 2, 0, 0),
-    }
-}
-
 struct LayerWeights {
     sliding: usize,
     rope_theta: f32,
@@ -152,91 +143,6 @@ struct LayerWeights {
     mlp_gate: NativeProjection,
     mlp_up: NativeProjection,
     mlp_down: NativeProjection,
-}
-
-struct LayerCache {
-    is_sliding: bool,
-    nk: usize,
-    hd: usize,
-    kv_mode: u32,
-    kv_cap: usize,
-    k_cache: OpsBuffer,
-    v_cache: OpsBuffer,
-    k_scales: Option<OpsBuffer>,
-    v_scales: Option<OpsBuffer>,
-}
-
-impl LayerCache {
-    fn new(gpu: &Linear, nk: usize, hd: usize, sliding: usize, kv_mode: u32) -> Result<Self, String> {
-        if kv_mode >= 2 && !hd.is_multiple_of(32) {
-            return Err(format!("muse_glimmer: quantized KV mode {kv_mode} requires head_dim % 32 == 0, got {hd}"));
-        }
-        let is_sliding = sliding > 0;
-        let kv_cap = if is_sliding {
-            (sliding + PREFILL_CHUNK).next_power_of_two()
-        } else {
-            256
-        };
-        let (k_slot_kv, v_slot_kv, k_slot_sc, v_slot_sc) = kv_slot_bytes(nk, hd, kv_mode);
-        let k_cache = OpsBuffer::new(gpu, kv_cap * k_slot_kv, false)?;
-        let v_cache = OpsBuffer::new(gpu, kv_cap * v_slot_kv, false)?;
-        let (k_scales, v_scales) = if k_slot_sc > 0 {
-            (
-                Some(OpsBuffer::new(gpu, kv_cap * k_slot_sc, false)?),
-                Some(OpsBuffer::new(gpu, kv_cap * v_slot_sc, false)?),
-            )
-        } else {
-            (None, None)
-        };
-        Ok(Self { is_sliding, nk, hd, kv_mode, kv_cap, k_cache, v_cache, k_scales, v_scales })
-    }
-
-    fn ensure_cap(&mut self, gpu: &Linear, need_pos: usize, used_pos: usize) -> Result<(), String> {
-        if self.is_sliding || need_pos <= self.kv_cap {
-            return Ok(());
-        }
-        let mut new_cap = self.kv_cap.max(256);
-        while new_cap < need_pos {
-            new_cap *= 2;
-        }
-        let (k_slot_kv, v_slot_kv, k_slot_sc, v_slot_sc) = kv_slot_bytes(self.nk, self.hd, self.kv_mode);
-        let new_k = OpsBuffer::new(gpu, new_cap * k_slot_kv, false)?;
-        let new_v = OpsBuffer::new(gpu, new_cap * v_slot_kv, false)?;
-        let mut tape = OpsTape::default();
-        if used_pos > 0 {
-            tape.copy_buf(self.k_cache.as_buf(), new_k.as_buf(), used_pos * k_slot_kv);
-            tape.copy_buf(self.v_cache.as_buf(), new_v.as_buf(), used_pos * v_slot_kv);
-        }
-        let (new_ks, new_vs) = if k_slot_sc > 0 {
-            let ks = OpsBuffer::new(gpu, new_cap * k_slot_sc, false)?;
-            let vs = OpsBuffer::new(gpu, new_cap * v_slot_sc, false)?;
-            if used_pos > 0 {
-                tape.copy_buf(self.k_scales.as_ref().unwrap().as_buf(), ks.as_buf(), used_pos * k_slot_sc);
-                tape.copy_buf(self.v_scales.as_ref().unwrap().as_buf(), vs.as_buf(), used_pos * v_slot_sc);
-            }
-            (Some(ks), Some(vs))
-        } else {
-            (None, None)
-        };
-        if !tape.is_empty() {
-            tape.execute(gpu, &[])?;
-        }
-        self.k_cache = new_k;
-        self.v_cache = new_v;
-        self.k_scales = new_ks;
-        self.v_scales = new_vs;
-        self.kv_cap = new_cap;
-        Ok(())
-    }
-
-    fn raw_ptrs(&self, out: &mut Vec<*mut std::ffi::c_void>) {
-        out.push(self.k_cache.raw());
-        out.push(self.v_cache.raw());
-        if let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales) {
-            out.push(ks.raw());
-            out.push(vs.raw());
-        }
-    }
 }
 
 struct Scratch {
@@ -382,17 +288,6 @@ fn resolve_prefixes(c: &Checkpoint) -> (String, String) {
     (model_prefix.to_owned(), head.to_owned())
 }
 
-fn kv_mode_id(mode: KvCacheMode) -> u32 {
-    match mode {
-        KvCacheMode::Fp32 | KvCacheMode::Fp16 => 0,
-        KvCacheMode::Int8 => 1,
-        KvCacheMode::Int4 => 2,
-        KvCacheMode::Turbo3 => 3,
-        KvCacheMode::Polar3 => 4,
-        KvCacheMode::Qjl2 => 5,
-    }
-}
-
 impl MuseGlimmer {
     pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
         let cfg = MuseGlimmerConfig::from_checkpoint(c)?;
@@ -441,7 +336,7 @@ impl MuseGlimmer {
                 mlp_up,
                 mlp_down,
             });
-            caches.push(LayerCache::new(gpu, cfg.nk, cfg.hd, sliding, kv_mode)?);
+            caches.push(LayerCache::new(gpu, cfg.nk, cfg.hd, sliding, kv_mode, PREFILL_CHUNK)?);
         }
 
         // Standard final RMSNorm (NOT centered 1 + w) with output_multiplier folded once on load.
@@ -1820,6 +1715,7 @@ impl MuseGlimmer {
 
 #[cfg(test)]
 mod tests {
+    use crate::KvCacheMode;
     use super::*;
     use std::fs;
     use std::path::Path;

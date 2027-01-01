@@ -133,7 +133,7 @@ typedef struct {
     uint32_t has_norm;
     float eps;
     float rope_theta;
-    uint32_t pad0;
+    uint32_t has_table;
 } OpsQkRopeParams;
 
 typedef struct {
@@ -261,6 +261,8 @@ enum {
     OpsOpN2DraftEmbedNorm         = 47,
     OpsOpNormResidNorm            = 48,
     OpsOpBatchAttnStage           = 49,
+    OpsOpLfm3Conv                 = 50,
+    OpsOpLoopRead                 = 51,
 };
 
 typedef struct {
@@ -469,6 +471,8 @@ typedef struct {
     id<MTLComputePipelineState> msg_ctrl_down_batch_f16;
     id<MTLComputePipelineState> msg_gate_proj_apply_batch;
     id<MTLComputePipelineState> msg_gate_proj_apply_batch_f16;
+    id<MTLComputePipelineState> loop_read;
+    id<MTLComputePipelineState> lfm3_conv;
     id<MTLComputePipelineState> sigmoid_gate_mul;
     id<MTLComputePipelineState> kv_write;
     id<MTLComputePipelineState> kv_conv_write;
@@ -658,7 +662,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_attn_residual", @"ops_attn_residual_reg", @"ops_attn_residual_fast",
         @"ops_message_pair_norm", @"ops_message_gate_apply", @"ops_message_gate_proj_apply",
         @"ops_msg_ctrl_down_batch", @"ops_msg_ctrl_down_batch_f16", @"ops_msg_gate_proj_apply_batch", @"ops_msg_gate_proj_apply_batch_f16",
-        @"ops_sigmoid_gate_mul", @"ops_kv_write", @"ops_kv_conv_write", @"ops_kv_conv_write_par", @"ops_attn_flash", @"ops_attn_flash_1pass", @"ops_attn_flash_tiled",
+        @"ops_loop_read", @"ops_lfm3_conv", @"ops_sigmoid_gate_mul", @"ops_kv_write", @"ops_kv_conv_write", @"ops_kv_conv_write_par", @"ops_attn_flash", @"ops_attn_flash_1pass", @"ops_attn_flash_tiled",
         @"ops_attn_split_decode", @"ops_attn_split_batch", @"ops_attn_split_batch_q2", @"ops_attn_split_batch_q3", @"ops_attn_split_reduce", @"ops_tree_accept_kv",
         @"ops_moe_route", @"ops_moe_route_128", @"ops_moe_route_128_buckets", @"ops_moe_gate_up_act", @"ops_moe_down_combine", @"ops_moe_down_combine_par",
         @"ops_moe_build_buckets", @"ops_moe_prep_x_half", @"ops_moe_grouped_gate_up", @"ops_moe_grouped_down",
@@ -702,7 +706,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->attn_residual, &st->attn_residual_reg, &st->attn_residual_fast,
         &st->msg_pair_norm, &st->msg_gate_apply, &st->msg_gate_proj_apply,
         &st->msg_ctrl_down_batch, &st->msg_ctrl_down_batch_f16, &st->msg_gate_proj_apply_batch, &st->msg_gate_proj_apply_batch_f16,
-        &st->sigmoid_gate_mul, &st->kv_write, &st->kv_conv_write, &st->kv_conv_write_par, &st->attn_flash, &st->attn_flash_1pass, &st->attn_flash_tiled,
+        &st->loop_read, &st->lfm3_conv, &st->sigmoid_gate_mul, &st->kv_write, &st->kv_conv_write, &st->kv_conv_write_par, &st->attn_flash, &st->attn_flash_1pass, &st->attn_flash_tiled,
         &st->attn_split_decode, &st->attn_split_batch, &st->attn_split_batch_q2, &st->attn_split_batch_q3, &st->attn_split_reduce, &st->tree_accept_kv,
         &st->moe_route, &st->moe_route_128, &st->moe_route_128_buckets, &st->moe_gate_up_act, &st->moe_down_combine, &st->moe_down_combine_par,
         &st->moe_build_buckets, &st->moe_prep_x_half, &st->moe_grouped_gate_up, &st->moe_grouped_down,
@@ -1513,6 +1517,12 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             }
             break;
         }
+        case OpsOpLoopRead:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_IN(5); HZ_OUT(6);
+            break;
+        case OpsOpLfm3Conv:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_OUT(2); HZ_OUT(3);
+            break;
         case OpsOpSigmoidGateMul:
             HZ_IN(0); HZ_OUT(0); HZ_IN(1);
             break;
@@ -1609,6 +1619,7 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
         case OpsOpQkNormRope:
             HZ_IN(0); HZ_OUT(0);
             if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
+            if (c->p.qk_rope.has_table) HZ_IN(3);
             if ((c->flags & 1u) != 0u) HZ_IN(2);
             break;
         case OpsOpSwigluMul:
@@ -2783,12 +2794,36 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                    threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)total), 1, 1)];
                     break;
                 }
+                case OpsOpLoopRead: {
+                    [enc setComputePipelineState:st->loop_read];
+                    for (uint32_t i = 0; i < 7; ++i) {
+                        OpsBuf b = c->b[i].buf ? c->b[i] : c->b[0];
+                        [enc setBuffer:ops_buf(b) offset:b.off atIndex:i];
+                    }
+                    [enc setBytes:&c->flags length:sizeof(c->flags) atIndex:7];
+                    [enc setBytes:&c->aux_u32 length:sizeof(c->aux_u32) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->count, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case OpsOpLfm3Conv: {
+                    uint32_t dim = c->aux_u32;
+                    [enc setComputePipelineState:st->lfm3_conv];
+                    for (uint32_t i = 0; i < 4; ++i)
+                        [enc setBuffer:ops_buf(c->b[i]) offset:c->b[i].off atIndex:i];
+                    [enc setBytes:&c->count length:sizeof(c->count) atIndex:4];
+                    [enc setBytes:&dim length:sizeof(dim) atIndex:5];
+                    [enc dispatchThreads:MTLSizeMake(dim, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(MIN(256u, dim), 1, 1)];
+                    break;
+                }
                 case OpsOpSigmoidGateMul: {
                     uint32_t total = c->count;
                     [enc setComputePipelineState:st->sigmoid_gate_mul];
                     [enc setBuffer:ops_buf(c->b[0]) offset:c->b[0].off atIndex:0];
                     [enc setBuffer:ops_buf(c->b[1]) offset:c->b[1].off atIndex:1];
                     [enc setBytes:&total length:sizeof(total) atIndex:2];
+                    [enc setBytes:&c->aux_u32 length:sizeof(c->aux_u32) atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(total, 1, 1)
                    threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)total), 1, 1)];
                     break;
@@ -3766,6 +3801,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
                     if (tm) [enc setBuffer:tm offset:c->b[2].off atIndex:3];
                     else    [enc setBytes:&kOpsZeroTreeMeta length:sizeof(kOpsZeroTreeMeta) atIndex:3];
+                    [enc setBuffer:(ops_buf(c->b[3]) ?: xb) offset:c->b[3].off atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     break;

@@ -84,6 +84,18 @@ The [M4 Max pressure trace](BENCHMARKS.md#reframe-on-m4-max) shows the trade-off
 - **Native Hugging Face Hub read/write (`--model org/repo[@rev][:subpath]`, `push`)**: pure-Rust TLS client (no Python `huggingface_hub` dependency) with HF-standard `~/.cache/huggingface/hub` reuse, HTTP `Range` resume, `--offline` mode, cross-origin auth-header stripping, and LFS/multipart `push` (`HF_TOKEN` or `~/.cache/huggingface/token`).
 - **Ollama-style agent launchers (`launch <harness>` or `--harness <name>`)**: supports **`xerxes`**, **`hermes`**, **`claude`**, **`codex`**, and **`opencode`**. Fast-fails if the CLI binary isn't installed, picks an ephemeral auto-port to avoid collisions, merges each agent's native config non-destructively (JSONC-safe for OpenCode, comment/doc-marker-safe for Hermes YAML), serves in the background, forwards `-- <args...>` verbatim, and shuts down cleanly with a session debrief on exit.
 
+### LFM3-1.7B
+
+```bash
+./target/release/inferrax chat ./lfm3 --thinking off
+./target/release/inferrax serve --model ./lfm3 --thinking on
+./target/release/inferrax chat ./lfm3 --draft ./temper-eagle --lookahead 3
+```
+
+Use a BF16, FP16, or MLX affine Q4/Q8 checkpoint directory or a packed `.rax` file. LFM3 keeps projections resident in a shared Metal cache with a default budget of 4096 MiB. Full-attention KV storage grows with the prompt. Sliding attention retains a bounded window. The chat formatter supports reasoning and XML tool calls. Generation stops at `<|im_end|>` (124900).
+
+Temper exports with `temper_loop_passes: 3` and `loopres.weight` run the middle 12 layers three times with independent caches. For optional speculation, use a matching `temper_eagle` draft export with the same vocabulary and target width. The target verifies proposals before emitting tokens.
+
 ### Vision input (Qwen4 and Qwen3.5 VLMs)
 
 Checkpoints that include a float vision tower (such as `Qwen4-35B-A3B-MLX-4bit` and `Qwen3.5-9B-MLX-bf16`) automatically enable native image encoding via Apple `ImageIO`/`CoreGraphics` (PNG, JPEG, WebP, HEIC, GIF, BMP, TIFF), a single-command-buffer Metal ViT encoder, and 3D interleaved MRoPE:
@@ -264,6 +276,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 
 | Architecture | Execution path | Context, vision & speculation |
 | --- | --- | --- |
+| **LFM3-1.7B** (`lfm3`) | Metal short convolution, gated sliding and partial-RoPE full attention, sandwich RMSNorm, tied head | Up to **262,144** tokens, optional three-pass LoopRes and Temper Eagle drafts |
 | **Inkling-2 & Inkling-2-Mini** (`inkling2*`, `inkling2_loop*`) | Built on shared modular `ops` layer (`OpsTape`, Metal 4.1 NAX16/NAX64 grouped MoE, 4-tier 16-lane coalesced NVFP4/MXFP8 MoE, `ops_attn_split_nax`, & Metal 3.2 fallback): looped 3-pass core, mixed NVFP4 + MXFP8 + Affine 4-bit MoE, sliding + global banded rel-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers | Up to **131,072** tokens; FP16 & **INT8 KV**; branching-tree **DFlash2** & native **8-token DSpark/MTP** (`mtp.safetensors`); bounded SLRU expert caps down to **10 GiB** (`0 B` swap) |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX & Metal 3 prefill/decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU MoE (including 2-bit routed experts) | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE with hit/miss GPU-I/O overlap | Up to **1M** config limit via **Sparse QSA** (tested to 120K); FP16 & **INT8 KV**; **native ViT + 3D MRoPE**; **DFlash2** & native **4-stream MTP** |

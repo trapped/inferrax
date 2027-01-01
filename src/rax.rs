@@ -2022,7 +2022,8 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
     let Ok(m) = ckpt.inspect_matrix(base) else {
         return false;
     };
-    let is_tiny_or_special = base.starts_with("mtp.")
+    let is_tiny_or_special = base == "loopres"
+        || base.starts_with("mtp.")
         || base.contains(".mtp.")
         || base.ends_with(".eagle_linear")
         || base.ends_with(".gate")
@@ -2040,11 +2041,11 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
         || base.contains(".shared_expert.")
         || base.contains(".switch_mlp.")
         || base.contains(".experts.")
-        || base.ends_with("embed_tokens")
+        || (base.ends_with("embed_tokens") && !(ckpt.is_lfm3_head(base) && opts.quant_lm_head))
         || base.contains("vision")
         || base.starts_with("visual.")
         || base.contains(".visual.");
-    let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+    let is_lm_head = base.ends_with(".lm_head") || base == "lm_head" || ckpt.is_lfm3_head(base);
     let is_4bit = matches!(
         fmt,
         QuantFormat::Int4Affine

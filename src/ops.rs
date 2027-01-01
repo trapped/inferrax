@@ -7,6 +7,8 @@
 //! into a single Metal command buffer (1 GPU wait per step) and automatically dispatches
 //! Metal 4.1 NAX on Apple10 GPUs or Metal 3.2 `simdgroup_matrix`/SIMD on M1-M4.
 
+pub(crate) mod kv;
+
 use crate::linear::{Linear, NativeProjection, Packed};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -255,7 +257,7 @@ pub(crate) struct OpsQkRopeParams {
     pub has_norm: u32,
     pub eps: f32,
     pub rope_theta: f32,
-    pub pad0: u32,
+    pub has_table: u32,
 }
 
 #[repr(C)]
@@ -494,6 +496,8 @@ const OP_N2_DRAFT_ARGMAX: u32 = 46;
 const OP_N2_DRAFT_EMBED_NORM: u32 = 47;
 const OP_NORM_RESID_NORM: u32 = 48;
 const OP_BATCH_ATTN_STAGE: u32 = 49;
+const OP_LFM3_CONV: u32 = 50;
+const OP_LOOP_READ: u32 = 51;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1518,8 +1522,30 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
-    pub fn sigmoid_gate_mul(&mut self, x: OpsBuf, gate: OpsBuf, total_elems: usize) {
+    pub fn loop_read(&mut self, sources: &[OpsBuf], params: OpsBuf, out: OpsBuf, count: usize, dim: usize) {
+        assert!((1..=5).contains(&sources.len()));
+        let mut c = Self::blank(OP_LOOP_READ);
+        c.count = count as u32;
+        c.aux_u32 = dim as u32;
+        c.flags = sources.len() as u32;
+        c.b[..sources.len()].copy_from_slice(sources);
+        c.b[5] = params;
+        c.b[6] = out;
+        self.cmds.push(c);
+    }
+
+    pub fn lfm3_conv(&mut self, raw: OpsBuf, kernel: OpsBuf, history: OpsBuf, out: OpsBuf,
+                     count: usize, dim: usize) {
+        let mut c = Self::blank(OP_LFM3_CONV);
+        c.count = count as u32;
+        c.aux_u32 = dim as u32;
+        c.b[..4].copy_from_slice(&[raw, kernel, history, out]);
+        self.cmds.push(c);
+    }
+
+    pub fn sigmoid_gate_mul(&mut self, x: OpsBuf, gate: OpsBuf, total_elems: usize, group: usize) {
         let mut c = Self::blank(OP_SIGMOID_GATE_MUL);
+        c.aux_u32 = group as u32;
         c.count = total_elems as u32;
         c.b[0] = x;
         c.b[1] = gate;
@@ -1901,11 +1927,32 @@ impl OpsTape {
         eps: f32,
         rope_theta: f32,
     ) {
+        self.qk_norm_rope_table(buf, gamma, weightless_norm, tree_meta, count, n_heads,
+            head_dim, base_pos, eps, rope_theta, None);
+    }
+
+    // Partial rotation still pairs coordinates across the entire head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_table(
+        &mut self,
+        buf: OpsBuf,
+        gamma: Option<OpsBuf>,
+        weightless_norm: bool,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        eps: f32,
+        rope_theta: f32,
+        table: Option<OpsBuf>,
+    ) {
         let mut c = Self::blank(OP_QK_NORM_ROPE);
         c.flags = u32::from(tree_meta.is_some());
         c.b[0] = buf;
         c.b[1] = gamma.unwrap_or(OpsBuf::NULL);
         c.b[2] = tree_meta.unwrap_or(OpsBuf::NULL);
+        c.b[3] = table.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             qk_rope: OpsQkRopeParams {
                 count: count as u32,
@@ -1915,7 +1962,7 @@ impl OpsTape {
                 has_norm: if gamma.is_some() { 1 } else if weightless_norm { 2 } else { 0 },
                 eps,
                 rope_theta,
-                pad0: 0,
+                has_table: u32::from(table.is_some()),
             },
         };
         self.cmds.push(c);
