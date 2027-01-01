@@ -1,10 +1,10 @@
 # inferrax Benchmarks
 
-All numbers below were measured on Apple Silicon hardware using release builds (`cargo build --release --locked --offline`), greedy decoding, and macOS Mach physical memory footprint (`task_vm_info.phys_footprint` / `/usr/bin/time -l peak memory footprint`), with no Python or MLX runtime inside `inferrax`.
+All numbers below were measured on Apple Silicon hardware using release builds, greedy decoding, and macOS Mach physical memory footprint (`task_vm_info.phys_footprint` / `/usr/bin/time -l peak memory footprint`), with no Python or MLX runtime inside `inferrax`.
 
 ## Test Hardware & Software
 
-For the M4 Max configuration and KV pressure trace, see [ReFrame on M4 Max](#reframe-on-m4-max). The primary comparison uses the setup below.
+For M4 Max results, see [LFM3 and DemandKV](#lfm3-and-demandkv-on-m4-max) and the [ReFrame pressure trace](#reframe-on-m4-max). The primary comparison uses the setup below.
 
 - **Machine**: Apple M5 Max (40-core GPU, 18-core CPU, 64 GiB unified memory)
 - **OS / GPU**: macOS 27.3, Metal 4.1 (NAX `tensor_ops::matmul2d` enabled)
@@ -57,6 +57,91 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
     <img src="docs/speedup-light.gif" alt="Inferrax vs Apple MLX Animated Benchmark Comparison" width="740">
   </picture>
 </p>
+
+---
+
+## LFM3 and DemandKV on M4 Max
+
+We ran the [single-sequence trace](examples/demandkv_trace.rs) on an Apple M4 Max (14 CPU cores, 32 GPU cores, 36 GiB unified memory), macOS 27.2.1, Rust 1.100.1, release mode. The controls were `d181f09` for LFM3 and `d606eae` for Qwen4. The DemandKV build was `db94d32`. All timed runs used FP16 KV, greedy decoding, no drafts, no prefix reuse and a 4,128-token context limit. DemandKV used RAM for cold storage and the default router.
+
+Each benchmark process warmed the checkpoint with 512 input tokens and up to four output tokens. Each subsequent request used a fresh decoder. Time to first token (TTFT) starts at prefill and includes the first greedy selection. It excludes loading, tokenization and decoder construction. Prefill is input tokens divided by TTFT. Decode covers the intervals from the first to last ID, including any stop ID. The trace checks every logit for finiteness. RSS and physical footprint are process peaks through the row. Metal is the largest live allocation sampled before prefill and after each output ID in that request. It can miss temporary buffers. The memory columns overlap.
+
+### LFM3 greedy parity
+
+Both `LFM3-1.7B` (stock) and `LFM3-1.7B-Track1-Best` (Track1) contained BF16 weights. We passed identical input IDs to Temper 0.1.0 with `infer MODEL --raw --token-ids IDS --temperature 0 --max-tokens 32 --json`. The table counts matching IDs out of the IDs Temper returned. All four configurations per model gave the same result.
+
+| Model | Python addition | 17 × 23 | French greeting with open `<think>` |
+| --- | ---: | ---: | ---: |
+| Stock | 16/16 | 9/9 | 32/32 |
+| Track1 | 11/11 | 1/1 | 32/32 |
+
+Coding and math used an empty `<think></think>` block. Both models gave the correct sum function and product (391). Inferrax emitted `<|im_end|>` (124900) on all four completions. Temper excluded the stop from its ID arrays and reported `stop` with one extra completion token. Both reasoning traces reached the 32-token cap.
+
+We repeated the two chat prompts with a 128-token cap using `inferrax decode MODEL IDS 128 --kv-cache fp16` on `db94d32`, first with DemandKV off and then with `--demandkv --demandkv-budget 8192`. Both runs matched Temper through `</think>Bonjour` (38/38 IDs on stock, 54/54 on Track1). Inferrax then emitted 124900 at positions 39 and 55 respectively, matching Temper's reported stop lengths.
+
+### Warm LFM3 measurements
+
+Each row is a single measurement. The short case is the 19-token reasoning prompt with 32 output IDs. For retrieval, we inserted an eight-digit code halfway through 4,096 tokens of numbered records. **All eight long runs returned exactly `[26432, 4286, 1616, 124900]`** (`73918426` and the stop). An 8,192-token budget covers the entire request. A 1,024-token budget exercises sparse decode. Only three decode intervals follow the first ID on this prompt.
+
+| LFM3 | Input | Build / budget | Prefill tok/s | Decode tok/s | TTFT ms | RSS GiB | Metal GiB | Footprint GiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 19 | `d181f09` | 1025.22 | 87.66 | 18.53 | 3.506 | 3.398 | 3.658 |
+| Stock | 19 | off | 1004.58 | 85.43 | 18.91 | 3.285 | 3.398 | 3.648 |
+| Stock | 19 | 8192 | 978.36 | 79.60 | 19.42 | 3.552 | 3.409 | 3.672 |
+| Stock | 19 | 1024 | 1015.92 | 81.41 | 18.70 | 3.546 | 3.409 | 3.671 |
+| Stock | 4096 | `d181f09` | 2868.53 | 78.65 | 1427.91 | 3.506 | 3.492 | 3.760 |
+| Stock | 4096 | off | 2790.52 | 77.63 | 1467.83 | 3.292 | 3.492 | 3.751 |
+| Stock | 4096 | 8192 | 2689.88 | 20.84 | 1522.74 | 3.552 | 3.425 | 3.807 |
+| Stock | 4096 | 1024 | 2582.00 | 34.29 | 1586.37 | 3.559 | 3.425 | 3.733 |
+| Track1 | 19 | `d181f09` | 1044.08 | 88.32 | 18.20 | 3.374 | 3.398 | 3.648 |
+| Track1 | 19 | off | 1035.15 | 84.59 | 18.35 | 3.527 | 3.398 | 3.646 |
+| Track1 | 19 | 8192 | 1017.77 | 81.77 | 18.67 | 3.552 | 3.409 | 3.669 |
+| Track1 | 19 | 1024 | 973.40 | 78.31 | 19.52 | 3.217 | 3.409 | 3.672 |
+| Track1 | 4096 | `d181f09` | 2865.56 | 77.09 | 1429.39 | 3.374 | 3.492 | 3.750 |
+| Track1 | 4096 | off | 2854.13 | 76.79 | 1435.12 | 3.527 | 3.492 | 3.750 |
+| Track1 | 4096 | 8192 | 2701.03 | 20.63 | 1516.46 | 3.585 | 3.425 | 3.799 |
+| Track1 | 4096 | 1024 | 2572.74 | 32.59 | 1592.08 | 3.297 | 3.425 | 3.746 |
+
+DemandKV reduced sampled Metal allocations in the long case but slowed decode. It keeps the full history in RAM here. The larger budget still runs attention on the CPU during decode. One retrieval probe per checkpoint cannot establish general recall.
+
+### Qwen4-35B-A3B-MLX-4bit
+
+**All runs matched the baseline on 13/13 IDs.** The 39-token math prompt produced `391` and the 4,096-token probe produced `73918426`, both followed by stop ID 248046. The off rows show per-column medians of three fresh processes per build. The on rows come from one process. The short answer gives three decode intervals and the long answer gives eight.
+
+| Qwen4 | Input | DemandKV budget | Prefill tok/s | Decode tok/s | TTFT ms | RSS GiB | Metal GiB | Footprint GiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `d606eae` | 39 | off | 20.27 | 15.50 | 1923.78 | 5.437 | 5.724 | 6.019 |
+| `db94d32` | 39 | off | 19.04 | 15.77 | 2047.80 | 5.314 | 5.724 | 6.015 |
+| `db94d32` | 39 | 1024 | 22.65 | 19.51 | 1722.13 | 6.031 | 5.492 | 5.805 |
+| `d606eae` | 4096 | off | 774.80 | 9.90 | 5286.50 | 5.437 | 6.609 | 6.943 |
+| `db94d32` | 4096 | off | 710.30 | 10.44 | 5766.54 | 5.314 | 6.609 | 6.938 |
+| `db94d32` | 4096 | 1024 | 12.56 | 9.08 | 326229.51 | 6.031 | 5.497 | 6.415 |
+
+**Zero performance regression is unconfirmed.** With DemandKV off, median long prefill fell 8.3% and median decode rose 5.5%. The prefill ranges overlap (709.26–774.99 tok/s on the baseline and 686.11–758.55 on the branch). The sampled Metal allocations were unchanged. These runs used a 4 GiB expert cap and include expert reads.
+
+**With DemandKV on, the first token took 326.23 seconds** on the long prompt. Paged global attention bypasses the resident layer-major prefill path. The fallback processes small spans and computes global attention on the CPU. Sampled Metal allocation fell by 1.11 GiB compared with off, while peak RSS increased. We briefly sampled the process stack during this run. The single observation includes any sampling overhead.
+
+### Reproduce the M4 Max decoder comparison
+
+Set `MODEL` to an immutable local checkpoint directory. Use 4,096 MiB shared cache and zero expert cache for LFM3, or 2,048 and 4,096 MiB respectively for Qwen4. The trace uses the `serve` flag parser and calls the decoder directly. Short rows include the prompt IDs for reference runs.
+
+```bash
+set -e
+cargo build --release --example demandkv_trace
+trace=target/release/examples/demandkv_trace
+set -- --model "$MODEL" --shared-cache-mib 4096 --expert-cache-mib 0 --kv-cache fp16
+"$trace" "$@"
+"$trace" "$@" --demandkv --demandkv-budget 1024
+# Also run the full-budget control for LFM3.
+"$trace" "$@" --demandkv --demandkv-budget 8192
+
+# Use d606eae for Qwen4 and d181f09 for LFM3.
+control=$(mktemp -d)
+git archive d181f09 | tar -xf - -C "$control"
+cp examples/demandkv_trace.rs "$control/examples/"
+(cd "$control" && cargo rustc --release --example demandkv_trace -- --cfg baseline)
+"$control/$trace" "$@"
+```
 
 ---
 
