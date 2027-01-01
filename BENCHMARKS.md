@@ -119,7 +119,60 @@ DemandKV reduced sampled Metal allocations in the long case but slowed decode. I
 
 **Zero performance regression is unconfirmed.** With DemandKV off, median long prefill fell 8.3% and median decode rose 5.5%. The prefill ranges overlap (709.26–774.99 tok/s on the baseline and 686.11–758.55 on the branch). The sampled Metal allocations were unchanged. These runs used a 4 GiB expert cap and include expert reads.
 
-**With DemandKV on, the first token took 326.23 seconds** on the long prompt. Paged global attention bypasses the resident layer-major prefill path. The fallback processes small spans and computes global attention on the CPU. Sampled Metal allocation fell by 1.11 GiB compared with off, while peak RSS increased. We briefly sampled the process stack during this run. The single observation includes any sampling overhead.
+**On `db94d32`, the first token took 326.23 seconds** with DemandKV on for the long prompt. Paged global attention bypassed the resident layer-major prefill path. The fallback processed small spans and computed global attention on the CPU. Sampled Metal allocation fell by 1.11 GiB compared with off, while peak RSS increased. We briefly sampled the process stack during this run. The single observation includes any sampling overhead.
+
+### Qwen4 with one-layer Metal staging
+
+On the same M4 Max (14 CPU cores, 32 GPU cores, 36 GiB, macOS 27.2.1, Rust 1.100.1), we reran the release trace at `52f79d1` with `Qwen4-35B-A3B-MLX-4bit`. We used `--shared-cache-mib 2048 --expert-cache-mib 4096 --kv-cache fp16`, first with DemandKV off, then with `--demandkv --demandkv-budget 1024`. Each configuration ran in a fresh process with the warmup and timing conventions above. These are single observations.
+
+| DemandKV | Input | Output IDs | Prefill tok/s | Decode tok/s | TTFT ms | RSS GiB | Metal GiB | Footprint GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 39 | 4 | 18.72 | 17.76 | 2083.18 | 5.104 | 5.724 | 6.025 |
+| 1024 | 39 | 4 | 19.18 | 13.51 | 2033.61 | 5.573 | 5.699 | 6.105 |
+| Off | 4096 | 9 | 692.44 | 10.42 | 5915.33 | 5.104 | 6.609 | 6.948 |
+| 1024 | 4096 | 9 | 701.94 | 6.95 | 5835.25 | 5.573 | 6.408 | 6.924 |
+
+**4K TTFT dropped from 326,229.51 ms on `db94d32` to 5,835.25 ms with DemandKV on** (55.9× faster to first token). Both modes emitted identical IDs for math `[18,24,16,248046]` and retrieval `[22,18,24,16,23,19,17,21,248046]`, giving **13/13** including stops. Relative to off in this run, sampled Metal fell by 0.201 GiB and peak RSS rose by 0.469 GiB. Decode was 33% slower over eight intervals. The small TTFT difference between on and off needs more runs to establish a speed advantage.
+
+A separate instrumented run with `EMLX_PREFILL_PROF=1` confirmed layer-major prefill. Logging `Stage::prepare` showed one 8,388,608-byte allocation and the same Metal buffer for all ten global layers at 4K. The staging buffer grows with sequence length. The 1,024-token budget controls sparse decode, and the full KV history remains in RAM. The sampled Metal column can miss transient allocations.
+
+### Wave 2 LFM3 and three-pass LoopRes
+
+The BF16 `LFM3-1.7B-ReDAPT-3Pass` checkpoint stores `model.loopres.weight` in an indexed shard. At `52f79d1` it failed to load because the decoder expected `loopres.weight`. We measured both models after the fix in `3495835`, using the same M4 Max and release trace with `--shared-cache-mib 4096 --expert-cache-mib 0 --kv-cache fp16` and DemandKV off. Each model ran once in a fresh process. The one-pass control was BF16 `LFM3-1.7B-Wave2-Best`.
+
+| Passes | Case | Input | Output IDs | Prefill tok/s | Decode tok/s | TTFT ms | RSS GiB | Metal GiB | Footprint GiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Code | 28 | 12 | 1471.93 | 88.41 | 19.02 | 3.358 | 3.390 | 3.646 |
+| 3 | Code | 28 | 12 | 663.00 | 36.15 | 42.23 | 3.333 | 3.411 | 3.674 |
+| 1 | Math | 26 | 2 | 1403.92 | 87.99 | 18.52 | 3.358 | 3.394 | 3.646 |
+| 3 | Math | 26 | 2 | 628.24 | 36.26 | 41.39 | 3.336 | 3.416 | 3.674 |
+| 1 | Chat | 19 | 32 | 1049.40 | 88.52 | 18.11 | 3.358 | 3.398 | 3.648 |
+| 3 | Chat | 19 | 31 | 471.30 | 36.14 | 40.31 | 3.342 | 3.422 | 3.677 |
+| 1 | Retrieval | 4096 | 4 | 2846.98 | 77.99 | 1438.72 | 3.358 | 3.492 | 3.752 |
+| 3 | Retrieval | 4096 | 4 | 1332.79 | 27.86 | 3073.26 | 3.348 | 3.609 | 3.872 |
+
+We passed each short prompt's comma-separated IDs to Temper 0.1.0 via `temper infer MODEL --raw --token-ids IDS --temperature 0 --max-tokens 32 --json`. **ReDAPT matched 42/42 returned IDs** (11 code, 1 math, 30 chat), including the closing thought and `Bonjour`. Wave2-Best matched 44/44 (11, 1, 32), reaching the chat cap during reasoning. For every stopped response, Inferrax also emitted 124900 and matched Temper's completion count. Temper omits that stop from its array. Math gives only one decode interval.
+
+Both models retrieved `[26432,4286,1616,124900]` at 4K. Separate checks with `--demandkv --demandkv-budget 1024` preserved all four outputs on each model. The two checkpoints have different weights, so the timings compare the deployed models and do not isolate the cost of recurrence.
+
+### Wave2-Best attention and static budgets
+
+We instrumented a separate release trace to compare the raw FP32 vocabulary logits from prefill and each decode step. With `--attn-temp-auto`, **all 6,400,000 values matched bit for bit** across code, math, chat and 4K retrieval (50 output decisions × 128,000 logits). With `--attn-temp-gain 1.25`, the first logit vector changed for every prompt. Chat first diverged at output ID 15. Code, math and retrieval kept their greedy IDs.
+
+For a separate boundary check we repeated the 4K input four times and stepped with a fixed token. All six global layers recorded gain 1 at zero-based position 16,384 and 1.0000063 at 16,385 with auto enabled. The greedy IDs at positions 16,383–16,387 matched across two runs per mode. Raw logits varied even between two default runs (maximum absolute difference 0.06195 at 16,383), so we cannot claim bit-exact 16K output.
+
+With `--demandkv --demandkv-budget 1024` and no router, we logged the initial allocation at first decoder construction, before warmup. The decoder selected full-attention layers from the checkpoint configuration. We independently read the BF16 projections, computed the FP64 scores and sorted the marginal gains for 16-token increments. All six allocations agreed.
+
+| Global layer (zero-based) | Score | Initial tokens per KV head |
+| ---: | ---: | ---: |
+| 2 | 2485.5933 | 1056 |
+| 6 | 2364.0415 | 1040 |
+| 10 | 2333.2314 | 1024 |
+| 14 | 2488.1212 | 1056 |
+| 18 | 2033.8551 | 960 |
+| 22 | 2215.8967 | 1008 |
+
+The score sums `sqrt(energy × participation ratio)` over Q, K, V and output projections. For Gram matrix G, energy is tr(G) and participation ratio is tr(G)² / tr(G²). Higher scores received at least as many tokens, with a tie at the 16-token resolution. The total was 6,144 per KV head. Later decoders reused the static plan. Runtime miss feedback can move pages during decode.
 
 ### Reproduce the M4 Max decoder comparison
 
@@ -132,6 +185,9 @@ trace=target/release/examples/demandkv_trace
 set -- --model "$MODEL" --shared-cache-mib 4096 --expert-cache-mib 0 --kv-cache fp16
 "$trace" "$@"
 "$trace" "$@" --demandkv --demandkv-budget 1024
+# For Wave2-Best, also compare greedy IDs under both temperature flags.
+"$trace" "$@" --attn-temp-auto
+"$trace" "$@" --attn-temp-gain 1.25
 # Also run the full-budget control for LFM3.
 "$trace" "$@" --demandkv --demandkv-budget 8192
 
