@@ -60,6 +60,7 @@ struct DeferredSubmit {
 }
 
 struct PrefixEntry<'a> {
+    blocks: Vec<[u8; 16]>,
     tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
     decoder: Decoder<'a>,
@@ -229,6 +230,9 @@ impl<'a> Scheduler<'a> {
     /// or speculative branches may retain an owner's private KV blocks.
     pub fn with_reframe(checkpoint: &'a Checkpoint, opts: SchedulerOptions,
                         config: crate::reframe::Config) -> Result<Self, String> {
+        if checkpoint.demandkv.is_some() {
+            return Err("--demandkv is incompatible with --reframe".into());
+        }
         if opts.lookahead != 0 || opts.prefix_cache_entries != 0 {
             return Err("ReFrame requires zero lookahead and prefix cache entries".into());
         }
@@ -258,6 +262,9 @@ impl<'a> Scheduler<'a> {
     fn build(checkpoint: &'a Checkpoint, dflash: Option<&'a DFlash2>, max_sequences: usize,
              token_budget: usize, lookahead: usize, max_model_len: Option<usize>,
              prefix_cache_cap: usize) -> Result<Self, String> {
+        if checkpoint.demandkv.is_some() && (dflash.is_some() || lookahead != 0) {
+            return Err("--demandkv is incompatible with speculative decoding".into());
+        }
         if max_sequences == 0 || max_sequences >= i32::MAX as usize {
             return Err("max_sequences must be between 1 and i32::MAX - 1".into());
         }
@@ -395,6 +402,9 @@ impl<'a> Scheduler<'a> {
         multimodal: Option<Arc<PromptMultimodal>>,
     ) -> Result<CacheLookup, String> {
         let multimodal = multimodal.filter(|m| !m.is_empty());
+        if self.checkpoint.demandkv.is_some() && multimodal.is_some() {
+            return Err("--demandkv supports text only".into());
+        }
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         self.healthy()?;
         if self.ids.contains_key(id)
@@ -414,6 +424,7 @@ impl<'a> Scheduler<'a> {
         // into `prefix_cache` instead of re-prefilling the same prefix concurrently.
         const COALESCE_MIN_LCP: usize = 512;
         if self.prefix_cache_cap > 0
+            && self.checkpoint.demandkv.is_none()
             && self.max_sequences > 1
             && tokens.len() > COALESCE_MIN_LCP
             && max_new > 0
@@ -453,6 +464,10 @@ impl<'a> Scheduler<'a> {
         }
 
         self.admit_now(id, tokens, max_new, checkpoints, multimodal)
+    }
+
+    fn prefix_blocks(&self, tokens: &[u32]) -> Vec<[u8; 16]> {
+        if self.checkpoint.demandkv.is_some() { crate::demandkv::hashes(tokens) } else { Vec::new() }
     }
 
     fn best_cached_match_len(&self, tokens: &[u32], image_keys: &[ImageSpanKey]) -> usize {
@@ -513,7 +528,11 @@ impl<'a> Scheduler<'a> {
         if self.prefix_cache_cap > 0 && !tokens.is_empty() && max_new > 0 && tokens.len() <= self.context_limit {
             // (entry_idx, match_len, Option<snap_idx>)
             let mut best: Option<(usize, usize, Option<usize>)> = None;
+            let blocks = self.prefix_blocks(&tokens);
             for (idx, e) in self.prefix_cache.iter().enumerate() {
+                // DemandKV can transfer a whole warm decoder, including hybrid
+                // state and cold maps, only for an exact sequence extension.
+                if !blocks.starts_with(&e.blocks) { continue; }
                 if e.decoder.position() != Some(e.tokens.len()) || e.tokens.is_empty() {
                     continue;
                 }
@@ -572,7 +591,7 @@ impl<'a> Scheduler<'a> {
                                     })
                                 });
                                 let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true))
+                                Some((PrefixEntry { blocks: Vec::new(), tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true))
                             } else {
                                 None
                             }
@@ -591,7 +610,7 @@ impl<'a> Scheduler<'a> {
                                 Some(s)
                             });
                             let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
+                            Some((PrefixEntry { blocks: Vec::new(), tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
                         };
                         if let Some(ce) = cloned_entry {
                             if let Some(kept) = self.prefix_cache.remove(idx) {
@@ -763,6 +782,7 @@ impl<'a> Scheduler<'a> {
             self.prefix_cache.pop_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
+            blocks: self.prefix_blocks(&seq.fed_tokens),
             tokens: seq.fed_tokens,
             image_keys: retained_keys,
             decoder,
@@ -800,6 +820,7 @@ impl<'a> Scheduler<'a> {
             self.prefix_cache.pop_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
+            blocks: self.prefix_blocks(&tokens),
             tokens,
             image_keys: retained_keys,
             decoder,

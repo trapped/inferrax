@@ -66,6 +66,13 @@ fn validates_lfm3_17b_schedule_and_rotary_tables() {
         cfg.layer_types.iter().filter(|&&k| k == Kind::Conv).count(),
         13
     );
+    let global: Vec<_> = cfg
+        .layer_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &kind)| (kind == Kind::FullAttention).then_some(i))
+        .collect();
+    assert_eq!(global, [2, 6, 10, 14, 18, 22]);
     for field in [
         "/layer_types/2",
         "/rope_parameters/full_attention/partial_rotary_factor",
@@ -686,4 +693,101 @@ fn eagle_draft_rolls_back_rejections_and_preserves_greedy_tokens() {
         }
     }
     assert_eq!(result, [anchor, next, correction, bonus]);
+}
+
+#[test]
+fn demandkv_hybrid_decode_dense_sparse_and_off() {
+    let f = Fixture::new("fp16", false);
+    let mut ck = f.open();
+    let ids: Vec<_> = IDS.iter().copied().cycle().take(392).collect();
+    let decode = |c: &Checkpoint| {
+        let mut dec = c.decoder().unwrap();
+        let mut rows = vec![dec.prefill(&ids[..387]).unwrap()];
+        for &id in &ids[387..] {
+            rows.push(dec.step(id).unwrap());
+        }
+        rows.concat()
+    };
+    let reference = decode(&ck);
+    for budget in [512, 336] {
+        ck.set_demandkv(Some(crate::demandkv::Config {
+            budget,
+            cold_dir: Some(f.root.join("cold")),
+            router: None,
+        }))
+        .unwrap();
+        let got = decode(&ck);
+        close(&got[..VOCAB], &reference[..VOCAB], 0.0002);
+        let err = got
+            .iter()
+            .zip(&reference)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        eprintln!("LFM3 DemandKV budget={budget} max logit error={err:.9}");
+        close(&got, &reference, if budget == 512 { 0.0002 } else { 0.05 });
+        assert!(fs::read_dir(f.root.join("cold")).unwrap().next().is_none());
+    }
+    ck.set_demandkv(None).unwrap();
+    assert_eq!(decode(&ck), reference);
+}
+
+#[test]
+fn demandkv_warm_prefix_transfers_hybrid_state_and_cold_map() {
+    let f = Fixture::new("fp16", false);
+    let mut c = f.open();
+    c.set_demandkv(Some(crate::demandkv::Config {
+        cold_dir: Some(f.root.join("pages")),
+        ..Default::default()
+    }))
+    .unwrap();
+    let ids: Vec<_> = IDS.iter().copied().cycle().take(271).collect();
+    let mut sched = crate::scheduler::Scheduler::new(&c, 1, 512).unwrap();
+    sched.set_prefix_cache_capacity(2);
+    for (id, n, hit) in [("first", 263, 0), ("second", 271, 263)] {
+        let prompt = ids[..n].to_vec();
+        let expected = c.decoder().unwrap().greedy(&prompt).unwrap();
+        assert_eq!(sched.submit_with_cache(id, prompt, 1).unwrap(), hit);
+        let mut got = Vec::new();
+        while !sched.is_empty() {
+            for event in sched.tick().unwrap() {
+                assert!(event.error.is_none(), "{:?}", event.error);
+                got.extend(event.token);
+            }
+        }
+        assert_eq!(got, [expected]);
+    }
+    assert_eq!(sched.prefix_cache_stats().cached_tokens_read, 263);
+    let mut changed = ids;
+    changed[259] += 1;
+    changed.push(4);
+    assert_eq!(sched.submit_with_cache("changed", changed, 1).unwrap(), 0);
+}
+
+#[test]
+fn demandkv_loads_and_validates_calibrated_router_before_decode() {
+    let f = Fixture::new("fp16", false);
+    let mut c = f.open();
+    let router = f.root.join("router.json");
+    let config = crate::demandkv::Config {
+        budget: 336,
+        router: Some(router.clone()),
+        cold_dir: None,
+    };
+    let mut json = json!({"layers":[{
+        "q":vec![0.;4*32*H],"kv":vec![0.;2*32*2*H],
+        "planes":vec![[1.,0.];64],"gamma":vec![0.25;4],"decay":vec![[0.;4];4]
+    }],"distortion":[[1.,0.5,0.]]});
+    fs::write(&router, json.to_string()).unwrap();
+    c.set_demandkv(Some(config.clone())).unwrap();
+    fs::remove_file(&router).unwrap();
+    let mut dec = c.decoder().unwrap();
+    dec.advance(&vec![1; 341]).unwrap();
+    assert!(dec.step(2).unwrap().iter().all(|x| x.is_finite()));
+    assert!(dec.verify_greedy(1, &[2]).is_err());
+    assert_eq!(dec.position(), Some(342));
+    drop(dec);
+    json["layers"][0]["gamma"] = json!([-1., 1., 1., 1.]);
+    fs::write(&router, json.to_string()).unwrap();
+    c.set_demandkv(Some(config)).unwrap();
+    assert!(c.decoder().err().unwrap().contains("router"));
 }

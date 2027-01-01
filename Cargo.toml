@@ -8,6 +8,7 @@ description = "Inference-only Metal kernels for Apple Silicon"
 publish = false
 
 [dependencies]
+blake2 = "0.10.6"
 half = "2.7"
 memmap2 = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

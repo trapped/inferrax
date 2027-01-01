@@ -79,6 +79,7 @@ pub struct Decoder<'a> {
     position: Option<usize>,
     limit: usize,
     multimodal: Option<Arc<PromptMultimodal>>,
+    demand_prefill: Option<std::rc::Rc<std::cell::Cell<usize>>>,
 }
 
 impl Checkpoint {
@@ -103,11 +104,18 @@ impl Checkpoint {
         }
         let vocab = cfg["vocab_size"].as_u64().filter(|n| (1..=4_194_304).contains(n))
             .ok_or("invalid vocab_size")? as usize;
+        let demand_prefill = self.demandkv.as_ref().map(|_| std::rc::Rc::new(std::cell::Cell::new(0)));
+        if let Some(plan) = &self.demandkv {
+            plan.config.validate_mode(self.kv_cache())?;
+            if self.loop_config().mode != crate::LoopMode::Off || self.eagle.is_some() {
+                return Err("--demandkv is incompatible with inference loops and drafting".into());
+            }
+        }
         let mut state = if self.is_neutrino2() {
             State::Neutrino2(Neutrino2::new(self)?)
         } else {
             match kind {
-                "lfm3" => State::Lfm3(Box::new(Lfm3::new(self)?)),
+                "lfm3" => State::Lfm3(Box::new(Lfm3::new(self, demand_prefill.clone())?)),
                 "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
                     State::Qwen35(Qwen35::new(self)?)
                 }
@@ -122,6 +130,17 @@ impl Checkpoint {
                 _ => return Err(format!("unsupported text model_type: {kind}")),
             }
         };
+        if let (Some(plan), Some(prefill)) = (&self.demandkv, &demand_prefill) {
+            match &mut state {
+                State::Qwen4(q) => {
+                    q.install_demandkv(self, plan, prefill.clone())?;
+                    q.set_context_limit(model_max);
+                }
+                State::Qwen35(q) => q.install_demandkv(self, plan, prefill.clone())?,
+                State::Lfm3(_) => (),
+                _ => return Err("unsupported DemandKV architecture".into()),
+            }
+        }
         let vocab = match &state {
             State::Inkling2(s) => s.vocab_size(),
             State::MuseGlimmer(s) => s.vocab_size(),
@@ -174,7 +193,7 @@ impl Checkpoint {
                 }
             }
         };
-        Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None })
+        Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None, demand_prefill })
     }
 }
 
@@ -203,6 +222,7 @@ impl Decoder<'_> {
     /// so PrefixCache can rewind to a prompt boundary if the next turn mutates or strips
     /// the assistant's previous generated output (e.g. reasoning or tool-call JSON).
     pub(crate) fn snapshot_prompt(&mut self) -> Option<PromptSnapshot> {
+        if self.demand_prefill.is_some() { return None; }
         let pos = self.position?;
         if pos == 0 {
             return None;
@@ -236,6 +256,7 @@ impl Decoder<'_> {
     /// Deep-clone this live decoder's GPU state buffers into an independent decoder
     /// at the exact current position (single Metal blit). Returns `None` if unsupported.
     pub(crate) fn clone_live(&mut self) -> Option<Self> {
+        if self.demand_prefill.is_some() { return None; }
         let pos = self.position?;
         if pos == 0 {
             return None;
@@ -253,6 +274,7 @@ impl Decoder<'_> {
             position: Some(pos),
             limit: self.limit,
             multimodal: None,
+            demand_prefill: None,
         })
     }
 
@@ -367,6 +389,7 @@ impl Decoder<'_> {
         let vocab = self.vocab;
         let head = self.head().to_owned();
         let end = self.check_chunk(tokens)?;
+        if self.demand_prefill.is_some() { return Err("--demandkv does not support speculative verification".into()); }
         let start = end - tokens.len();
         let tree = crate::linear::attention::TreeMeta::from_parents(parents)?;
         let snapshot = {
@@ -460,6 +483,7 @@ impl Decoder<'_> {
     }
 
     pub(crate) fn can_verify(&mut self) -> bool {
+        if self.demand_prefill.is_some() { return false; }
         match &mut self.state {
             State::Lfm3(_) => true,
             State::Inkling2(s) => s.can_verify(),
@@ -484,6 +508,7 @@ impl Decoder<'_> {
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
+        if self.demand_prefill.is_some() { return false; }
         match &self.state {
             State::Lfm3(_) => self.checkpoint.eagle.is_some(),
             State::Inkling2(s) => s.has_mtp(),
@@ -495,6 +520,7 @@ impl Decoder<'_> {
     }
 
     pub fn enable_mtp(&mut self) -> Result<(), String> {
+        if self.demand_prefill.is_some() { return Err("--demandkv does not support MTP".into()); }
         match &mut self.state {
             State::Lfm3(s) => s.enable_eagle(self.checkpoint),
             State::Inkling2(s) => s.enable_mtp(self.checkpoint),
@@ -534,6 +560,9 @@ impl Decoder<'_> {
     ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
+        if first.demand_prefill.is_some() {
+            return rows.iter().map(|_| Err("--demandkv does not support speculative verification".into())).collect();
+        }
         if matches!(first.state, State::Lfm3(_)) {
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) || capture_layers.is_some() {
@@ -850,6 +879,10 @@ impl Decoder<'_> {
 
     fn begin_chunk(&mut self, tokens: &[u32]) -> Result<usize, String> {
         let end = self.check_chunk(tokens)?;
+        if let Some(prefill) = &self.demand_prefill {
+            if self.multimodal.is_some() { return Err("--demandkv supports text only".into()); }
+            prefill.set(if tokens.len() > 1 { end } else { 0 });
+        }
         // A projection error can leave different layers at different positions.
         // Only a completely successful call makes this decoder reusable.
         self.position = None;

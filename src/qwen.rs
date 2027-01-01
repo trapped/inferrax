@@ -24,8 +24,9 @@ struct DeltaState {
     memory: Vec<f32>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct KvState {
+    demand: Option<Box<crate::demandkv::Layer>>,
     keys: Vec<f32>,
     values: Vec<f32>,
     qsa_raw_k: Vec<f32>,
@@ -549,6 +550,29 @@ impl FullConfig {
     }
 }
 
+// Use the shared projection/gate path for global attention. Linear layers
+// keep their original recurrent state, including resident Metal blocks.
+pub(crate) fn install_demandkv<'a>(
+    c: &Checkpoint, plan: &crate::demandkv::Plan,
+    layers: impl Iterator<Item=&'a mut Layer>, prefill: std::rc::Rc<std::cell::Cell<usize>>,
+) -> Result<(), String> {
+    let full: Vec<_> = layers.filter(|l| !l.is_linear()).collect();
+    let cfg = FullConfig::new(c.text(), "DemandKV")?;
+    let shape = crate::demandkv::Shape {
+        nq: cfg.nq, nk: cfg.nk, d: cfg.d, pairs: cfg.rotary / 2,
+        stride: (cfg.rotary / 2).max(1), theta: cfg.theta,
+        long: c.text()["max_position_embeddings"].as_u64().unwrap_or(0) > 131072,
+    };
+    let states = plan.layers(shape, full.len(), prefill)?;
+    for (layer, paged) in full.into_iter().zip(states) {
+        layer.attention = Attention::Full {
+            config: FullConfig::new(c.text(), &layer.base)?,
+            state: KvState { demand: Some(Box::new(paged)), ..Default::default() },
+        };
+    }
+    Ok(())
+}
+
 fn full_attention(
     c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
     state: &mut KvState, offset: f32,
@@ -574,12 +598,28 @@ fn full_attention(
     width("v_proj", &v, kv_width)?;
     width("q_norm", &qw, d)?;
     width("k_norm", &kw, d)?;
-    if state.keys.len() != product(pos, kv_width)? || state.values.len() != state.keys.len() {
+    if state.demand.is_none() && (state.keys.len() != product(pos, kv_width)? || state.values.len() != state.keys.len()) {
         return Err(format!("{base}: inconsistent KV cache at position {pos}"));
     }
     for head in k.chunks_exact_mut(d) {
         rms(head, &kw, eps, offset);
         rotate(head, rotary, theta, pos);
+    }
+    if let Some(paged) = &mut state.demand {
+        paged.append(pos, &k, &v)?;
+        let mut queries = Vec::with_capacity(nq * d);
+        for packed in qg.chunks_exact_mut(stride) {
+            let q = &mut packed[..d];
+            rms(q, &qw, eps, offset);
+            rotate(q, rotary, theta, pos);
+            queries.extend_from_slice(q);
+        }
+        let mut out = vec![0.; nq * d];
+        paged.attend(&queries, &mut out)?;
+        for (head, packed) in out.chunks_exact_mut(d).zip(qg.chunks_exact(stride)) {
+            for (val, g) in head.iter_mut().zip(&packed[d..]) { *val *= sigmoid(*g); }
+        }
+        return bias("o", c.linear(&format!("{base}.o_proj"), &out)?);
     }
     state.keys.extend(k);
     state.values.extend(v);
@@ -1041,11 +1081,18 @@ mod tests {
         let c = unsafe { Checkpoint::open(&dir) }.unwrap();
         let mut decoder = c.decoder().unwrap();
         // Uniform attention over cached values [1] then [1,0], gates both 1/2.
+        // SAFETY: the same immutable fixture remains mapped through both decoders.
+        let mut paged = unsafe { Checkpoint::open(&dir) }.unwrap();
+        paged.set_demandkv(Some(Default::default())).unwrap();
+        let mut demand_decoder = paged.decoder().unwrap();
         for (token, y) in [(0, [1.5,0.5]), (1, [0.25,1.25])] {
             let logits = decoder.step(token).unwrap();
+            assert_eq!(demand_decoder.step(token).unwrap(), logits);
             let scale = (dot(&y,&y) / 2. + 0.5).sqrt();
             for (v, expected) in logits.iter().zip(y) { assert!((v - expected / scale).abs() < 1e-5); }
         }
+        drop(demand_decoder);
+        drop(paged);
         let cfg = json!({"model_type":"qwen4_moe_text", "num_experts":2, "num_experts_per_tok":1,
             "layer_types":["indexed_attention","linear_attention"], "output_gate_type":"sigmoid",
             "linear_conv_kernel_dim":2, "linear_num_key_heads":1, "linear_num_value_heads":2,

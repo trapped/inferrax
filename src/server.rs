@@ -54,6 +54,7 @@ pub struct ServerConfig {
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub reframe: Option<crate::reframe::Config>,
+    pub demandkv: Option<crate::demandkv::Config>,
     /// Maximum concurrently active sequences (concurrency / `--cc`).
     pub max_sequences: usize,
     /// Maximum context length per request (`--max-model-len`).
@@ -212,6 +213,7 @@ impl ServerConfig {
             shared_cache_explicit: false,
             expert_cache_bytes: default_expert_cache_bytes(),
             reframe: None,
+            demandkv: None,
             max_sequences: 8,
             max_model_len: None,
             token_budget: 24576,
@@ -2932,6 +2934,13 @@ impl Server {
     /// Checkpoint and draft checkpoint files must remain immutable for the lifetime of the server.
     pub unsafe fn start(config: ServerConfig) -> Result<Self, String> {
         crate::clear_interrupt();
+        if let Some(demand) = &config.demandkv {
+            if config.reframe.is_some() || config.draft_dir.is_some() || config.lookahead != 0 {
+                return Err("--demandkv is incompatible with --reframe, drafting and nonzero --lookahead".into());
+            }
+            demand.validate()?;
+            demand.validate_mode(config.kv_cache)?;
+        }
         if config.reframe.is_some() && (config.draft_dir.is_some() || config.lookahead != 0 || config.prefix_cache_entries != 0) {
             return Err("ReFrame requires drafting and prefix caching disabled".into());
         }
@@ -2993,6 +3002,7 @@ impl Server {
                         model.preflight_expert_slab()?;
                     }
                     model.set_kv_cache(cfg_for_thread.kv_cache);
+                    model.set_demandkv(cfg_for_thread.demandkv.clone())?;
                     let eos_ids = model.eos_ids().to_vec();
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
@@ -3092,7 +3102,7 @@ impl Server {
                         )
                     }
                     None => {
-                        let mut effective_lookahead = if cfg_for_thread.lookahead_explicit {
+                        let mut effective_lookahead = if cfg_for_thread.lookahead_explicit || cfg_for_thread.demandkv.is_some() {
                             cfg_for_thread.lookahead
                         } else if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead

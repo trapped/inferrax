@@ -1,4 +1,4 @@
-//! LFM3 hybrid decoder. One Metal tape per chunk, with independent convolution
+//! LFM3 hybrid decoder. By default one Metal tape per chunk, with independent convolution
 //! history and KV storage per sequence. Ordinary prefill returns only the last row.
 mod eagle;
 mod loopres;
@@ -7,7 +7,7 @@ use crate::{
     linear::{Linear, NativeProjection},
     ops::{
         OpsAttnParams, OpsBuf, OpsBuffer, OpsTape,
-        kv::{LayerCache, kv_mode_id},
+        kv::{LayerCache, PrefillStage, kv_mode_id},
     },
 };
 pub(crate) use eagle::Eagle;
@@ -115,6 +115,11 @@ impl Config {
     }
 }
 
+enum AttentionCache {
+    Resident(LayerCache),
+    Demand(Box<crate::demandkv::Layer>),
+}
+
 enum Operator {
     Conv {
         input: NativeProjection,
@@ -129,7 +134,7 @@ enum Operator {
         q_norm: OpsBuffer,
         k_norm: OpsBuffer,
         window: usize,
-        cache: LayerCache,
+        cache: AttentionCache,
     },
 }
 struct Layer {
@@ -199,7 +204,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(gpu: &Linear, cfg: &Config) -> Result<Self, String> {
+    fn new(gpu: &Linear, cfg: &Config, demand: bool) -> Result<Self, String> {
         let d = cfg.hidden_size;
         let f = cfg.intermediate_size;
         let kv = cfg.num_key_value_heads * cfg.head_dim;
@@ -210,11 +215,11 @@ impl Scratch {
             x: OpsBuffer::new(gpu, CHUNK * d * 4, true)?,
             norm: OpsBuffer::new(gpu, CHUNK * d * 4, true)?,
             branch: rows(d)?,
-            q_or_conv: rows(3 * d)?,
-            k: rows(kv)?,
-            v: rows(kv)?,
+            q_or_conv: OpsBuffer::new(gpu, CHUNK * 3 * d * 4, demand)?,
+            k: OpsBuffer::new(gpu, CHUNK * kv * 4, demand)?,
+            v: OpsBuffer::new(gpu, CHUNK * kv * 4, demand)?,
             gate: rows(cfg.num_attention_heads)?,
-            mixed: rows(d)?,
+            mixed: OpsBuffer::new(gpu, CHUNK * d * 4, demand)?,
             left: rows(f)?,
             right: rows(f)?,
             half: OpsBuffer::new(gpu, CHUNK * d.max(f) * 2, false)?,
@@ -243,7 +248,10 @@ fn upload(gpu: &Linear, data: &[f32]) -> Result<OpsBuffer, String> {
 }
 
 impl Lfm3 {
-    pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
+    pub(crate) fn new(
+        c: &Checkpoint,
+        prefill: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+    ) -> Result<Self, String> {
         let cfg = Config::parse(c.text())?;
         let d = cfg.hidden_size;
         let h = cfg.head_dim;
@@ -282,6 +290,28 @@ impl Lfm3 {
             let core = lp.edge..cfg.num_hidden_layers - lp.edge;
             visits.splice(core.clone(), core.clone().chain(core.clone()).chain(core));
         }
+        let mut demand = if let (Some(plan), Some(prefill)) = (&c.demandkv, prefill) {
+            let count = visits
+                .iter()
+                .filter(|&&i| cfg.layer_types[i] == Kind::FullAttention)
+                .count();
+            plan.layers(
+                crate::demandkv::Shape {
+                    nq: cfg.num_attention_heads,
+                    nk: cfg.num_key_value_heads,
+                    d: h,
+                    pairs: h / 4,
+                    stride: h / 2,
+                    theta: 1e6,
+                    long: cfg.max_position_embeddings > 131072,
+                },
+                count,
+                prefill,
+            )?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
         let mut layers = Vec::new();
         for i in visits {
             let kind = cfg.layer_types[i];
@@ -317,14 +347,19 @@ impl Lfm3 {
                         q_norm: norm(&format!("{a}.q_norm"), h)?,
                         k_norm: norm(&format!("{a}.k_norm"), h)?,
                         window,
-                        cache: LayerCache::new(
-                            gpu,
-                            cfg.num_key_value_heads,
-                            h,
-                            window,
-                            kv_mode_id(c.kv_cache()),
-                            CHUNK,
-                        )?,
+                        cache: if window == 0 && c.demandkv.is_some() {
+                            let paged = demand.next().ok_or("missing DemandKV layer")?;
+                            AttentionCache::Demand(Box::new(paged))
+                        } else {
+                            AttentionCache::Resident(LayerCache::new(
+                                gpu,
+                                cfg.num_key_value_heads,
+                                h,
+                                window,
+                                kv_mode_id(c.kv_cache()),
+                                CHUNK,
+                            )?)
+                        },
                     },
                     proj(&format!("{a}.o_proj"), d, d)?,
                 )
@@ -350,7 +385,7 @@ impl Lfm3 {
             .collect();
         OpsBuffer::zero_many(gpu, &histories);
         Ok(Self {
-            scratch: Scratch::new(gpu, &cfg)?,
+            scratch: Scratch::new(gpu, &cfg, c.demandkv.is_some())?,
             cfg,
             layers,
             recurrence,
@@ -373,6 +408,15 @@ impl Lfm3 {
         let s = &mut self.scratch;
         let tape = &mut self.tape;
         let end = pos + tokens.len();
+        let mut stage = if c.demandkv.is_some() && tokens.len() > 1 {
+            Some(PrefillStage::new(
+                gpu,
+                end,
+                self.cfg.num_key_value_heads * self.cfg.head_dim,
+            )?)
+        } else {
+            None
+        };
         let output_rows = if all { tokens.len() } else { 1 };
         for chunk in tokens.chunks(CHUNK) {
             if crate::interrupted() {
@@ -389,7 +433,11 @@ impl Lfm3 {
             tape.clear();
             let visits = self.layers.len();
             for (i, layer) in self.layers.iter_mut().enumerate() {
-                if let Operator::Attention { cache, .. } = &mut layer.op {
+                if let Operator::Attention {
+                    cache: AttentionCache::Resident(cache),
+                    ..
+                } = &mut layer.op
+                {
                     cache.ensure_cap(gpu, pos + n, pos)?;
                 }
                 let core = self
@@ -397,7 +445,7 @@ impl Lfm3 {
                     .as_ref()
                     .filter(|lp| i >= lp.edge && i < visits - lp.edge);
                 let read = core.map(|lp| (lp, 2 * (i - lp.edge)));
-                layer.record(tape, s, &self.cfg, pos, n, read);
+                layer.record(gpu, tape, s, &self.cfg, pos, n, read, stage.as_mut())?;
                 if pos + n == end {
                     if let Some(taps) = &self.taps {
                         let src = read.map_or(s.x.as_buf(), |(lp, j)| lp.output(j + 1));
@@ -431,14 +479,16 @@ impl Lfm3 {
 
 impl Layer {
     fn record(
-        &self,
+        &mut self,
+        gpu: &Linear,
         tape: &mut OpsTape,
-        s: &Scratch,
+        s: &mut Scratch,
         cfg: &Config,
         pos: usize,
         n: usize,
         read: Option<(&LoopRes, usize)>,
-    ) {
+        stage: Option<&mut PrefillStage>,
+    ) -> Result<(), String> {
         let d = cfg.hidden_size;
         let eps = cfg.norm_eps;
         let x = s.x.as_buf();
@@ -453,7 +503,7 @@ impl Layer {
             lp.read(tape, j, x, n);
         }
         tape.rms_norm(x, None, Some(self.op_norm.as_buf()), norm, n, d, eps, 0.);
-        match &self.op {
+        match &mut self.op {
             Operator::Conv {
                 input,
                 kernel,
@@ -497,43 +547,70 @@ impl Layer {
                         Some(rope.table.as_buf()),
                     );
                 }
-                let params = OpsAttnParams {
+                let mut params = OpsAttnParams {
                     count: n as u32,
                     base_pos: pos as u32,
                     nq: nq as u32,
                     nk: nk as u32,
                     head_dim: h as u32,
-                    kv_cap: cache.kv_cap as u32,
+                    kv_cap: 0,
                     sliding: *window as u32,
                     d_rel: 0,
                     rel_extent: 0,
                     has_sink: 0,
                     has_gate: 0,
-                    kv_int8: cache.kv_mode,
+                    kv_int8: 0,
                     scale: 1. / (h as f32).sqrt(),
                     splits: SPLITS as u32,
                     k_clip_thresh: 0.,
                     v_norm_eps: 0.,
                 };
-                let (kc, vc) = (cache.k_cache.as_buf(), cache.v_cache.as_buf());
-                let ks = cache.k_scales.as_ref().map(OpsBuffer::as_buf);
-                let vs = cache.v_scales.as_ref().map(OpsBuffer::as_buf);
-                tape.kv_write(kb, vb, kc, vc, ks, vs, params);
-                tape.attn_flash(
-                    qbuf,
-                    kc,
-                    vc,
-                    ks,
-                    vs,
-                    None,
-                    None,
-                    None,
-                    None,
-                    mixed,
-                    Some(s.part_ml.as_buf()),
-                    Some(s.part_o.as_buf()),
-                    params,
-                );
+                let buffers = match cache {
+                    AttentionCache::Resident(cache) => {
+                        params.kv_cap = cache.kv_cap as u32;
+                        params.kv_int8 = cache.kv_mode;
+                        let (kc, vc) = (cache.k_cache.as_buf(), cache.v_cache.as_buf());
+                        let ks = cache.k_scales.as_ref().map(OpsBuffer::as_buf);
+                        let vs = cache.v_scales.as_ref().map(OpsBuffer::as_buf);
+                        tape.kv_write(kb, vb, kc, vc, ks, vs, params);
+                        Some((kc, vc, ks, vs))
+                    }
+                    AttentionCache::Demand(paged) => {
+                        // The tape also consumes the prior layer's staging
+                        // buffers. Wait before CPU access or reuse.
+                        tape.execute(gpu, &[])?;
+                        tape.clear();
+                        let count = n * nk * h;
+                        paged.append(pos, s.k.as_slice(count), s.v.as_slice(count))?;
+                        if let Some(stage) = stage {
+                            paged.profile(&s.q_or_conv.as_slice(n * d)[(n - 1) * d..])?;
+                            let len = (pos + n) * nk * h;
+                            paged.stage(stage.k.as_mut_slice(len), stage.v.as_mut_slice(len));
+                            params.kv_cap = stage.capacity as u32;
+                            Some((stage.k.as_buf(), stage.v.as_buf(), None, None))
+                        } else {
+                            paged.attend(s.q_or_conv.as_slice(d), s.mixed.as_mut_slice(d))?;
+                            None
+                        }
+                    }
+                };
+                if let Some((kc, vc, ks, vs)) = buffers {
+                    tape.attn_flash(
+                        qbuf,
+                        kc,
+                        vc,
+                        ks,
+                        vs,
+                        None,
+                        None,
+                        None,
+                        None,
+                        mixed,
+                        Some(s.part_ml.as_buf()),
+                        Some(s.part_o.as_buf()),
+                        params,
+                    );
+                }
                 tape.sigmoid_gate_mul(mixed, gb, n * d, h);
             }
         }
@@ -575,6 +652,7 @@ impl Layer {
                 eps,
             );
         }
+        Ok(())
     }
 }
 

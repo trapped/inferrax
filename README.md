@@ -60,6 +60,22 @@ Or connect any client manually to a running server (`--config-only` writes the h
 ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY="" claude --model Qwen4-35B-A3B
 ```
 
+### Demand-paged attention
+
+[DemandKV](https://arxiv.org/abs/2612.35756) is opt-in for text generation, chat and serving with LFM3, Qwen4 and Qwen3.5/Next. It pages global attention only. LFM3-1.7B keeps its five sliding windows and thirteen convolution histories unchanged.
+
+```bash
+./target/release/inferrax serve --model ./lfm3 --demandkv --demandkv-budget 1024 --demandkv-cold-dir ./kv
+```
+
+- `--demandkv` keeps full FP16 KV history in RAM. `--demandkv-cold-dir PATH` uses temporary, memory-mapped files on that volume. Cached conversations reuse exact sequence extensions.
+- `--demandkv-budget N` sets the mean tokens per global layer and KV head (default 1024, multiple of 16, minimum 320 including 64 sink and 256 recent tokens). Multi-token prefill stays dense. Decode scores a 68-byte INT8 index per token and KV head and caches four-token pages.
+- `--demandkv-router PATH` loads calibrated JSON. Without it, a deterministic signed projection requires no training. Without distortion curves, the first long prefill supplies a single-query L1 estimate for water-filling.
+
+The optional JSON contains a `layers` array in global layer execution order. Each entry has flat row-major `q` [query heads, M, D] and `kv` [KV heads, M, 2D] arrays, 16 `planes` pairs [a,b] per query head, one positive `gamma` per query head and one four-element `decay` array per query head. D is head width and M is 32 (64 with empty `planes` for NoPE). Optional top-level `distortion` holds one L1 error curve per layer sampled at 320, 336, 352, … tokens.
+
+Routing, paging and sparse attention run in Rust on the CPU. LFM3 uses a shared Metal prefill buffer, and Qwen uses its unfused attention path in place of QSA. Expect synchronization overhead and possible changes to generated tokens. Automatic drafting is disabled. Explicit drafts, positive lookahead, quantized KV, vision and ReFrame are incompatible.
+
 ### Elastic expert and KV memory
 
 [ReFrame](https://arxiv.org/abs/2612.41967) is opt-in for resident Qwen4 serving. For example, to allow up to two concurrent slab loans, run

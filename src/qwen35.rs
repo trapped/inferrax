@@ -587,6 +587,12 @@ fn norm_offset(c: &Checkpoint, layers: &[Layer]) -> Result<f32, String> {
 }
 
 impl Qwen35 {
+    pub(crate) fn install_demandkv(&mut self, c: &Checkpoint, plan: &crate::demandkv::Plan,
+        prefill: std::rc::Rc<std::cell::Cell<usize>>) -> Result<(), String>
+    {
+        crate::qwen::install_demandkv(c, plan, self.layers.iter_mut(), prefill)
+    }
+
     pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
         let cfg = c.text();
         let model = ["language_model.model", "model.language_model", "model"].into_iter()
@@ -606,10 +612,14 @@ impl Qwen35 {
             return Err("invalid Qwen layer count or layer_types length".into());
         }
         let layers = (0..n).map(|i| Layer::new(c, model, i)).collect::<Result<Vec<_>, _>>()?;
-        let offset = norm_offset(c, &layers)?;
+        let offset = if c.demandkv.is_some() && layers.iter().all(|l| !l.is_linear()) {
+            1. // HF Qwen RMSNorm convention for dense-only configurations
+        } else { norm_offset(c, &layers)? };
         let eps_val = eps(cfg)?;
         let hidden = dim(cfg, "hidden_size")?;
-        let gpu = GpuQwen35::try_new(c, model, &head, &layers, offset, eps_val, hidden)?;
+        let gpu = if c.demandkv.is_some() { None } else {
+            GpuQwen35::try_new(c, model, &head, &layers, offset, eps_val, hidden)?
+        };
         Ok(Self {
             model, head, layers, gpu, offset, eps: eps_val, width: hidden, rope_delta: 0,
         })

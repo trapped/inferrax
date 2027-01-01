@@ -165,6 +165,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     ) = (None, None, None);
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
+    let mut demand = inferrax::cli::DemandArgs::default();
     let mut kv_cache: Option<KvCacheMode> = None;
     let mut wsp_path: Option<String> = None;
     let mut wsp_scale: f32 = 1.0;
@@ -228,6 +229,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 }
                 act_quant = Some(ActQuantMode::parse(next_val(&mut i)?)?);
             }
+            opt if opt.starts_with("--demandkv") => demand.parse(raw_args, &mut i)?,
             "--kv-cache" => {
                 if kv_cache.is_some() {
                     return Err(format!("duplicate {flag}"));
@@ -378,6 +380,9 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         }
         i += 1;
     }
+    let demandkv = demand.finish(false, draft_spec.is_some() || draft_fmt.is_some() || draft_clip.is_some()
+        || lookahead.unwrap_or(0) != 0, kv_cache.unwrap_or(KvCacheMode::Fp16))?;
+    no_draft |= demandkv.is_some();
     let args = positional.as_slice();
     let start = Instant::now();
     let resolved = resolve_cli_model(
@@ -421,6 +426,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         );
         model.set_wsp_adapter(Some(std::sync::Arc::new(ad)));
     }
+    model.set_demandkv(demandkv)?;
     model.set_loop_config(loop_cfg);
     model.set_draft_min_prob(draft_min_prob);
     model.set_moe_top_p(moe_top_p);
@@ -1279,6 +1285,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         model.set_shared_cache_bytes(effective_shared);
         if model_type != "lfm3" { model.set_expert_cache_bytes(expert_bytes)?; }
         model.set_kv_cache(kv_cache);
+        model.set_demandkv(args.demandkv.clone())?;
         if model_type == "mistral_large5" {
             model.preflight_expert_slab()?;
         }

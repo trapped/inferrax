@@ -3,6 +3,7 @@
 mod checkpoint;
 pub mod cli;
 mod decoder;
+pub mod demandkv;
 pub mod dflash2;
 mod dspark;
 mod experts;

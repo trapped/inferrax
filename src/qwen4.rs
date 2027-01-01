@@ -429,6 +429,12 @@ fn ple_layers(cfg: &Value, count: usize) -> Result<Vec<bool>, String> {
 }
 
 impl Qwen4 {
+    pub(crate) fn install_demandkv(&mut self, c: &Checkpoint, plan: &crate::demandkv::Plan,
+        prefill: std::rc::Rc<std::cell::Cell<usize>>) -> Result<(), String>
+    {
+        qwen::install_demandkv(c, plan, self.layers.iter_mut().map(|l| &mut l.block), prefill)
+    }
+
     pub(crate) fn kv_layers(&mut self) -> Result<Vec<&mut State>, String> {
         let layers = self.layers.iter_mut().map(|layer| layer.block.resident_state())
             .collect::<Option<Vec<_>>>().ok_or("ReFrame requires resident Qwen4 attention")?;

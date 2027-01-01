@@ -3037,3 +3037,47 @@ fn reframe_waiter_can_borrow_newly_available_slab_before_leader_finishes() {
     assert_sequence(&events, "a", &reference(&c, &[0], 4));
     assert_sequence(&events, "b", &reference(&c, &[1], 4));
 }
+
+#[test]
+fn demandkv_qwen4_global_attention_preserves_short_prompt_and_continuation() {
+    for routed in [false, true] {
+        let f = Fixture::build(true, routed);
+        let mut c = f.open();
+        let run = |c: &inferrax::Checkpoint| {
+            let mut d = c.decoder().unwrap();
+            let mut logits = d.prefill(&[0, 1, 0, 1, 1, 0, 0, 1, 0]).unwrap();
+            logits.extend(d.step(1).unwrap());
+            logits
+        };
+        let expected = run(&c);
+        c.set_demandkv(Some(Default::default())).unwrap();
+        let got = run(&c);
+        for (x, y) in got.iter().zip(expected) {
+            assert!((x - y).abs() < 0.002, "{x} vs {y}");
+        }
+    }
+}
+
+#[test]
+fn demandkv_qwen4_sparse_decode_beyond_original_indexer_budget() {
+    let f = Fixture::new(false);
+    let path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["text_config"]["max_position_embeddings"] = json!(512);
+    fs::write(&path, cfg.to_string()).unwrap();
+    let mut c = f.open();
+    assert_eq!(c.decoder().unwrap().context_limit(), 32);
+    c.set_demandkv(Some(inferrax::demandkv::Config {
+        budget: 336,
+        ..Default::default()
+    })).unwrap();
+    let mut paged = c.decoder().unwrap();
+    let prompt: Vec<_> = (0..365).map(|i| (i / 5) % 2).collect();
+    paged.advance(&prompt).unwrap();
+    let out = paged.step(1).unwrap();
+    assert_eq!(paged.position(), Some(366));
+    assert!(out.iter().all(|v| v.is_finite()));
+    drop(paged);
+    c.set_demandkv(None).unwrap();
+    assert_eq!(c.decoder().unwrap().context_limit(), 32);
+}

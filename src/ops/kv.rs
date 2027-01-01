@@ -107,3 +107,23 @@ pub(crate) fn kv_mode_id(mode: KvCacheMode) -> u32 {
         KvCacheMode::Qjl2 => 5,
     }
 }
+
+/// Shared FP16 staging for one global attention layer. The caller drains the
+/// previous tape before recycling these buffers for the next layer.
+pub(crate) struct PrefillStage {
+    pub k: OpsBuffer,
+    pub v: OpsBuffer,
+    pub capacity: usize,
+}
+
+impl PrefillStage {
+    pub fn new(gpu: &Linear, tokens: usize, width: usize) -> Result<Self, String> {
+        let capacity = tokens.next_power_of_two();
+        let bytes = capacity * width * 2;
+        Ok(Self {
+            k: OpsBuffer::new(gpu, bytes, true)?,
+            v: OpsBuffer::new(gpu, bytes, true)?,
+            capacity,
+        })
+    }
+}

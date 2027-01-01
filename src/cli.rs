@@ -205,6 +205,46 @@ fn take_val<'a>(
     }
 }
 
+/// Shared by the server, chat and generation commands.
+#[derive(Default)]
+pub struct DemandArgs {
+    enabled: bool,
+    options: bool,
+    config: crate::demandkv::Config,
+}
+
+impl DemandArgs {
+    pub fn parse(&mut self, args: &[String], i: &mut usize) -> Result<(), String> {
+        let (flag, eq) = split_flag(&args[*i]);
+        if flag == "--demandkv" {
+            self.enabled = parse_bool_flag(flag, eq)?;
+            return Ok(());
+        }
+        let val = take_val(args, i, flag, eq)?;
+        if val.is_empty() || val.starts_with("--") { return Err(format!("{flag} requires a value")); }
+        self.options = true;
+        match flag {
+            "--demandkv-budget" => self.config.budget = parse_token_count(flag, val, 1_048_576)?,
+            "--demandkv-cold-dir" => self.config.cold_dir = Some(val.into()),
+            "--demandkv-router" => self.config.router = Some(val.into()),
+            _ => return Err(format!("unknown option: {flag}")),
+        }
+        Ok(())
+    }
+
+    pub fn finish(self, reframe: bool, drafting: bool, kv: KvCacheMode) -> Result<Option<crate::demandkv::Config>, String> {
+        if !self.enabled {
+            if self.options { return Err("DemandKV options require --demandkv".into()); }
+            return Ok(None);
+        }
+        if reframe { return Err("--demandkv is incompatible with --reframe".into()); }
+        if drafting { return Err("--demandkv is incompatible with drafting and nonzero --lookahead".into()); }
+        self.config.validate()?;
+        self.config.validate_mode(kv)?;
+        Ok(Some(self.config))
+    }
+}
+
 fn parse_lookahead(flag: &str, val: &str) -> Result<usize, String> {
     let n: usize = val
         .parse()
@@ -241,6 +281,7 @@ pub struct ServeArgs {
     pub default_thinking: String,
     pub prefix_cache_entries: usize,
     pub kv_cache: KvCacheMode,
+    pub demandkv: Option<crate::demandkv::Config>,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
     pub plain_mode: bool,
@@ -267,6 +308,7 @@ impl ServeArgs {
         cfg.shared_cache_explicit = self.shared_cache_explicit;
         cfg.expert_cache_bytes = self.expert_cache_bytes;
         cfg.reframe = self.reframe;
+        cfg.demandkv = self.demandkv.clone();
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
         cfg.token_budget = self.token_budget;
@@ -293,6 +335,7 @@ pub struct ChatArgs {
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub kv_cache: KvCacheMode,
+    pub demandkv: Option<crate::demandkv::Config>,
     pub max_model_len: Option<usize>,
     pub max_tokens: usize,
     pub lookahead: usize,
@@ -522,6 +565,7 @@ fn parse_serve_args_with_harness(
     let mut elastic = false;
     let mut reframe = crate::reframe::Config::default();
     let mut reframe_options = false;
+    let mut demand = DemandArgs::default();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
@@ -651,6 +695,7 @@ fn parse_serve_args_with_harness(
                     .parse()
                     .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
             }
+            opt if opt.starts_with("--demandkv") => demand.parse(args, &mut i)?,
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 kv_cache = KvCacheMode::parse(val)?;
@@ -686,6 +731,8 @@ fn parse_serve_args_with_harness(
         None => resolve_harness(&harness)?.default_thinking().to_owned(),
     };
 
+    let demandkv = demand.finish(elastic, draft.is_some() || lookahead != 0 || draft_format_explicit || draft_clip.is_some(), kv_cache)?;
+    no_draft |= demandkv.is_some();
     if reframe_options && !elastic {
         return Err("ReFrame options require --reframe".into());
     }
@@ -720,6 +767,7 @@ fn parse_serve_args_with_harness(
         default_thinking,
         prefix_cache_entries,
         kv_cache,
+        demandkv,
         target_quant,
         act_quant,
         plain_mode,
@@ -736,6 +784,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut shared_cache_bytes: usize = 2048 << 20;
     let mut shared_cache_explicit = false;
     let mut expert_cache_bytes: usize = default_expert_cache_bytes();
+    let mut demand = DemandArgs::default();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut max_model_len: Option<usize> = None;
     let mut max_tokens: usize = 2048;
@@ -829,6 +878,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             "--system" => {
                 system_prompt = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
             }
+            opt if opt.starts_with("--demandkv") => demand.parse(args, &mut i)?,
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 kv_cache = KvCacheMode::parse(val)?;
@@ -859,12 +909,15 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
         "missing model path or Hugging Face repo (pass --model <PATH|ORG/REPO> or positional <MODEL_DIR>)"
             .to_owned()
     })?;
+    let demandkv = demand.finish(false, draft.is_some() || lookahead != 0 || draft_format_explicit || draft_clip.is_some(), kv_cache)?;
+    no_draft |= demandkv.is_some();
     Ok(ChatArgs {
         model,
         shared_cache_bytes,
         shared_cache_explicit,
         expert_cache_bytes,
         kv_cache,
+        demandkv,
         max_model_len,
         max_tokens,
         lookahead,

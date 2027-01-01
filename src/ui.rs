@@ -1919,6 +1919,13 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
         format!("    {lhs}{} {desc}\n", " ".repeat(pad))
     };
 
+    let demand_flags = |s: &mut String| {
+        s.push_str(&flag("--demandkv", "Page global KV for text-only LFM3 and Qwen (disables drafting)"));
+        s.push_str(&flag("--demandkv-budget <tokens>", "Mean global budget (default 1024, minimum 320, multiple of 16)"));
+        s.push_str(&flag("--demandkv-cold-dir <path>", "Use file-backed KV instead of host RAM"));
+        s.push_str(&flag("--demandkv-router <path>", "Calibrated router JSON"));
+    };
+
     match cmd {
         "serve" | "launch" => {
             s.push_str(&format!(
@@ -1956,6 +1963,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
+            demand_flags(&mut s);
             s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16; turbo3/polar3/qjl2 <3.2 bpw)"));
             s.push_str(&flag("--reframe, --elastic-memory", "Resident Qwen4 elastic expert/KV slabs (disables drafting and prefix reuse)"));
             s.push_str(&flag("--reframe-kv-frames <N>", "Shared KV slabs (default: one maximum-length sequence)"));
@@ -2039,6 +2047,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: 2048)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
+            demand_flags(&mut s);
             s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16; turbo3/polar3/qjl2 <3.2 bpw)"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
             s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
@@ -2060,6 +2069,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format (mxfp4, nvfp4, int4, int8, bf16, fp16, native)"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            demand_flags(&mut s);
             s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision (default: fp16)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
@@ -2084,6 +2094,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive throughput depth (auto) or fixed probability clip"));
             s.push_str(&flag("--lookahead <N>", "Max draft window"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format"));
+            demand_flags(&mut s);
             s.push_str(&flag("--kv-cache <fp16|int8|int4|turbo3|polar3|qjl2>", "GQA KV cache precision"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
