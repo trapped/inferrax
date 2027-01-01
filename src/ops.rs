@@ -395,7 +395,7 @@ pub(crate) struct OpsBatchAttnParams {
     pub eps: f32,
     pub rope_theta: f32,
     pub scale: f32,
-    pub pad0: f32,
+    pub auto_gain: u32,
 }
 
 #[repr(C)]
@@ -498,6 +498,7 @@ const OP_NORM_RESID_NORM: u32 = 48;
 const OP_BATCH_ATTN_STAGE: u32 = 49;
 const OP_LFM3_CONV: u32 = 50;
 const OP_LOOP_READ: u32 = 51;
+const OP_QUERY_GAIN: u32 = 52;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -529,12 +530,17 @@ unsafe extern "C" {
 /// Reusable single-command-buffer op tape builder.
 #[derive(Default)]
 pub(crate) struct OpsTape {
+    pub temperature: crate::AttentionTemperature,
     cmds: Vec<OpsCmd>,
     extra_projs: Vec<NativeProjection>,
     extra_bufs: Vec<OpsBuf>,
 }
 
 impl OpsTape {
+    pub fn with_temperature(temperature: crate::AttentionTemperature) -> Self {
+        Self { temperature, ..Default::default() }
+    }
+
     pub fn clear(&mut self) {
         self.cmds.clear();
         self.extra_projs.clear();
@@ -639,6 +645,11 @@ impl OpsTape {
     ) {
         let bstart = self.extra_bufs.len();
         self.extra_bufs.extend_from_slice(kv_resources);
+        let mut params = params;
+        if params.sliding == 0 {
+            params.scale *= self.temperature.gain;
+            params.auto_gain = u32::from(self.temperature.auto);
+        }
         let mut c = Self::blank(OP_BATCH_ATTN_STAGE);
         c.count = params.total_rows;
         c.aux_u32 = kv_resources.len() as u32;
@@ -1639,6 +1650,22 @@ impl OpsTape {
         tree_meta: Option<OpsBuf>,
         params: OpsAttnParams,
     ) {
+        let mut params = params;
+        if params.sliding == 0 {
+            let temp = self.temperature;
+            if temp.auto && params.count > 1 && params.base_pos + params.count - 1 > 16384 {
+                // A scalar scale cannot represent a span crossing the threshold.
+                // Apply the position-dependent factor to Q before FlashAttention.
+                let mut gain = Self::blank(OP_QUERY_GAIN);
+                gain.b[0] = q_buf;
+                gain.b[1] = tree_meta.unwrap_or(OpsBuf::NULL);
+                gain.p = OpsParamsUnion { attn: params };
+                self.cmds.push(gain);
+                params.scale *= temp.gain;
+            } else {
+                params.scale *= temp.at(params.base_pos as usize);
+            }
+        }
         let mut c = Self::blank(OP_ATTN_FLASH);
         c.b[0] = q_buf;
         c.b[1] = k_cache;
@@ -2540,6 +2567,83 @@ mod tests {
                 (u * 2.0 - 1.0) * scale
             })
             .collect()
+    }
+
+    #[test]
+    fn temperature_metal_global_attention_matches_fp64() {
+        let gpu = Linear::new().unwrap();
+        let hd = 32usize;
+        let n = 3usize;
+        // Two groups of identical keys give a closed-form FP64 softmax.
+        let run = |start: usize, sliding: usize, temp: crate::AttentionTemperature| {
+            let len = start + n;
+            let q = upload_f32(&gpu, &vec![1.; hd * n]);
+            let mut k = OpsBuffer::new(&gpu, len * hd * 2, true).unwrap();
+            let mut v = OpsBuffer::new(&gpu, len * hd * 2, true).unwrap();
+            let out = OpsBuffer::new(&gpu, n * hd * 4, true).unwrap();
+            let keys = k.as_mut_slice::<half::f16>(len * hd);
+            let values = v.as_mut_slice::<half::f16>(len * hd);
+            for t in 0..len {
+                let active = t % 2 == 0;
+                keys[t * hd..][..hd].fill(half::f16::from_f32(if active { 0.25 } else { 0. }));
+                values[t * hd..][..hd].fill(half::f16::from_f32(if active { 1. } else { 0. }));
+            }
+            let mut tape = OpsTape::with_temperature(temp);
+            tape.attn_flash(
+                q.as_buf(),
+                k.as_buf(),
+                v.as_buf(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                out.as_buf(),
+                None,
+                None,
+                OpsAttnParams {
+                    count: n as u32,
+                    base_pos: start as u32,
+                    nq: 1,
+                    nk: 1,
+                    head_dim: hd as u32,
+                    kv_cap: len as u32,
+                    sliding: sliding as u32,
+                    d_rel: 0,
+                    rel_extent: 0,
+                    has_sink: 0,
+                    has_gate: 0,
+                    kv_int8: 0,
+                    scale: (hd as f32).sqrt().recip(),
+                    splits: 1,
+                    k_clip_thresh: 0.,
+                    v_norm_eps: 0.,
+                },
+            );
+            tape.execute(&gpu, &[]).unwrap();
+            out.as_slice::<f32>(n * hd).to_vec()
+        };
+        let auto = crate::AttentionTemperature { gain: 1., auto: true };
+        let off = Default::default();
+        assert_eq!(run(30, 0, off), run(30, 0, auto));
+        assert_eq!(run(30, 16, off), run(30, 16, crate::AttentionTemperature { gain: 1.75, auto: true }));
+        let mut worst = 0f64;
+        for start in [16383, 32768] {
+            let rows = run(start, 0, auto);
+            for (i, row) in rows.chunks_exact(hd).enumerate() {
+                let pos = start + i;
+                let gain = (pos as f64).ln().max(16384f64.ln()) / 16384f64.ln();
+                let a = (pos / 2 + 1) as f64 * (gain * 0.25 * (hd as f64).sqrt()).exp();
+                let expected = a / (a + ((pos + 1) / 2) as f64);
+                for &x in row {
+                    assert!(x.is_finite());
+                    worst = worst.max((f64::from(x) - expected).abs());
+                }
+            }
+        }
+        eprintln!("Metal auto attention vs FP64 max abs={worst:e}");
+        assert!(worst < 5e-4);
     }
 
     fn upload_f32(gpu: &Linear, data: &[f32]) -> OpsBuffer {

@@ -1645,6 +1645,21 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
             prefill_waits <= 25,
             "expected layer-major batched prefill (<= 25 waits), got {prefill_waits}"
         );
+
+        // DemandKV must still batch the prompt and hand its KV to single-token decode.
+        drop(sched);
+        warm.set_demandkv(Some(Default::default())).unwrap();
+        let mut paged = warm.decoder().unwrap();
+        let before = warm.metal_waits();
+        let mut logits = paged.prefill(&prompt).unwrap();
+        let waits = warm.metal_waits() - before;
+        assert!(waits <= 25, "DemandKV lost layer-major prefill ({waits} waits)");
+        for (i, &token) in ref_tokens.iter().enumerate() {
+            assert_eq!(greedy_token(&logits).unwrap(), token);
+            if i + 1 < ref_tokens.len() {
+                logits = paged.step(token).unwrap();
+            }
+        }
     }
 }
 

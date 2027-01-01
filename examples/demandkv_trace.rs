@@ -18,6 +18,8 @@ fn main() -> Result<(), String> {
     model.set_expert_cache_bytes(args.expert_cache_bytes)?;
     model.set_kv_cache(args.kv_cache);
     #[cfg(not(baseline))]
+    model.set_attention_temperature(args.temperature)?;
+    #[cfg(not(baseline))]
     model.set_demandkv(args.demandkv)?;
 
     let lfm = model.text()["model_type"] == "lfm3";

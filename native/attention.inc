@@ -1,9 +1,12 @@
 // Part of linear.m: the attention chain reuses its staging layout, GEMV
 // pipelines, command queue and completion counter. No intermediate readback.
+typedef struct { float gain; uint32_t automatic; } AttentionTemperature;
+
 typedef struct {
     uint32_t nk, heads, dk, dv, conv, gate, rotary, pos;
     float eps, theta, offset;
     int32_t rope_delta;
+    AttentionTemperature temperature;
 } AttentionShape;
 
 typedef struct {

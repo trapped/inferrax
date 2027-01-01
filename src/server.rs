@@ -54,6 +54,7 @@ pub struct ServerConfig {
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub reframe: Option<crate::reframe::Config>,
+    pub temperature: crate::AttentionTemperature,
     pub demandkv: Option<crate::demandkv::Config>,
     /// Maximum concurrently active sequences (concurrency / `--cc`).
     pub max_sequences: usize,
@@ -213,6 +214,7 @@ impl ServerConfig {
             shared_cache_explicit: false,
             expert_cache_bytes: default_expert_cache_bytes(),
             reframe: None,
+            temperature: Default::default(),
             demandkv: None,
             max_sequences: 8,
             max_model_len: None,
@@ -3002,6 +3004,7 @@ impl Server {
                         model.preflight_expert_slab()?;
                     }
                     model.set_kv_cache(cfg_for_thread.kv_cache);
+                    model.set_attention_temperature(cfg_for_thread.temperature)?;
                     model.set_demandkv(cfg_for_thread.demandkv.clone())?;
                     let eos_ids = model.eos_ids().to_vec();
                     let chat_tok =

@@ -213,6 +213,7 @@ typedef struct {
     uint32_t heads, dim, qkv_stride;
     uint32_t base_pos, span, first;
     uint32_t kv_fp16, use_indices, topk;
+    AttentionTemperature temperature;
 } M5MqaShape;
 
 typedef struct {
@@ -264,6 +265,7 @@ typedef struct {
 typedef struct {
     uint32_t hidden, expert_bits;
     float eps, max_forget, clamp_scale, routed_scale;
+    AttentionTemperature temperature;
     uint32_t heads, dim;
     uint32_t idx_heads, idx_dim, idx_topk;
     float idx_eps;
@@ -993,7 +995,7 @@ bool emlx_mistral5_forward(void *handle,
                 M5MqaShape ms_q = {
                     cfg->heads, cfg->dim, (uint32_t)qkv_stride,
                     cfg->base_pos, (uint32_t)count, 0u,
-                    cfg->kv_fp16, layer_sparse ? 1u : 0u, cfg->idx_topk
+                    cfg->kv_fp16, layer_sparse ? 1u : 0u, cfg->idx_topk, cfg->temperature
                 };
                 [encoder setComputePipelineState:p->mqa_write_kv];
                 [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
@@ -1440,6 +1442,7 @@ typedef struct {
     uint32_t hidden, heads, dim;
     uint32_t idx_heads, idx_dim, idx_topk, has_indexer;
     float eps, idx_eps, clamp_scale, routed_scale;
+    AttentionTemperature temperature;
     uint32_t experts, top_k, latent, moe_inter;
     uint32_t base_pos, kv_fp16, do_greedy;
     void *aux_buf;
@@ -1790,7 +1793,7 @@ bool emlx_mistral5_mtp_step(void *handle,
         M5MqaShape ms_q = {
             m->heads, m->dim, (uint32_t)qkv_stride,
             m->base_pos, (uint32_t)count, 0u,
-            m->kv_fp16, need_sparse ? 1u : 0u, m->idx_topk
+            m->kv_fp16, need_sparse ? 1u : 0u, m->idx_topk, m->temperature
         };
         {
             [encoder setComputePipelineState:p->mqa_write_kv];
@@ -2454,7 +2457,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             M5MqaShape ms_q = {
                 m->heads, m->dim, (uint32_t)qkv_stride,
                 sbase, (uint32_t)count, 0u,
-                m->kv_fp16, step_sparse ? 1u : 0u, m->idx_topk
+                m->kv_fp16, step_sparse ? 1u : 0u, m->idx_topk, m->temperature
             };
             {
                 [encoder setComputePipelineState:p->mqa_write_kv];
@@ -3490,7 +3493,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                 uint32_t score_stride = ((slab_pos + m + 3u) / 4u) * 4u;
                 M5MqaShape ms_q = {
                     cfg->heads, cfg->dim, (uint32_t)qkv_stride,
-                    slab_pos, m, 0u, cfg->kv_fp16, slab_sparse ? 1u : 0u, cfg->idx_topk
+                    slab_pos, m, 0u, cfg->kv_fp16, slab_sparse ? 1u : 0u, cfg->idx_topk, cfg->temperature
                 };
                 [enc setComputePipelineState:p->mqa_write_kv];
                 [enc setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
@@ -3583,10 +3586,11 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc setBuffer:a->qkv offset:0 atIndex:0];
                     [enc setBuffer:a->mqa_q_h offset:0 atIndex:1];
                     [enc setBytes:rdims length:sizeof(rdims) atIndex:2];
+                    [enc setBytes:&ms_q length:sizeof(ms_q) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->heads, prep_rows, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                    PrefillGqaParams gp = {1u, cfg->heads, cfg->dim, m, slab_pos, 0u, 0u, 8u, cfg->eps, 0.0f, 0.0f, 0};
+                    PrefillGqaParams gp = {1u, cfg->heads, cfg->dim, m, slab_pos, 0u, 0u, 8u, cfg->eps, 0.0f, 0.0f, 0, {1.0f, 0u}};
                     [enc setComputePipelineState:a->pso_mqa_dense_nax];
                     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
                     [enc setBuffer:mem offset:0 atIndex:1];
@@ -3603,6 +3607,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc setBuffer:a->qkv offset:0 atIndex:0];
                     [enc setBuffer:a->mqa_q_h offset:0 atIndex:1];
                     [enc setBytes:rdims length:sizeof(rdims) atIndex:2];
+                    [enc setBytes:&ms_q length:sizeof(ms_q) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->heads, m, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
@@ -4168,7 +4173,7 @@ bool emlx_m5_prefill_mtp_kv(void *handle, const M5MtpDesc *m,
                 return false;
             }
             M5MqaShape ms_q = {m->heads, m->dim, (uint32_t)qkv_stride,
-                               m->base_pos + (uint32_t)off, len, 0u, m->kv_fp16, 0u, m->idx_topk};
+                               m->base_pos + (uint32_t)off, len, 0u, m->kv_fp16, 0u, m->idx_topk, m->temperature};
             [enc setComputePipelineState:p->mqa_write_kv];
             [enc setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
             [enc setBuffer:a->qkv offset:0 atIndex:1];

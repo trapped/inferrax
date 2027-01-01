@@ -1,9 +1,16 @@
 // Included after linear.metal. The concurrent encoder separates dependent
 // attention stages with buffer barriers.
+struct AttentionTemperature { float gain; uint automatic; };
+
+inline float attention_gain(AttentionTemperature temp, uint pos) {
+    return temp.automatic && pos > 16384u ? temp.gain * (log2(float(pos)) / 14.0f) : temp.gain;
+}
+
 struct AttentionShape {
     uint nk, heads, dk, dv, conv, gate, rotary, pos;
     float eps, theta, offset;
     int rope_delta;
+    AttentionTemperature temperature;
 };
 
 struct MropeParams {
@@ -1935,6 +1942,7 @@ kernel void gqa_prepare(constant AttentionShape &s [[buffer(0)]], device float *
     }
     if (simd_any(bad) && lane == 0) attention_error(invalid, window.first + pos.y);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    if (query) scale *= attention_gain(s.temperature, time);
     uint pairs = s.rotary / 2;
     float rope_time = float(int(time) + s.rope_delta);
     // Each lane reads both members of a rotary pair before overwriting either.
@@ -2012,6 +2020,7 @@ kernel void gqa_prepare_tree(constant AttentionShape &s [[buffer(0)]], device fl
     }
     if (simd_any(bad) && lane == 0) attention_error(invalid, window.first + pos.y);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    if (query) scale *= attention_gain(s.temperature, s.pos + uint(tree.depth[pos.y]));
     uint pairs = s.rotary / 2;
     float rope_time = float(int(s.pos + uint(tree.depth[pos.y])) + s.rope_delta);
     for (uint i = lane; i < pairs; i += 32) {
@@ -2089,6 +2098,7 @@ kernel void gqa_prepare_mrope(constant AttentionShape &s [[buffer(0)]], device f
     }
     if (simd_any(bad) && lane == 0) attention_error(invalid, window.first + pos.y);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    if (query) scale *= attention_gain(s.temperature, time);
     uint pairs = s.rotary / 2;
     device const uint *mp3 = mrope_pos + ulong(pos.y) * 3u;
     for (uint i = lane; i < pairs; i += 32) {
@@ -3695,7 +3705,7 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
         float sum = 0.0f;
         for (uint i = lane; i < dk; i += 32) sum += tg_q[i] * tg_q[i];
         float sc = rsqrt(simd_sum(sum) / float(dk) + s.eps);
-        if (lane == 0) tg_qscale = sc;
+        if (lane == 0) tg_qscale = sc * attention_gain(s.temperature, s.pos);
     } else if (sg == 1) {
         float sum = 0.0f;
         for (uint i = lane; i < dk; i += 32) sum += tg_k[i] * tg_k[i];

@@ -119,6 +119,7 @@ typedef struct {
     uint32_t post_norm_off;
     uint32_t attn_weights_off;
     uint32_t pad1;
+    AttentionTemperature temperature;
     // Attention projections (packed Metal buffers):
     // Linear: p0=in_proj_qkv, p1=in_proj_z, p2=in_proj_b, p3=in_proj_a, p4=out_proj
     // Full:   p0=q_proj,      p1=k_proj,    p2=v_proj,    p3=o_proj
@@ -762,11 +763,11 @@ bool emlx_qwen35_forward(void *handle,
                     AttentionShape as = layers[l].is_linear
                         ? (AttentionShape){cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                            cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                           cfg->eps, 1.0f, 0.0f, 0}
+                                           cfg->eps, 1.0f, 0.0f, 0, {1.0f, 0u}}
                         : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                            0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                            (uint32_t)(cfg->base_pos + count - 1u),
-                                           cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                                           cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta, layers[l].temperature};
                     memories[l] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, as);
                     if (!memories[l]) {
                         [enc4 endEncoding];
@@ -795,11 +796,11 @@ bool emlx_qwen35_forward(void *handle,
                 AttentionShape as = layers[l].is_linear
                     ? (AttentionShape){cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                        cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                       cfg->eps, 1.0f, 0.0f, 0}
+                                       cfg->eps, 1.0f, 0.0f, 0, {1.0f, 0u}}
                     : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                        0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                        (uint32_t)(cfg->base_pos + count - 1u),
-                                       cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                                       cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta, layers[l].temperature};
                 memories[l] = attention_memory_batched(linear, command, &blit, old, as);
                 if (!memories[l]) {
                     if (blit) [blit endEncoding];
@@ -867,7 +868,7 @@ bool emlx_qwen35_forward(void *handle,
                 // 2b. GatedDeltaNet recurrence (single-token fused delta_all_head_1, or 1,536-SIMD prefill!)
                 AttentionShape as = {cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                      cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                     cfg->eps, 1.0f, 0.0f, 0};
+                                     cfg->eps, 1.0f, 0.0f, 0, {1.0f, 0u}};
                 if (count == 1 && cfg->conv_kernel == 4 && cfg->linear_dk == 128 && cfg->linear_dv == 128 &&
                     linear->pipelines[DeltaAllHead1].maxTotalThreadsPerThreadgroup >= 512) {
                     uint32_t qk_next = cur_qk ^ 1u;
@@ -986,7 +987,7 @@ bool emlx_qwen35_forward(void *handle,
                     size_t padded_rows = ((count + 63u) / 64u) * 64u;
                     PrefillGqaParams gp = {
                         cfg->nk, cfg->nq, cfg->head_dim, (uint32_t)count, cfg->base_pos,
-                        2u, cfg->rotary, q_grp, cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta
+                        2u, cfg->rotary, q_grp, cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta, layers[l].temperature
                     };
                     [encoder setComputePipelineState:has_mrope ? p->prefill_gqa_prepare_mrope : p->prefill_gqa_prepare];
                     [encoder setBytes:&gp length:sizeof(gp) atIndex:0];
@@ -1021,7 +1022,7 @@ bool emlx_qwen35_forward(void *handle,
                         AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                              0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                              (uint32_t)(cfg->base_pos + t0),
-                                             cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                                             cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta, layers[l].temperature};
                         Q35AttnWindow win = {(uint32_t)span, 0u, 0u, 0u, 0u, 0u};
                         [encoder setComputePipelineState:linear->pipelines[has_mrope ? GqaPrepareMrope : GqaPrepare]];
                         [encoder setBytes:&as length:sizeof(as) atIndex:0];
@@ -1045,7 +1046,7 @@ bool emlx_qwen35_forward(void *handle,
                     AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                          0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                          cfg->base_pos,
-                                         cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                                         cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta, layers[l].temperature};
                     [encoder setComputePipelineState:linear->pipelines[GqaFlash]];
                     [encoder setBytes:&as length:sizeof(as) atIndex:0];
                     [encoder setBuffer:memories[l] offset:0 atIndex:1];

@@ -425,6 +425,7 @@ struct M5RunConfig {
     max_forget: f32,
     clamp_scale: f32,
     routed_scale: f32,
+    temperature: crate::temperature::NativeTemperature,
     heads: u32,
     dim: u32,
     idx_heads: u32,
@@ -469,6 +470,7 @@ struct M5MtpDesc {
     idx_eps: f32,
     clamp_scale: f32,
     routed_scale: f32,
+    temperature: crate::temperature::NativeTemperature,
     experts: u32,
     top_k: u32,
     latent: u32,
@@ -1401,6 +1403,7 @@ impl GpuMistral5 {
             idx_eps: cfg.idx_eps,
             clamp_scale: cfg.clamp,
             routed_scale: cfg.scale,
+            temperature: c.global_temperature().into(),
             experts: cfg.experts as u32,
             top_k: cfg.top_k as u32,
             latent: cfg.latent as u32,
@@ -1551,6 +1554,7 @@ impl GpuMistral5 {
                 max_forget: cfg.max_forget,
                 clamp_scale: cfg.clamp,
                 routed_scale: cfg.scale,
+                temperature: c.global_temperature().into(),
                 heads: cfg.heads as u32,
                 dim: cfg.dim as u32,
                 idx_heads: self.idx_heads as u32,
@@ -2124,6 +2128,7 @@ impl GpuMistral5 {
                 max_forget: cfg.max_forget,
                 clamp_scale: cfg.clamp,
                 routed_scale: cfg.scale,
+                temperature: c.global_temperature().into(),
                 heads: cfg.heads as u32,
                 dim: cfg.dim as u32,
                 idx_heads: self.idx_heads as u32,
@@ -2354,6 +2359,7 @@ impl GpuMistral5 {
                 idx_eps: cfg.idx_eps,
                 clamp_scale: cfg.clamp,
                 routed_scale: cfg.scale,
+                temperature: c.global_temperature().into(),
                 experts: cfg.experts as u32,
                 top_k: cfg.top_k as u32,
                 latent: cfg.latent as u32,
@@ -2615,6 +2621,7 @@ impl GpuMistral5 {
                 idx_eps: cfg.idx_eps,
                 clamp_scale: cfg.clamp,
                 routed_scale: cfg.scale,
+                temperature: c.global_temperature().into(),
                 experts: cfg.experts as u32,
                 top_k: top_k as u32,
                 latent: cfg.latent as u32,
@@ -2944,8 +2951,9 @@ impl Layer {
         let input = read_normed(c, cfg, streams, &residual, &format!("{base}.input_layernorm"))?;
         let mixed = match &mut self.attention {
             Attention::Full(kv) => {
-                let qkv = c.linear(&format!("{attn}.qkv_proj"), &input)?;
+                let mut qkv = c.linear(&format!("{attn}.qkv_proj"), &input)?;
                 check_len(&attn, &qkv, (cfg.heads + 2) * cfg.dim)?;
+                c.global_temperature().scale(kv.keys.len() / cfg.dim, &mut qkv[..cfg.heads * cfg.dim]);
                 kv.attend(&qkv, cfg.dim)
             }
             Attention::Linear(gdp) => gdp.forward(c, cfg, &attn, &input)?,

@@ -114,6 +114,9 @@ impl Qwen4 {
             }
             Ok(None)
         };
+        if tokens.len() == 1 && c.demandkv.is_some() {
+            return skip("paged_decode");
+        }
         if !Self::is_prefill_span(tokens.len()) || self.width != 2048 || !c.supports_resident_projections() {
             return skip("min_tok_or_width");
         }
@@ -256,6 +259,7 @@ impl Qwen4 {
             }
         };
 
+        let mut stage = crate::demandkv::Stage::default();
         let mut slab_off = 0usize;
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
         let (mut t_emb, mut t_pre_delta, mut t_pre_gqa, mut t_cpu, mut t_exp, mut t_moe, mut t_fin) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -356,7 +360,12 @@ impl Qwen4 {
                 let cap_slot = (i > 0)
                     .then(|| cap_ids.iter().position(|&id| id + 1 == i))
                     .flatten();
-                let (cap_local_start, cap_local_len) = if cap_slot.is_some() && cap_window > 0 {
+                let paged = self.layers[i].block.demand_layer();
+                let profile = paged.is_some_and(|l| l.needs_query(slab_start + p));
+                let view = paged.map(|l| stage.prepare(gpu, l, slab_start, p)).transpose()?;
+                let (cap_local_start, cap_local_len) = if profile {
+                    ((p - 1) as u32, 1)
+                } else if cap_slot.is_some() && cap_window > 0 {
                     let seg_s = slab_off.max(cap_global_start);
                     let seg_e = (slab_off + p).min(tokens.len());
                     if seg_e > seg_s {
@@ -388,7 +397,10 @@ impl Qwen4 {
                     let w_ptr = state.weights_slice().as_ptr();
                     let w_len = state.weights_slice().len();
                     let w_buf = state.weights_buf_ptr();
-                    let qsa = state.qsa_val();
+                    let qsa = if view.is_some() {
+                        shape.gate = 2; // FP16, dense global attention into borrowed storage
+                        Default::default()
+                    } else { state.qsa_val() };
                     let (qsa_raw_state, qsa_block_state) = state.qsa_ptrs_mut();
                     let qsa_blk_mrope: Vec<u32> = if shape.conv == 0 && qsa.block_topk > 0 && slab_mrope.is_some() {
                         let r = qsa.compress_ratio as usize;
@@ -419,7 +431,7 @@ impl Qwen4 {
                     };
                     let pre_desc = PrefillPreMoeDesc {
                         attn_state: state.memory_ptr_mut(),
-                        kv: state.kv_view(),
+                        kv: view.unwrap_or_else(|| state.kv_view()),
                         qk_slot: state.qk_slot_ptr_mut(),
                         shape,
                         attn_weights: w_ptr,
@@ -466,6 +478,11 @@ impl Qwen4 {
                         if shape.conv != 0 { t_pre_delta += ms; } else { t_pre_gqa += ms; }
                     }
                     state.advance_pos(p);
+                }
+                // prefill_layer_pre_moe waits for attention before returning top-k.
+                if view.is_some() {
+                    let last = profile.then(|| &cap_scratch[..width]);
+                    self.layers[i].block.finish_stage(c, &stage, slab_start + p, last, 1.)?;
                 }
 
                 if let (Some(ple), Some(ng)) = (&mut self.layers[i].ple, ple_next_ng) {

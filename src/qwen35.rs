@@ -24,6 +24,7 @@ struct Q35LayerDesc {
     post_norm_off: u32,
     attn_weights_off: u32,
     pad1: u32,
+    temperature: crate::temperature::NativeTemperature,
     p0: NativeProjection,
     p1: NativeProjection,
     p2: NativeProjection,
@@ -426,7 +427,7 @@ impl GpuQwen35 {
         };
 
         let mut descs = Vec::with_capacity(self.layers.len());
-        for l in &mut self.layers {
+        for (index, l) in self.layers.iter_mut().enumerate() {
             let p0 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p0.0, &l.p0.1)?)?;
             let p1 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p1.0, &l.p1.1)?)?;
             let p2 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p2.0, &l.p2.1)?)?;
@@ -448,6 +449,7 @@ impl GpuQwen35 {
                 post_norm_off: l.post_norm_off,
                 attn_weights_off: l.attn_weights_off,
                 pad1: 0,
+                temperature: c.layer_temperature(c.text(), index).into(),
                 p0, p1, p2, p3, p4,
                 gate_proj, up_proj, down_proj,
             });
@@ -700,6 +702,9 @@ impl Qwen35 {
             self.rope_delta = gpu.rope_delta;
             return Ok(res);
         }
+        if c.demandkv.is_some() && tokens.len() > 1 {
+            return Ok((self.paged_prefill(c, tokens, start_pos)?, None));
+        }
         let mut hidden = Vec::new();
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = start_pos + i;
@@ -714,6 +719,43 @@ impl Qwen35 {
             }
         }
         Ok((hidden, None))
+    }
+
+    // Keep recurrent updates ordered within each chunk while submitting all
+    // queries of a global layer together. Only one layer stages KV at a time.
+    fn paged_prefill(&mut self, c: &Checkpoint, tokens: &[u32], mut pos: usize) -> Result<Vec<f32>, String> {
+        let embed = format!("{}.embed_tokens", self.model);
+        let mut last = Vec::new();
+        for chunk in tokens.chunks(128) {
+            if crate::interrupted() {
+                return Err("interrupted".into());
+            }
+            let mut rows = chunk.iter().map(|&t| c.row(&embed, t as usize)).collect::<Result<Vec<_>, _>>()?;
+            for layer in &mut self.layers {
+                for (suffix, attn) in [("input_layernorm", true), ("post_attention_layernorm", false)] {
+                    let name = format!("{}.{suffix}", layer.base);
+                    let h = rows
+                        .iter()
+                        .map(|x| norm(c, &name, x, self.eps, self.offset))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let xs: Vec<_> = h.iter().map(Vec::as_slice).collect();
+                    let updates = if attn {
+                        layer.attend_span(c, &xs, pos, self.offset)?
+                    } else {
+                        layer.mlp.forward_batch(c, &xs)?
+                    };
+                    for (x, y) in rows.iter_mut().zip(updates) {
+                        width(&name, &y, self.width)?;
+                        for (v, a) in x.iter_mut().zip(y) {
+                            *v += a;
+                        }
+                    }
+                }
+            }
+            pos += chunk.len();
+            last = rows.pop().unwrap();
+        }
+        norm(c, &format!("{}.norm", self.model), &last, self.eps, self.offset)
     }
 
     fn forward_with_embed(&mut self, c: &Checkpoint, token: u32, pos: usize, x_override: Option<&[f32]>) -> Result<Vec<f32>, String> {

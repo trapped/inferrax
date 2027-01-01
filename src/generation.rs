@@ -165,6 +165,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     ) = (None, None, None);
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
+    let mut temperature = inferrax::AttentionTemperature::default();
     let mut demand = inferrax::cli::DemandArgs::default();
     let mut kv_cache: Option<KvCacheMode> = None;
     let mut wsp_path: Option<String> = None;
@@ -229,6 +230,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 }
                 act_quant = Some(ActQuantMode::parse(next_val(&mut i)?)?);
             }
+            "--attn-temp-gain" | "--attn-temp-auto" => temperature.parse(raw_args, &mut i)?,
             opt if opt.starts_with("--demandkv") => demand.parse(raw_args, &mut i)?,
             "--kv-cache" => {
                 if kv_cache.is_some() {
@@ -426,6 +428,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         );
         model.set_wsp_adapter(Some(std::sync::Arc::new(ad)));
     }
+    model.set_attention_temperature(temperature)?;
     model.set_demandkv(demandkv)?;
     model.set_loop_config(loop_cfg);
     model.set_draft_min_prob(draft_min_prob);
@@ -1285,6 +1288,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         model.set_shared_cache_bytes(effective_shared);
         if model_type != "lfm3" { model.set_expert_cache_bytes(expert_bytes)?; }
         model.set_kv_cache(kv_cache);
+        model.set_attention_temperature(args.temperature)?;
         model.set_demandkv(args.demandkv.clone())?;
         if model_type == "mistral_large5" {
             model.preflight_expert_slab()?;

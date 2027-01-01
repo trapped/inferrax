@@ -18,7 +18,7 @@ fn layer(s: Shape, budget: usize) -> Layer {
             ..Default::default()
         },
         weights: vec![],
-        allocation: None,
+        allocation: Default::default(),
     };
     plan.layers(s, 1, Rc::new(Cell::new(0)))
         .unwrap()
@@ -244,6 +244,27 @@ fn cli_opt_in_paths_guards_and_defaults() {
         parse_serve_args(&args("model --demandkv=false")).unwrap()
     );
     assert!(off.demandkv.is_none());
+    assert_eq!(off.temperature, Default::default());
+    let opts = args("model --attn-temp-gain=1.25 --attn-temp-auto");
+    let serve =
+        parse_serve_args(&opts)
+            .unwrap()
+            .into_server_config("model".into(), "m".into(), None);
+    assert_eq!(
+        serve.temperature,
+        parse_chat_args(&opts).unwrap().temperature
+    );
+    assert_eq!(
+        serve.temperature,
+        crate::AttentionTemperature {
+            gain: 1.25,
+            auto: true
+        }
+    );
+    assert!(serve.demandkv.is_none());
+    for bad in ["-1", "0", "NaN", "inf", ""] {
+        assert!(parse_serve_args(&args(&format!("model --attn-temp-gain {bad}"))).is_err());
+    }
     let a = args(
         "model --demandkv --demandkv-budget 2k --demandkv-cold-dir kv --demandkv-router=weights",
     );
@@ -285,7 +306,7 @@ fn prompt_profile_moves_budget_to_sensitive_layer() {
             ..Default::default()
         },
         weights: vec![],
-        allocation: None,
+        allocation: Default::default(),
     };
     let prefill = Rc::new(Cell::new(n));
     let mut layers = plan.layers(shape(2), 2, prefill.clone()).unwrap();
@@ -394,4 +415,132 @@ fn randomized_gqa_dense_parity_against_independent_fp64() {
     }
     eprintln!("DemandKV randomized GQA vs FP64 max abs={max_err:.9}");
     assert!(max_err < 2e-6);
+}
+
+#[test]
+fn staged_multihead_suffix_matches_sparse_decode_and_reuses_buffer() {
+    let gpu = crate::linear::Linear::new().unwrap();
+    let mut stage = Stage::default();
+    let s = Shape {
+        nq: 4,
+        nk: 2,
+        pairs: 4,
+        ..shape(16)
+    };
+    let mut staged = layer(s, 336);
+    let mut direct = layer(s, 336);
+    let width = s.nk * s.d;
+    let n = 401;
+    let signal = |i: usize| ((i * 17 % 97) as f32 - 48.) / 32.;
+    let keys: Vec<_> = (0..n * width).map(signal).collect();
+    let values: Vec<_> = (0..n * width).map(|i| signal(i * 7)).collect();
+    direct.append(0, &keys, &values).unwrap();
+    for span in [0..129, 129..n] {
+        let view = stage
+            .prepare(&gpu, &staged, span.start, span.len())
+            .unwrap();
+        // Exercise the same token-major layout a completed GQA command exposes.
+        let mut rows = Vec::new();
+        for t in 0..span.end {
+            let r = t * width..(t + 1) * width;
+            rows.extend(
+                keys[r.clone()]
+                    .iter()
+                    .chain(&values[r])
+                    .copied()
+                    .map(f16::from_f32),
+            );
+        }
+        stage.write_test_suffix(span.start * 2 * width, &rows);
+        stage.commit(&mut staged, span.end).unwrap();
+        let other = layer(s, 336);
+        assert_eq!(
+            view.buffer,
+            stage.prepare(&gpu, &other, 0, span.end).unwrap().buffer
+        );
+    }
+    assert_eq!(staged.sum, direct.sum);
+    assert_eq!(staged.cold.rows(), direct.cold.rows());
+    let q: Vec<_> = (0..s.nq * s.d).map(signal).collect();
+    assert_eq!(
+        staged.select(&q, 84).unwrap().pages,
+        direct.select(&q, 84).unwrap().pages
+    );
+    let mut a = vec![0.; q.len()];
+    let mut b = a.clone();
+    staged.attend(&q, &mut a).unwrap();
+    direct.attend(&q, &mut b).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn fp64_static_checkpoint_scores_all_projections_and_skips_query_gates() {
+    use serde_json::json;
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("inferrax-spectral-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut header = json!({});
+    let mut bytes = Vec::new();
+    let names = ["wide", "bottleneck"].map(String::from);
+    for base in &names {
+        for (i, p) in ["q", "k", "v", "o"].iter().enumerate() {
+            let start = bytes.len();
+            let scale = (i + 1) as f32;
+            let mut rows = Vec::new();
+            for r in 0..4 {
+                for col in 0..4 {
+                    let nz = if base == "wide" { r == col } else { col == 0 };
+                    rows.push(if nz { scale } else { 0. });
+                }
+                if *p == "q" && r % 2 == 1 {
+                    rows.extend([if base == "wide" { 0. } else { 1e3 }; 8]);
+                }
+            }
+            bytes.extend(rows.iter().flat_map(|x| x.to_le_bytes()));
+            header[format!("{base}.{p}_proj.weight")] = json!({
+                "shape":[rows.len()/4,4],"dtype":"F32","data_offsets":[start,bytes.len()]
+            });
+        }
+    }
+    let mut header = header.to_string().into_bytes();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    fs::write(
+        dir.join("model.safetensors"),
+        [header.len().to_le_bytes().to_vec(), header, bytes].concat(),
+    )
+    .unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    // SAFETY: this test owns the immutable fixture until the mapping is dropped.
+    let c = unsafe { Checkpoint::open(&dir) }.unwrap();
+    let scores = names
+        .each_ref()
+        .map(|name| budget::score(&c, name, 2).unwrap());
+    // Each projection has energy 4*scale^2 and participation ratio 4 or 1.
+    assert_eq!(scores, [40., 20.]);
+    let plan = Plan {
+        config: Default::default(),
+        weights: Vec::new(),
+        allocation: Default::default(),
+    };
+    let layers = plan
+        .load(
+            &c,
+            Shape {
+                nq: 2,
+                nk: 2,
+                ..shape(2)
+            },
+            &names,
+            Rc::new(Cell::new(0)),
+        )
+        .unwrap();
+    let q = layers.first().unwrap().quotas.borrow();
+    assert!(q.profile.is_none());
+    assert!(q.base.first() > q.base.last());
+    assert_eq!(
+        q.base.iter().sum::<usize>() * PAGE,
+        plan.config.budget * names.len()
+    );
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
 }

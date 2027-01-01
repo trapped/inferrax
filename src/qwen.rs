@@ -2,6 +2,7 @@
 //! Each model owns its residual stream and composes these layers separately.
 mod mlp;
 mod resident;
+mod paged;
 use crate::checkpoint::Checkpoint;
 use serde_json::Value;
 
@@ -9,6 +10,8 @@ pub(crate) struct Layer {
     pub base: String,
     pub mlp: mlp::Mlp,
     attention: Attention,
+    // Preserve the resident block for Metal prefill. Decode owns only paged KV.
+    paged: Option<Box<(FullConfig, KvState)>>,
 }
 
 // Settings are validated once, and each attention kind owns only its own state.
@@ -102,7 +105,7 @@ impl Layer {
             }
         } else {
             Attention::Full {
-                config: FullConfig::new(cfg, &format!("{base}.self_attn"))?,
+                config: FullConfig::new(cfg, &format!("{base}.self_attn"), c.layer_temperature(cfg, index))?,
                 state: KvState::default(),
             }
         };
@@ -114,14 +117,14 @@ impl Layer {
         };
         Ok(Self {
             mlp: mlp::Mlp::new(c, cfg, &base)?,
-            attention, base,
+            attention, base, paged: None,
         })
     }
 
     pub(crate) fn clone_fresh(&self, c: &Checkpoint) -> Result<Option<Self>, String> {
         let Attention::Resident(block) = &self.attention else { return Ok(None) };
         let attention = Attention::Resident(resident::Block::from_template(c, block.template())?);
-        Ok(Some(Self { mlp: self.mlp.clone(), attention, base: self.base.clone() }))
+        Ok(Some(Self { mlp: self.mlp.clone(), attention, base: self.base.clone(), paged: None }))
     }
 
     pub(crate) fn is_linear(&self) -> bool {
@@ -166,14 +169,62 @@ impl Layer {
         }
     }
 
-    pub(crate) fn attend_span(&mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32)
-        -> Result<Vec<Vec<f32>>, String>
-    {
+    pub(crate) fn attend_span(
+        &mut self,
+        c: &Checkpoint,
+        xs: &[&[f32]],
+        pos: usize,
+        offset: f32,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if let Attention::Full { config, state } = &mut self.attention {
+            if let Some(cache) = state.demand.as_mut().filter(|l| l.prefilling() && config.d <= 256) {
+                return paged::prefill(c, config, &format!("{}.self_attn", self.base), xs, pos, cache, offset);
+            }
+        }
+        if let Some(paged) = self.paged.as_mut() {
+            let (cfg, state) = paged.as_mut();
+            if state.demand.as_ref().unwrap().prefilling() {
+                let Attention::Resident(block) = &mut self.attention else { unreachable!() };
+                let mut stage = crate::demandkv::Stage::default();
+                let view = stage.prepare(c.gpu()?, state.demand.as_ref().unwrap(), pos, xs.len())?;
+                let matrices = block
+                    .tpl
+                    .names
+                    .iter()
+                    .map(|name| c.projection_matrix(name, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(xs.len());
+                for chunk in xs.chunks(block.tpl.span) {
+                    out.extend(block.state.steps_with_kv(
+                        c.gpu()?,
+                        &matrices,
+                        chunk,
+                        pos + out.len(),
+                        offset,
+                        Some(view),
+                    )?);
+                }
+                self.finish_stage(c, &stage, pos + xs.len(), xs.last().copied(), offset)?;
+                return Ok(out);
+            }
+            let base = format!("{}.self_attn", self.base);
+            let out = xs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| full_attention(c, cfg, &base, x, pos + i, state, offset))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Attention::Resident(block) = &mut self.attention {
+                block.state.advance_pos(xs.len());
+            }
+            return Ok(out);
+        }
         if let Attention::Resident(block) = &mut self.attention {
             return block.steps(c, xs, pos, offset);
         }
-        xs.iter().enumerate().map(|(i, x)| self.attend(c, x, pos + i, offset)
-            .map_err(|e| format!("position {}: {e}", pos + i))).collect()
+        xs.iter()
+            .enumerate()
+            .map(|(i, x)| self.attend(c, x, pos + i, offset).map_err(|e| format!("position {}: {e}", pos + i)))
+            .collect()
     }
 
     pub(crate) fn route_cached<'a>(&'a mut self, c: &'a Checkpoint,
@@ -181,6 +232,7 @@ impl Layer {
         cache: Option<&crate::experts::ExpertCache>)
         -> Result<Option<crate::linear::attention::Route<'a>>, String>
     {
+        if self.paged.is_some() { return Ok(None); }
         let Attention::Resident(block) = &mut self.attention else { return Ok(None) };
         block.state.ensure_weights_buf(c, &block.tpl.weights_key)?;
         let cache = cache.and_then(|cache| {
@@ -198,6 +250,7 @@ impl Layer {
         cache: Option<&crate::experts::ExpertCache>)
         -> Result<Option<(crate::linear::attention::Route<'a>, Option<std::rc::Rc<crate::linear::attention::CachedRouteBindings>>)>, String>
     {
+        if self.paged.is_some() { return Ok(None); }
         let Attention::Resident(block) = &mut self.attention else { return Ok(None) };
         block.state.ensure_weights_buf(c, &block.tpl.weights_key)?;
         let mut attention = [const { None }; 5];
@@ -226,6 +279,34 @@ impl Layer {
             states: crate::linear::attention::SmallStates::single(&mut block.state),
             binding, cache, capture: None, ple: None,
         }, cached)))
+    }
+
+    pub(crate) fn demand_layer(&self) -> Option<&crate::demandkv::Layer> {
+        self.paged.as_ref()?.1.demand.as_deref()
+    }
+
+    pub(crate) fn finish_stage(
+        &mut self,
+        c: &Checkpoint,
+        stage: &crate::demandkv::Stage,
+        end: usize,
+        last: Option<&[f32]>,
+        offset: f32,
+    ) -> Result<(), String> {
+        let Some(paged) = self.paged.as_mut() else { return Ok(()) };
+        let (cfg, state) = paged.as_mut();
+        let layer = state.demand.as_mut().unwrap();
+        stage.commit(layer, end)?;
+        if layer.needs_query(end) {
+            // Only calibrated routers without a distortion table need this row.
+            let base = format!("{}.self_attn", self.base);
+            let mut qg = c.linear(&format!("{base}.q_proj"), last.ok_or("missing profile input")?)?;
+            let qw = c.values(&format!("{base}.q_norm.weight"))?;
+            let mut q = prepare_query(&mut qg, cfg, &qw, offset, end - 1);
+            cfg.temperature.scale(end - 1, &mut q);
+            layer.profile(&q)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resident_state(&mut self) -> Option<&mut crate::linear::attention::State> {
@@ -259,6 +340,9 @@ impl Layer {
     }
 
     pub(crate) fn attend(&mut self, c: &Checkpoint, x: &[f32], pos: usize, offset: f32) -> Result<Vec<f32>, String> {
+        if self.paged.is_some() {
+            return self.attend_span(c, &[x], pos, offset)?.pop().ok_or("missing attention output".into());
+        }
         let base = &self.base;
         let out = match &mut self.attention {
             Attention::Resident(block) => block.step(c, x, pos, offset)?,
@@ -478,6 +562,7 @@ struct QsaConfig {
 }
 
 struct FullConfig {
+    temperature: crate::AttentionTemperature,
     nq: usize,
     nk: usize,
     d: usize,
@@ -492,7 +577,7 @@ struct FullConfig {
 }
 
 impl FullConfig {
-    fn new(cfg: &Value, base: &str) -> Result<Self, String> {
+    fn new(cfg: &Value, base: &str, temperature: crate::AttentionTemperature) -> Result<Self, String> {
         let nq = dim(cfg, "num_attention_heads")?;
         let nk = dim(cfg, "num_key_value_heads")?;
         // The residual stream has hidden_size elements; an explicit head_dim
@@ -545,7 +630,7 @@ impl FullConfig {
         } else {
             None
         };
-        Ok(Self { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary,
+        Ok(Self { temperature, nq, nk, d, stride, q_width, kv_width, eps, theta, rotary,
             attention_bias: flag("attention_bias", false)?, qsa })
     }
 }
@@ -553,31 +638,52 @@ impl FullConfig {
 // Use the shared projection/gate path for global attention. Linear layers
 // keep their original recurrent state, including resident Metal blocks.
 pub(crate) fn install_demandkv<'a>(
-    c: &Checkpoint, plan: &crate::demandkv::Plan,
-    layers: impl Iterator<Item=&'a mut Layer>, prefill: std::rc::Rc<std::cell::Cell<usize>>,
+    c: &Checkpoint,
+    plan: &crate::demandkv::Plan,
+    layers: impl Iterator<Item = &'a mut Layer>,
+    prefill: std::rc::Rc<std::cell::Cell<usize>>,
 ) -> Result<(), String> {
-    let full: Vec<_> = layers.filter(|l| !l.is_linear()).collect();
-    let cfg = FullConfig::new(c.text(), "DemandKV")?;
+    let full: Vec<_> = layers.enumerate().filter(|(_, l)| !l.is_linear()).collect();
+    let cfg = FullConfig::new(c.text(), "DemandKV", c.global_temperature())?;
     let shape = crate::demandkv::Shape {
-        nq: cfg.nq, nk: cfg.nk, d: cfg.d, pairs: cfg.rotary / 2,
-        stride: (cfg.rotary / 2).max(1), theta: cfg.theta,
+        nq: cfg.nq,
+        nk: cfg.nk,
+        d: cfg.d,
+        pairs: cfg.rotary / 2,
+        stride: (cfg.rotary / 2).max(1),
+        theta: cfg.theta,
         long: c.text()["max_position_embeddings"].as_u64().unwrap_or(0) > 131072,
     };
-    let states = plan.layers(shape, full.len(), prefill)?;
-    for (layer, paged) in full.into_iter().zip(states) {
-        layer.attention = Attention::Full {
-            config: FullConfig::new(c.text(), &layer.base)?,
-            state: KvState { demand: Some(Box::new(paged)), ..Default::default() },
-        };
+    let names: Vec<_> = full.iter().map(|(_, l)| format!("{}.self_attn", l.base)).collect();
+    let states = plan.load(c, shape, &names, prefill)?;
+    for ((index, layer), paged) in full.into_iter().zip(states) {
+        let config = FullConfig::new(c.text(), &layer.base, c.layer_temperature(c.text(), index))?;
+        let state = KvState { demand: Some(Box::new(paged)), ..Default::default() };
+        if matches!(layer.attention, Attention::Resident(_)) {
+            layer.paged = Some(Box::new((config, state)));
+        } else {
+            layer.attention = Attention::Full { config, state };
+        }
     }
     Ok(())
+}
+
+fn prepare_query(qg: &mut [f32], cfg: &FullConfig, qw: &[f32], offset: f32, pos: usize) -> Vec<f32> {
+    let mut queries = Vec::with_capacity(cfg.nq * cfg.d);
+    for packed in qg.chunks_exact_mut(cfg.stride) {
+        let q = &mut packed[..cfg.d];
+        rms(q, qw, cfg.eps, offset);
+        rotate(q, cfg.rotary, cfg.theta, pos);
+        queries.extend_from_slice(q);
+    }
+    queries
 }
 
 fn full_attention(
     c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
     state: &mut KvState, offset: f32,
 ) -> Result<Vec<f32>, String> {
-    let FullConfig { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias, qsa } = *config;
+    let FullConfig { temperature, nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias, qsa } = *config;
     let bias = |name: &str, mut y: Vec<f32>| -> Result<Vec<f32>, String> {
         let path = format!("{base}.{name}_proj");
         if attention_bias {
@@ -607,13 +713,8 @@ fn full_attention(
     }
     if let Some(paged) = &mut state.demand {
         paged.append(pos, &k, &v)?;
-        let mut queries = Vec::with_capacity(nq * d);
-        for packed in qg.chunks_exact_mut(stride) {
-            let q = &mut packed[..d];
-            rms(q, &qw, eps, offset);
-            rotate(q, rotary, theta, pos);
-            queries.extend_from_slice(q);
-        }
+        let mut queries = prepare_query(&mut qg, config, &qw, offset, pos);
+        temperature.scale(pos, &mut queries);
         let mut out = vec![0.; nq * d];
         paged.attend(&queries, &mut out)?;
         for (head, packed) in out.chunks_exact_mut(d).zip(qg.chunks_exact(stride)) {
@@ -688,7 +789,7 @@ fn full_attention(
     };
 
     let mut out = vec![0.; nq * d];
-    let scale = (d as f32).sqrt().recip();
+    let scale = (d as f32).sqrt().recip() * temperature.at(pos);
     if let Some(ref idxs) = attended {
         let mut scores = vec![0.; idxs.len()];
         for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
@@ -761,7 +862,7 @@ mod tests {
     #[test]
     fn attention_config_preserves_defaults_and_checkpoint_overrides() {
         let mut cfg = json!({"hidden_size":16, "num_attention_heads":2, "num_key_value_heads":1});
-        let full = FullConfig::new(&cfg, "attention").unwrap();
+        let full = FullConfig::new(&cfg, "attention", Default::default()).unwrap();
         assert_eq!((full.d, full.stride, full.q_width, full.kv_width), (8, 16, 32, 8));
         assert_eq!((full.eps, full.theta, full.rotary), (1e-6, 100_000., 2));
         assert!(!full.attention_bias);
@@ -773,7 +874,7 @@ mod tests {
         cfg["rms_norm_eps"] = json!(0.5);
         cfg["rope_theta"] = json!(10_000.);
         cfg["rope_scaling"] = json!({"type":"mrope", "partial_rotary_factor":0.5});
-        let full = FullConfig::new(&cfg, "attention").unwrap();
+        let full = FullConfig::new(&cfg, "attention", Default::default()).unwrap();
         assert_eq!((full.d, full.stride, full.q_width, full.kv_width), (16, 16, 32, 16));
         assert_eq!((full.eps, full.theta, full.rotary), (0.5, 10_000., 8));
         assert!(full.attention_bias);
@@ -782,10 +883,10 @@ mod tests {
         // missing numeric fields still fall back to the top-level config.
         cfg["partial_rotary_factor"] = json!(0.25);
         cfg["rope_parameters"] = json!({"rope_type":"default", "rope_theta":1_000.});
-        let full = FullConfig::new(&cfg, "attention").unwrap();
+        let full = FullConfig::new(&cfg, "attention", Default::default()).unwrap();
         assert_eq!((full.theta, full.rotary), (1_000., 4));
         cfg["head_dim"] = json!(u64::MAX);
-        assert!(FullConfig::new(&cfg, "attention").err().unwrap().contains("overflow"));
+        assert!(FullConfig::new(&cfg, "attention", Default::default()).err().unwrap().contains("overflow"));
 
         let mut cfg = json!({"linear_num_key_heads":1, "linear_num_value_heads":2,
             "linear_key_head_dim":2, "linear_value_head_dim":3, "linear_conv_kernel_dim":2});
@@ -878,11 +979,71 @@ mod tests {
     }
 
     #[test]
+    fn demandkv_metal_prefill_then_decode_matches_direct_and_off() {
+        use std::{cell::Cell, rc::Rc};
+        let (mut c, cfg, path) = resident_fixture("paged", 8, false);
+        c.set_kv_cache(crate::KvCacheMode::Fp16);
+        let index = cfg["layer_types"].as_array().unwrap().iter().position(|k| k == "full_attention").unwrap();
+        let inputs: Vec<[f32; 8]> =
+            (0..20).map(|p| std::array::from_fn(|i| ((i + p * 3) as f32 * 0.43).cos())).collect();
+        let xs: Vec<_> = inputs.iter().map(|x| x.as_slice()).collect();
+        let off = |c: &Checkpoint| {
+            let mut l = Layer::new(c, "model", index).unwrap();
+            l.attend_span(c, &xs, 0, 1.).unwrap()
+        };
+        let baseline = off(&c);
+        c.set_demandkv(Some(Default::default())).unwrap();
+        let prefill = Rc::new(Cell::new(0));
+        let build = |flag| {
+            let mut l = Layer::new(&c, "model", index).unwrap();
+            install_demandkv(&c, c.demandkv.as_ref().unwrap(), std::iter::once(&mut l), flag).unwrap();
+            l
+        };
+        let mut staged = build(prefill.clone());
+        let mut direct = build(Rc::new(Cell::new(0)));
+        let mut worst = 0f32;
+        for span in [0..9, 9..10, 10..18, 18..19, 19..20] {
+            prefill.set(if span.len() > 1 { span.end } else { 0 });
+            let got = staged.attend_span(&c, &xs[span.clone()], span.start, 1.).unwrap();
+            let state = staged.resident_state().unwrap();
+            assert!(state.memory_ptr().is_null());
+            assert!(state.is_clean_for_prefill(span.end, 0));
+            for (p, row) in span.zip(got) {
+                let expected = direct.attend(&c, xs[p], p, 1.).unwrap();
+                for (&a, b) in row.iter().zip(expected) {
+                    worst = worst.max((a - b).abs());
+                    assert!(a.is_finite() && b.is_finite());
+                }
+            }
+        }
+        eprintln!("Qwen Metal -> DemandKV vs direct max abs={worst:e}");
+        assert!(worst < 5e-4);
+        c.set_demandkv(None).unwrap();
+        assert_eq!(off(&c), baseline);
+        c.set_attention_temperature(crate::AttentionTemperature { gain: 1., auto: true }).unwrap();
+        assert_eq!(off(&c), baseline);
+        c.set_attention_temperature(crate::AttentionTemperature { gain: 1.75, auto: false }).unwrap();
+        let scaled = off(&c);
+        assert_ne!(scaled, baseline);
+        let full = FullConfig::new(&cfg, "full", c.global_temperature()).unwrap();
+        let mut kv = KvState::default();
+        for (pos, x) in xs.iter().enumerate() {
+            let expected =
+                full_attention(&c, &full, &format!("{}.self_attn", staged.base), x, pos, &mut kv, 1.).unwrap();
+            for (a, b) in scaled[pos].iter().zip(expected) {
+                assert!((a - b).abs() < 5e-4);
+            }
+        }
+        drop(c);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn resident_attention_matches_independent_states_through_kv_growth() {
         use std::fs;
         let (c, cfg, path) = resident_fixture("independent", 8, false);
         let delta = DeltaConfig::new(&cfg, "delta").unwrap();
-        let full = FullConfig::new(&cfg, "full").unwrap();
+        let full = FullConfig::new(&cfg, "full", c.global_temperature()).unwrap();
         let mut sequences = [0, 1].map(|_| (
             Layer::new(&c, "model", 0).unwrap(), Layer::new(&c, "model", 1).unwrap(),
             DeltaState::default(), KvState::default(),
@@ -911,7 +1072,7 @@ mod tests {
         let (mut c, cfg, path) = resident_fixture("packed", 32, true);
         let delta = DeltaConfig::new(&cfg, "delta").unwrap();
         assert!(!delta.sigmoid_gate);
-        let full = FullConfig::new(&cfg, "full").unwrap();
+        let full = FullConfig::new(&cfg, "full", c.global_temperature()).unwrap();
         let mut layers = [0, 1].map(|i| Layer::new(&c, "model", i).unwrap());
         for layer in &layers {
             assert!(matches!(&layer.attention, Attention::Resident(_)), "{}", layer.base);
@@ -1085,12 +1246,18 @@ mod tests {
         let mut paged = unsafe { Checkpoint::open(&dir) }.unwrap();
         paged.set_demandkv(Some(Default::default())).unwrap();
         let mut demand_decoder = paged.decoder().unwrap();
+        let mut last = Vec::new();
         for (token, y) in [(0, [1.5,0.5]), (1, [0.25,1.25])] {
             let logits = decoder.step(token).unwrap();
             assert_eq!(demand_decoder.step(token).unwrap(), logits);
+            last = logits.clone();
             let scale = (dot(&y,&y) / 2. + 0.5).sqrt();
             for (v, expected) in logits.iter().zip(y) { assert!((v - expected / scale).abs() < 1e-5); }
         }
+        let mut chunked = paged.decoder().unwrap();
+        assert_eq!(chunked.prefill(&[0,1]).unwrap(), last);
+        assert_eq!(chunked.step(0).unwrap(), demand_decoder.step(0).unwrap());
+        drop(chunked);
         drop(demand_decoder);
         drop(paged);
         let cfg = json!({"model_type":"qwen4_moe_text", "num_experts":2, "num_experts_per_tok":1,

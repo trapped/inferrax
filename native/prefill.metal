@@ -29,6 +29,7 @@ struct PrefillGqaParams {
     uint nk, heads, dk, span, pos, gate, rotary, pad;
     float eps, theta, offset;
     int rope_delta;
+    AttentionTemperature temperature;
 };
 
 struct PrefillCastParams {
@@ -1897,6 +1898,7 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
     }
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    if (query) scale *= attention_gain(s.temperature, time);
     float qh_scale = (query && q_grp == 16u) ? rsqrt(float(s.dk)) : 1.0f;
     bool write_f32 = query || (s.gate == 1u);
     uint pairs = s.rotary / 2u;
@@ -2051,6 +2053,7 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
     }
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    if (query) scale *= attention_gain(s.temperature, time);
     float qh_scale = (query && q_grp == 16u) ? rsqrt(float(s.dk)) : 1.0f;
     bool write_f32 = query || (s.gate == 1u);
     uint pairs = s.rotary / 2u;

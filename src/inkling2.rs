@@ -1115,7 +1115,7 @@ impl Inkling2 {
             conv_restore_tbl: None,
             tree_kv_tbl,
             tree_kv_dirty: true,
-            tape: OpsTape::default(),
+            tape: OpsTape::with_temperature(c.global_temperature()),
             emb_scratch: Vec::new(),
             cached_resident_key: None,
             cached_resident_slabs: Vec::new(),

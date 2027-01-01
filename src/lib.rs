@@ -1,6 +1,8 @@
 //! Inference-only text decoders and resident MoE kernels for Apple Silicon.
 
 mod checkpoint;
+mod temperature;
+pub use temperature::AttentionTemperature;
 pub mod cli;
 mod decoder;
 pub mod demandkv;

@@ -28,6 +28,7 @@ pub(crate) struct Shape {
     pub theta: f32,
     pub offset: f32,
     pub rope_delta: i32,
+    pub temperature: crate::temperature::NativeTemperature,
 }
 
 #[derive(Clone, Copy)]
@@ -865,12 +866,23 @@ impl State {
     pub(crate) fn steps(&mut self, gpu: &Linear, matrices: &[Matrix<'_>], xs: &[&[f32]], pos: usize, offset: f32)
         -> Result<Vec<Vec<f32>>, String>
     {
+        self.steps_with_kv(gpu, matrices, xs, pos, offset, None)
+    }
+
+    pub(crate) fn steps_with_kv(&mut self, gpu: &Linear, matrices: &[Matrix<'_>], xs: &[&[f32]], pos: usize,
+        offset: f32, stage: Option<KvView>) -> Result<Vec<Vec<f32>>, String>
+    {
         let width = xs.first().ok_or("empty attention input")?.len();
         let jobs = self.projections(matrices, xs.len(), width, pos, offset)?;
         if let Some(i) = xs.iter().position(|x| x.len() != width || !all_finite(x)) {
             return Err(format!("invalid resident attention input at position {}", pos + i));
         }
-        let layer = self.descriptor(gpu, &jobs, offset);
+        let mut layer = self.descriptor(gpu, &jobs, offset);
+        if let Some(view) = stage {
+            layer.kv[0] = view;
+            layer.shape.gate = 2; // DemandKV master is FP16
+            layer.qsa = QsaShape::default(); // dense prefill
+        }
         // SAFETY: the checked jobs, weights and exclusive state outlive this call.
         let (advanced, output) = unsafe { submit(gpu, &[layer], xs, width, &[], ptr::null_mut()) }
             .inspect_err(|_| self.poisoned = true)?;
@@ -1590,7 +1602,7 @@ mod tests {
     fn scalar_chain(conv: u32) -> State {
         State::new(Shape {
             nk: 1, heads: 1, dk: 1, dv: 1, conv, gate: 1, rotary: 0,
-            pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0,
+            pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0, temperature: Default::default(),
         }, vec![1.; if conv == 0 { 2 } else { 6 }]).unwrap()
     }
 
@@ -1611,7 +1623,7 @@ mod tests {
             weights.extend(vec![1.; dv]);
             let mut state = State::new(Shape {
                 nk: 1, heads: 2, dk: 128, dv: dv as u32, conv: conv as u32, gate: 0,
-                rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0,
+                rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0, temperature: Default::default(),
             }, weights).unwrap();
             let encode = |v: Vec<f32>| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
             let mut qkv: Vec<_> = (0..256).map(|i| (i as f32 * 0.081).cos()).collect();
@@ -1662,7 +1674,7 @@ mod tests {
             let run = |batch, binding| {
                 let mut state = State::new(Shape {
                     nk: 1, heads: 2, dk: 128, dv: 128, conv, gate: 1, rotary: 0,
-                    pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0,
+                    pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0, temperature: Default::default(),
                 }, vec![0.1; if conv == 0 { 256 } else { 644 }]).unwrap();
                 let mut jobs: Vec<_> = rows.iter().map(|&rows| Matrix {
                     width, rows, ..column(&data[..rows * width * 4])
@@ -1690,7 +1702,7 @@ mod tests {
             let channels = 2 * nk * dk + heads * dv;
             let data = |len: u32, freq: f32| (0..len).map(|i| (i as f32 * freq + 0.3).sin()).collect::<Vec<_>>();
             let make = || State::new(Shape {
-                nk, heads, dk, dv, conv, gate: 0, rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0,
+                nk, heads, dk, dv, conv, gate: 0, rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0, temperature: Default::default(),
             }, data(channels * conv + 2 * heads + dv, 0.31)).unwrap();
             let (mut candidate, mut serial) = (make(), make());
             let bytes = |n, f| data(n, f).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
@@ -1820,7 +1832,7 @@ mod tests {
         let mut state = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 1, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+                conv: 0, gate: 1, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default(),
             },
             qk_norm,
         ).unwrap();
@@ -1917,7 +1929,7 @@ mod tests {
         let mut state16 = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default(),
             },
             vec![1.0f32; 2 * dk],
         ).unwrap();
@@ -1973,14 +1985,14 @@ mod tests {
         let mut state_fp16 = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default(),
             },
             qk_norm.clone(),
         ).unwrap();
         let mut state_i4 = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default(),
             },
             qk_norm,
         ).unwrap();
@@ -2060,7 +2072,7 @@ mod tests {
         let mut s_check = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
+                conv: 0, gate: 4, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default(),
             },
             vec![1.0f32; 2 * dk],
         ).unwrap();
@@ -2123,7 +2135,7 @@ mod tests {
         let total = 2080usize;
         let xs: Vec<Vec<f32>> = (0..total).map(|t| det(hidden, t + 100, 0.12)).collect();
         let mut s_fp16 = State::new(
-            Shape { nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32, conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0 },
+            Shape { nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32, conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default() },
             qk_norm.clone(),
         ).unwrap();
         s_fp16.set_max_pos(4096);
@@ -2138,7 +2150,7 @@ mod tests {
         }
         for &(gate, name, max_rmse, min_cos_req) in &[(5u32, "turbo3", 0.35f32, 0.93f32), (6u32, "polar3", 0.45f32, 0.90f32), (7u32, "qjl2", 0.68f32, 0.78f32)] {
             let mut st = State::new(
-                Shape { nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32, conv: 0, gate, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0 },
+                Shape { nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32, conv: 0, gate, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0, temperature: Default::default() },
                 qk_norm.clone(),
             ).unwrap();
             st.set_max_pos(4096);
@@ -2187,7 +2199,7 @@ mod tests {
         let (experts, k, hc_down_rows) = (256usize, 4usize, 256usize);
         let eps = 1e-6_f32;
         let base_shape = Shape {
-            nk, heads, dk, dv, conv: 0, gate: 2, rotary, pos: 0, eps, theta: 10000.0, offset: 0.0, rope_delta: 0,
+            nk, heads, dk, dv, conv: 0, gate: 2, rotary, pos: 0, eps, theta: 10000.0, offset: 0.0, rope_delta: 0, temperature: Default::default(),
         };
         let qk_norm = vec![0.1_f32; (2 * dk) as usize];
         let mk_bf16 = |n: usize, seed: usize, scale: f32| -> Vec<u8> {

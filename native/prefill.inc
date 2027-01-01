@@ -28,6 +28,7 @@ typedef struct {
     uint32_t nk, heads, dk, span, pos, gate, rotary, pad;
     float eps, theta, offset;
     int32_t rope_delta;
+    AttentionTemperature temperature;
 } PrefillGqaParams;
 
 typedef struct {
@@ -1493,7 +1494,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 uint32_t q_tok = (q_grp == 16u) ? 4u : (64u / q_grp);
                 uint32_t q_blocks = (m + q_tok - 1u) / q_tok;
                 uint32_t prep_rows = q_blocks * q_tok;
-                PrefillGqaParams gp = {s.nk, s.heads, s.dk, m, s.pos, s.gate, s.rotary, q_grp, s.eps, s.theta, s.offset, s.rope_delta};
+                PrefillGqaParams gp = {s.nk, s.heads, s.dk, m, s.pos, s.gate, s.rotary, q_grp, s.eps, s.theta, s.offset, s.rope_delta, s.temperature};
                 [enc setComputePipelineState:has_mrope ? a->pso_gqa_prepare_mrope : a->pso_gqa_prepare];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:0];
                 [enc setBuffer:mem offset:desc->kv.offset atIndex:1];

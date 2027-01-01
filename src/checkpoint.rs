@@ -176,6 +176,7 @@ pub struct Checkpoint {
     shared_id: u64,
     shared_generation: u64,
     kv_cache: KvCacheMode,
+    pub(crate) temperature: crate::AttentionTemperature,
     pub(crate) demandkv: Option<crate::demandkv::Plan>,
     target_quant: Option<QuantFormat>,
     quant_lm_head: bool,
@@ -328,7 +329,7 @@ impl Checkpoint {
                 prefetched_pages: RefCell::new(Vec::new()), experts: None, prism: None, gpu: OnceCell::new(),
                 shared_budget: 0, shared_used: Cell::new(0),
                 shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
-                demandkv: None,
+                temperature: Default::default(), demandkv: None,
                 kv_cache: KvCacheMode::Int8, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
                 wsp_adapter: None, loop_cfg: LoopConfig::default(),
                 draft_min_prob: 0.0, moe_top_p: 1.0,
@@ -425,7 +426,7 @@ impl Checkpoint {
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
-            demandkv: None,
+            temperature: Default::default(), demandkv: None,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
             wsp_adapter: None, loop_cfg: LoopConfig::default(),
             draft_min_prob: 0.0, moe_top_p: 1.0,
@@ -505,7 +506,7 @@ impl Checkpoint {
             shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             shared_generation: 0,
-            demandkv: None,
+            temperature: Default::default(), demandkv: None,
             kv_cache: KvCacheMode::Fp32,
             target_quant: None,
             quant_lm_head: false,
@@ -676,6 +677,10 @@ impl Checkpoint {
 
     pub(crate) fn shared_identity(&self) -> (u64, u64) {
         (self.shared_id, self.shared_generation)
+    }
+
+    pub(crate) fn clear_attention_template(&mut self) {
+        *self.qwen4_template.get_mut() = None;
     }
 
     pub(crate) fn qwen4_template(&self) -> Option<Rc<crate::qwen4::Qwen4Template>> {
@@ -1221,7 +1226,7 @@ impl Checkpoint {
         })
     }
 
-    fn row_matrix_into(&self, m: Matrix<'_>, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
+    pub(crate) fn row_matrix_into(&self, m: Matrix<'_>, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
         if row >= m.rows {
             return Err(format!("row {row} outside {base} ({} rows)", m.rows));
         }

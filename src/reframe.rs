@@ -590,7 +590,7 @@ mod tests {
                 eps: 1e-6,
                 theta: 10000.,
                 offset: 0.,
-                rope_delta: 0,
+                rope_delta: 0, temperature: Default::default(),
             },
             vec![1., 1.],
         )

@@ -381,7 +381,7 @@ impl MuseGlimmer {
             tree_kv_dirty: true,
             batch_row_meta,
             batch_kv_desc,
-            tape: OpsTape::default(),
+            tape: OpsTape::with_temperature(c.global_temperature()),
             emb_scratch: Vec::new(),
         })
     }
@@ -1397,7 +1397,7 @@ impl MuseGlimmer {
                     eps,
                     rope_theta: layer.rope_theta,
                     scale: attn_scale,
-                    pad0: 0.0,
+                    auto_gain: 0,
                 };
                 first.tape.batch_attn_stage(
                     attn_q,

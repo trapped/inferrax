@@ -63,7 +63,7 @@ impl Block {
                 (names, Shape {
                     nk: nk as u32, heads: nv as u32, dk: dk as u32, dv: dv as u32,
                     conv: config.kernel as u32, gate: u32::from(config.sigmoid_gate),
-                    rotary: 0, pos: 0, eps: config.eps, theta: 1., offset: 0., rope_delta: 0,
+                    rotary: 0, pos: 0, eps: config.eps, theta: 1., offset: 0., rope_delta: 0, temperature: Default::default(),
                 }, QsaShape::default())
             }
             Attention::Full { config, .. } => {
@@ -103,7 +103,7 @@ impl Block {
                         crate::checkpoint::KvCacheMode::Qjl2 => 7,
                     },
                     rotary: config.rotary as u32, pos: 0,
-                    eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0,
+                    eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0, temperature: config.temperature.into(),
                 }, qsa)
             }
             Attention::Resident(_) => return Err("attention already initialized".into()),

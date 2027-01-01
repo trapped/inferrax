@@ -1094,6 +1094,7 @@ struct M5MqaShape {
     uint heads, dim, qkv_stride;
     uint base_pos, span, first;
     uint kv_fp16, use_indices, topk;
+    AttentionTemperature temperature;
 };
 
 struct M5IdxShape {
@@ -1366,7 +1367,7 @@ kernel void m5_mqa_flash(constant M5MqaShape &s [[buffer(0)]],
     uint seq_len = s.base_pos + t + 1u;
     bool indexed = (s.use_indices != 0u) && (seq_len > s.topk);
     uint attend_len = indexed ? s.topk : seq_len;
-    float scale = rsqrt(float(s.dim));
+    float scale = rsqrt(float(s.dim)) * attention_gain(s.temperature, seq_len - 1u);
 
     device const float4 *q4 = reinterpret_cast<device const float4 *>(
         qkv + ulong(tok) * s.qkv_stride + ulong(head) * s.dim);
@@ -5033,6 +5034,7 @@ kernel void m5_mtp_reduce_embed_q8(constant M5MtpBridgeShape &s [[buffer(0)]],
 kernel void m5_prefill_mqa_repack_q(device const float *qkv [[buffer(0)]],
                                     device half *q_h [[buffer(1)]],
                                     constant uint4 &dims [[buffer(2)]], // (m, qkv_stride, heads=16, mode)
+                                    constant M5MqaShape &s [[buffer(3)]],
                                     uint2 pos [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     uint h = pos.x;
@@ -5048,5 +5050,5 @@ kernel void m5_prefill_mqa_repack_q(device const float *qkv [[buffer(0)]],
     }
     device const float4 *src4 = reinterpret_cast<device const float4 *>(
         qkv + ulong(tok) * qkv_stride + ulong(h) * 256u);
-    dst4[tid] = half4(src4[tid]);
+    dst4[tid] = half4(src4[tid] * attention_gain(s.temperature, s.base_pos + tok));
 }

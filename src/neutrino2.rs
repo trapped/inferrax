@@ -1448,6 +1448,8 @@ impl Neutrino2 {
         let head_n0 = file.head_n0;
         let limit = cfg.max_pos;
 
+        let mut temperature = c.global_temperature();
+        temperature.auto &= cfg.log_scaling_floor <= 0.;
         Ok(Self {
             cfg, infer_loop, loop_bufs, kv_mode, limit,
             has_mtp: c.has_neutrino2_mtp(),
@@ -1461,7 +1463,7 @@ impl Neutrino2 {
             head_t3_pay, head_t3_al, head_t0_w, head_inv_perm,
             head_n4, head_n3, head_nt, head_n0,
             message_queries, layers, visits, scratch,
-            embed, emb_scratch: Vec::new(), draft: None, conv_restore_tbl: None, pending_post: None, tape: OpsTape::default(),
+            embed, emb_scratch: Vec::new(), draft: None, conv_restore_tbl: None, pending_post: None, tape: OpsTape::with_temperature(temperature),
             _packed: packed, _file: file,
         })
     }

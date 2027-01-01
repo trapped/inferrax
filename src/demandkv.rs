@@ -2,7 +2,9 @@
 //! All mutable state belongs to one decoder. Only calibration is shared.
 mod budget;
 mod router;
+mod stage;
 mod store;
+pub(crate) use stage::Stage;
 
 use crate::{Checkpoint, KvCacheMode};
 use blake2::{Blake2b, Digest, digest::consts::U16};
@@ -73,7 +75,7 @@ struct Calibration {
 pub(crate) struct Plan {
     pub(crate) config: Config,
     weights: Vec<Rc<Weights>>,
-    allocation: Option<Vec<usize>>,
+    allocation: std::cell::OnceCell<Vec<usize>>,
 }
 
 impl Checkpoint {
@@ -100,7 +102,7 @@ impl Checkpoint {
             ));
         }
         let mut weights = Vec::new();
-        let mut allocation = None;
+        let allocation = std::cell::OnceCell::new();
         if let Some(path) = &config.router {
             let file = std::fs::File::open(path)
                 .map_err(|e| format!("--demandkv-router {}: {e}", path.display()))?;
@@ -117,7 +119,7 @@ impl Checkpoint {
                 {
                     return Err("invalid DemandKV L1 distortion table".into());
                 }
-                allocation = Some(budget::allocate(config.budget, &curves)?);
+                let _ = allocation.set(budget::allocate(config.budget, &curves)?);
             }
             weights = cal.layers.into_iter().map(Rc::new).collect();
         }
@@ -131,7 +133,32 @@ impl Checkpoint {
 }
 
 impl Plan {
-    pub fn layers(
+    // Decoder construction supplies the actual execution order, including
+    // repeated visits. Cache the static allocation across requests.
+    pub fn load(
+        &self,
+        c: &Checkpoint,
+        s: Shape,
+        names: &[String],
+        prefill: Rc<Cell<usize>>,
+    ) -> Result<Vec<Layer>, String> {
+        if self.config.router.is_none() && self.allocation.get().is_none() {
+            let mut seen = std::collections::HashMap::new();
+            let mut scores = Vec::with_capacity(names.len());
+            for name in names {
+                if !seen.contains_key(name) {
+                    seen.insert(name, budget::score(c, name, s.nq)?);
+                }
+                scores.push(seen[name]);
+            }
+            let _ = self
+                .allocation
+                .set(budget::static_allocation(self.config.budget, &scores)?);
+        }
+        self.layers(s, names.len(), prefill)
+    }
+
+    fn layers(
         &self,
         s: Shape,
         count: usize,
@@ -153,10 +180,14 @@ impl Plan {
         }
         let base = self
             .allocation
-            .clone()
+            .get()
+            .cloned()
             .unwrap_or_else(|| vec![self.config.budget; count]);
+        if base.len() != count {
+            return Err("DemandKV global layer count changed".into());
+        }
         let mut quotas = Quotas::new(base.clone());
-        if self.allocation.is_none() && count > 1 && self.config.budget > MIN {
+        if self.allocation.get().is_none() && count > 1 && self.config.budget > MIN {
             quotas.profile = Some(vec![vec![]; count]);
         }
         let quotas = Rc::new(RefCell::new(quotas));
@@ -228,6 +259,15 @@ fn tail_mass(selected: f32, full: f32) -> f32 {
 }
 
 impl Layer {
+    pub fn prefilling(&self) -> bool {
+        self.prefill.get() != 0
+    }
+
+    pub fn needs_query(&self, end: usize) -> bool {
+        let q = self.quotas.borrow();
+        self.prefill.get() == end && q.profile.is_some() && end > q.base[0] * PAGE
+    }
+
     pub fn append(&mut self, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
         let s = self.shape;
         let width = s.nk * s.d;

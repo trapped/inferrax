@@ -1920,6 +1920,8 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
     };
 
     let demand_flags = |s: &mut String| {
+        s.push_str(&flag("--attn-temp-gain <f>", "Global attention logit multiplier (default 1)"));
+        s.push_str(&flag("--attn-temp-auto", "Scale default-RoPE global attention beyond position 16384"));
         s.push_str(&flag("--demandkv", "Page global KV for text-only LFM3 and Qwen (disables drafting)"));
         s.push_str(&flag("--demandkv-budget <tokens>", "Mean global budget (default 1024, minimum 320, multiple of 16)"));
         s.push_str(&flag("--demandkv-cold-dir <path>", "Use file-backed KV instead of host RAM"));

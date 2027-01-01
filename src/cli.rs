@@ -205,6 +205,22 @@ fn take_val<'a>(
     }
 }
 
+impl crate::AttentionTemperature {
+    pub fn parse(&mut self, args: &[String], i: &mut usize) -> Result<(), String> {
+        let (flag, eq) = split_flag(&args[*i]);
+        match flag {
+            "--attn-temp-auto" => self.auto = parse_bool_flag(flag, eq)?,
+            "--attn-temp-gain" => {
+                self.gain = take_val(args, i, flag, eq)?.parse()
+                    .map_err(|_| format!("{flag} requires a finite positive multiplier"))?;
+                self.validate()?;
+            }
+            _ => return Err(format!("unknown option: {flag}")),
+        }
+        Ok(())
+    }
+}
+
 /// Shared by the server, chat and generation commands.
 #[derive(Default)]
 pub struct DemandArgs {
@@ -281,6 +297,7 @@ pub struct ServeArgs {
     pub default_thinking: String,
     pub prefix_cache_entries: usize,
     pub kv_cache: KvCacheMode,
+    pub temperature: crate::AttentionTemperature,
     pub demandkv: Option<crate::demandkv::Config>,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
@@ -308,6 +325,7 @@ impl ServeArgs {
         cfg.shared_cache_explicit = self.shared_cache_explicit;
         cfg.expert_cache_bytes = self.expert_cache_bytes;
         cfg.reframe = self.reframe;
+        cfg.temperature = self.temperature;
         cfg.demandkv = self.demandkv.clone();
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
@@ -335,6 +353,7 @@ pub struct ChatArgs {
     pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub kv_cache: KvCacheMode,
+    pub temperature: crate::AttentionTemperature,
     pub demandkv: Option<crate::demandkv::Config>,
     pub max_model_len: Option<usize>,
     pub max_tokens: usize,
@@ -565,6 +584,7 @@ fn parse_serve_args_with_harness(
     let mut elastic = false;
     let mut reframe = crate::reframe::Config::default();
     let mut reframe_options = false;
+    let mut temperature = crate::AttentionTemperature::default();
     let mut demand = DemandArgs::default();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut target_quant: Option<QuantFormat> = None;
@@ -695,6 +715,7 @@ fn parse_serve_args_with_harness(
                     .parse()
                     .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
             }
+            "--attn-temp-gain" | "--attn-temp-auto" => temperature.parse(args, &mut i)?,
             opt if opt.starts_with("--demandkv") => demand.parse(args, &mut i)?,
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
@@ -767,6 +788,7 @@ fn parse_serve_args_with_harness(
         default_thinking,
         prefix_cache_entries,
         kv_cache,
+        temperature,
         demandkv,
         target_quant,
         act_quant,
@@ -784,6 +806,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut shared_cache_bytes: usize = 2048 << 20;
     let mut shared_cache_explicit = false;
     let mut expert_cache_bytes: usize = default_expert_cache_bytes();
+    let mut temperature = crate::AttentionTemperature::default();
     let mut demand = DemandArgs::default();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut max_model_len: Option<usize> = None;
@@ -878,6 +901,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             "--system" => {
                 system_prompt = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
             }
+            "--attn-temp-gain" | "--attn-temp-auto" => temperature.parse(args, &mut i)?,
             opt if opt.starts_with("--demandkv") => demand.parse(args, &mut i)?,
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
@@ -917,6 +941,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
         shared_cache_explicit,
         expert_cache_bytes,
         kv_cache,
+        temperature,
         demandkv,
         max_model_len,
         max_tokens,

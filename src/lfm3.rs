@@ -291,11 +291,13 @@ impl Lfm3 {
             visits.splice(core.clone(), core.clone().chain(core.clone()).chain(core));
         }
         let mut demand = if let (Some(plan), Some(prefill)) = (&c.demandkv, prefill) {
-            let count = visits
+            let names: Vec<_> = visits
                 .iter()
                 .filter(|&&i| cfg.layer_types[i] == Kind::FullAttention)
-                .count();
-            plan.layers(
+                .map(|i| format!("model.layers.{i}.self_attn"))
+                .collect();
+            plan.load(
+                c,
                 crate::demandkv::Shape {
                     nq: cfg.num_attention_heads,
                     nk: cfg.num_key_value_heads,
@@ -305,7 +307,7 @@ impl Lfm3 {
                     theta: 1e6,
                     long: cfg.max_position_embeddings > 131072,
                 },
-                count,
+                &names,
                 prefill,
             )?
         } else {
@@ -391,7 +393,7 @@ impl Lfm3 {
             recurrence,
             taps: None,
             final_norm,
-            tape: OpsTape::default(),
+            tape: OpsTape::with_temperature(c.global_temperature()),
             embeddings: Vec::new(),
         })
     }
@@ -583,12 +585,18 @@ impl Layer {
                         let count = n * nk * h;
                         paged.append(pos, s.k.as_slice(count), s.v.as_slice(count))?;
                         if let Some(stage) = stage {
-                            paged.profile(&s.q_or_conv.as_slice(n * d)[(n - 1) * d..])?;
+                            if paged.needs_query(pos + n) {
+                                let mut q =
+                                    s.q_or_conv.as_slice::<f32>(n * d)[(n - 1) * d..].to_vec();
+                                tape.temperature.scale(pos + n - 1, &mut q);
+                                paged.profile(&q)?;
+                            }
                             let len = (pos + n) * nk * h;
                             paged.stage(stage.k.as_mut_slice(len), stage.v.as_mut_slice(len));
                             params.kv_cap = stage.capacity as u32;
                             Some((stage.k.as_buf(), stage.v.as_buf(), None, None))
                         } else {
+                            tape.temperature.scale(pos, s.q_or_conv.as_mut_slice(d));
                             paged.attend(s.q_or_conv.as_slice(d), s.mixed.as_mut_slice(d))?;
                             None
                         }

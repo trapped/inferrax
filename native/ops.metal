@@ -13795,7 +13795,7 @@ struct OpsBatchAttnParams {
     float eps;
     float rope_theta;
     float scale;
-    float pad0;
+    uint auto_gain;
 };
 
 kernel void ops_qk_norm_rope_batch(device float *q_buf [[buffer(0)]],
@@ -13963,7 +13963,8 @@ kernel void ops_attn_batch(device const float *q_buf [[buffer(0)]],
     }
 
     device const float4 *q4 = reinterpret_cast<device const float4 *>(q_buf);
-    float4 qv = (lane < hd4) ? (q4[qoff4 + lane] * p.scale) : float4(0.0f);
+    float scale = p.scale * attention_gain(AttentionTemperature{1.f, p.auto_gain}, row.pos);
+    float4 qv = (lane < hd4) ? (q4[qoff4 + lane] * scale) : float4(0.0f);
     float4 acc = float4(0.0f);
     float m_val = -1e30f;
     float l_val = 0.0f;
@@ -18068,5 +18069,16 @@ kernel void ops_n2_draft_tap_mix(device const float *t0 [[buffer(0)]],
             dst[c] = buf[c] * inv_m * nm[c];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void ops_query_gain(device float *q [[buffer(0)]],
+                           constant OpsAttnParams &p [[buffer(1)]],
+                           constant OpsTreeMeta &tm [[buffer(2)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    uint t = gid.y;
+    uint pos = p.base_pos + ((tm.tree_mode && t < 16u) ? uint(tm.depths[t]) : t);
+    if (pos > 16384u) {
+        q[ulong(t) * p.nq * p.head_dim + gid.x] *= attention_gain(AttentionTemperature{1.f, 1u}, pos);
     }
 }
