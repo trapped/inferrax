@@ -12,6 +12,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("ids", help="comma-separated input IDs, including generated prefix")
     parser.add_argument("--trace", type=Path, help="raw float32 post-layer rows to compare")
+    parser.add_argument("--continuation", help="check every comma-separated greedy output ID")
     parser.add_argument("--logits", default="288,1858")
     args = parser.parse_args()
     cfg = json.loads((args.model / "config.json").read_text())
@@ -36,7 +37,8 @@ def main():
         if w.dtype != np.uint32:
             return w
         scale, bias = tensor(key + ".scales"), tensor(key + ".biases")
-        group = cfg["quantization"]["group_size"]
+        quant = cfg["quantization"]
+        group = quant.get(key, quant)["group_size"]
         bits = 32 * w.shape[1] // (scale.shape[1] * group)
         shifts = np.arange(0, 32, bits, dtype=np.uint32)
         codes = ((w[..., None] >> shifts) & ((1 << bits) - 1)).reshape(*scale.shape, group)
@@ -46,6 +48,8 @@ def main():
         return x * weight(key) / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + cfg["norm_eps"])
 
     ids = list(map(int, args.ids.split(",")))
+    expected = list(map(int, args.continuation.split(","))) if args.continuation else []
+    ids.extend(expected[:-1])
     emb = weight("model.embed_tokens")
     x = emb[ids]
     n, width = x.shape
@@ -97,6 +101,16 @@ def main():
         if trace is not None:
             err = x[-1] - trace[i]
             print(i, "rms", np.sqrt(np.mean(err ** 2)), "max", abs(err).max())
+    if expected:
+        # The causal mask makes each of these logits independent of later IDs.
+        hidden = norm(x[-len(expected):], "model.embedding_norm")
+        actual = np.argmax(hidden @ emb.T, axis=1)
+        mismatches = np.flatnonzero(actual != expected)
+        if mismatches.size:
+            i = mismatches[0]
+            raise SystemExit(f"position {i + 1} expected {expected[i]} got {actual[i]}")
+        print(f"matched {len(expected)} greedy IDs")
+        return
     logits = emb @ norm(x[-1], "model.embedding_norm")
     print("argmax", logits.argmax())
     for token in map(int, args.logits.split(",")):

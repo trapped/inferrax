@@ -1,0 +1,8 @@
+{
+  "general0": "The lighthouse keeper recorded the changing tides every morning. On the first day of autumn,",
+  "general1": "The train wound through a valley of orchards and steep cliffs. Through the carriage window I could see",
+  "code0": "def summarize_temperatures(samples):\n    \"\"\"Return a dictionary with the minimum, maximum and mean, or None for empty input.\"\"\"\n",
+  "code1": "def group_by_initial(words):\n    \"\"\"Map each lowercase initial to a list of the corresponding words. Ignore empty strings.\"\"\"\n    groups = {}\n",
+  "chat0": "<|startoftext|><|im_start|>user\nSuggest three quiet activities for a rainy afternoon at a seaside cottage and explain each one briefly.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "chat1": "<|startoftext|><|im_start|>user\nExplain to a curious child how a seed travels from a tree to a new place. Use a short example.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}

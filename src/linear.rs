@@ -1146,10 +1146,15 @@ mod tests {
     #[test]
     fn mlx_affine_tiles_match_unpacked_fp64() {
         let gpu = Linear::new().unwrap();
-        let (rows, width) = (7, 512);
-        let inputs: Vec<Vec<f32>> = (0..8).map(|t| (0..width)
+        use crate::ops::{OpsBuf, OpsBuffer, OpsTape};
+        // Cross both 32-row tile boundaries with a K that is not a multiple of 256.
+        let (rows, width, count) = (33, 384, 35);
+        let inputs: Vec<Vec<f32>> = (0..count).map(|t| (0..width)
             .map(|j| ((j + t * 5) as f32 * 0.1).cos()).collect()).collect();
         let xs: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
+        let mut x = OpsBuffer::new(&gpu, count * width * 4, true).unwrap();
+        x.as_mut_slice(count * width).copy_from_slice(&inputs.concat());
+        let y = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
         for bits in [4, 8] {
             let data: Vec<_> = (0..rows * width * bits / 8).map(|i| (i * 73 + i / 3) as u8).collect();
             for group in [32, 64, 128] {
@@ -1164,8 +1169,20 @@ mod tests {
                     let biases = encoded(dtype, &values.iter().rev().copied().collect::<Vec<_>>());
                     let affine = Some(Affine { bits, group, dtype, scales: &scales, biases: &biases });
                     let packed = gpu.pack(width, &data, affine, 65536).unwrap();
-                    for n in [1, 3, 8] {
-                        let ys = gpu.apply_batch(&xs[..n], Some(&packed), rows, Dtype::U32, &data, affine).unwrap();
+                    let matrix = crate::checkpoint::Matrix {
+                        rows, width, dtype: Dtype::U32, data: &data, affine,
+                        packed: Some(&packed), quant: None, native_quant: None,
+                    };
+                    let mut tape = OpsTape::default();
+                    tape.project(NativeProjection::matrix(&matrix).unwrap(), x.as_buf(),
+                        OpsBuf::NULL, OpsBuf::NULL, y.as_buf(), count, false);
+                    tape.execute(&gpu, &[]).unwrap();
+                    for n in [1, 3, 8, count] {
+                        let ys = if n == count {
+                            y.as_slice::<f32>(n * rows).chunks_exact(rows).map(<[f32]>::to_vec).collect()
+                        } else {
+                            gpu.apply_batch(&xs[..n], Some(&packed), rows, Dtype::U32, &data, affine).unwrap()
+                        };
                         for (x, y) in xs.iter().zip(ys) {
                             for (r, got) in y.iter().enumerate() {
                                 let expected: f64 = x.iter().enumerate().map(|(j, &v)| {
