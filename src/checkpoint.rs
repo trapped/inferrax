@@ -988,6 +988,7 @@ impl Checkpoint {
     /// Zero-copy Metal buffer handles `(w, s, b)` + `(rows, cols)` for a
     /// 2D 8-bit group-64 BF16-parameter affine tensor (e.g. `embed_tokens`),
     /// copying 0 bytes into RAM. Pointers remain valid while `&self` is borrowed.
+    #[expect(clippy::type_complexity)]
     pub(crate) fn q8_affine_mmap_ptrs(
         &self,
         base: &str,
@@ -1106,7 +1107,7 @@ impl Checkpoint {
                 .or_else(|| base.strip_prefix("language_model.").and_then(|k| table.get(k)))
                 .or_else(|| {
                     if !base.starts_with("language_model.") {
-                        table.get(&format!("language_model.{base}"))
+                        table.get(format!("language_model.{base}"))
                     } else {
                         None
                     }

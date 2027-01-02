@@ -420,7 +420,7 @@ pub fn f32_to_ue8m0_ceil(scale: f32) -> u8 {
 #[inline]
 pub fn ue8m0_to_f32(e: u8) -> f32 {
     if e == 0 {
-        5.877_471_8e-39_f32
+        5.877_472e-39_f32
     } else {
         f32::from_bits((e as u32) << 23)
     }
@@ -1121,6 +1121,7 @@ impl QuantMatrix {
                     }
                 } else {
                     let mask = (1u16 << q.bits) - 1;
+                    #[expect(clippy::needless_range_loop)]
                     for i in 0..cols {
                         let bit = i * q.bits;
                         let pos = bit / 8;
@@ -1492,7 +1493,7 @@ fn quantize_affine_g64_mse(slice: &[f32], qmax: u8, out_q: &mut [u8; 64]) -> (u1
         if v < lo { lo = v; }
         if v > hi { hi = v; }
     }
-    if !(hi > lo) {
+    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
         out_q.fill(0);
         return (0u16, f32_to_bf16(lo));
     }
@@ -2459,6 +2460,6 @@ mod tests {
         let qm = QuantMatrix::from_f32(QuantFormat::MxFp4, 4, 64, &vec![0.1; 256]).unwrap();
         let gpu = engine.upload(&qm).unwrap();
         assert!(engine.matmul(&gpu, &vec![f32::INFINITY; 64], 1).is_err());
-        assert!(engine.matmul(&gpu, &vec![0.0; 32], 1).is_err());
+        assert!(engine.matmul(&gpu, &[0.0; 32], 1).is_err());
     }
 }

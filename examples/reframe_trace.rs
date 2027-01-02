@@ -18,7 +18,7 @@ fn prompt(tok: &Tokenizer, req: usize) -> Vec<u32> {
     let mut log = String::new();
     for i in 0..300 {
         let delay = 12 + (i * 37 + req * 19) % 80;
-        let status = if (i + req) % 29 == 0 { 503 } else { 200 };
+        let status = if (i + req).is_multiple_of(29) { 503 } else { 200 };
         log.push_str(&format!(
             "event={i} GET /{service}/orders/{} region={} status={status} duration={delay}ms\n",
             i + 1000, i % 3

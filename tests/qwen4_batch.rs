@@ -1367,20 +1367,20 @@ fn qwen4_resident_moe_oq4e_8bit_g128_and_unsloth_5bit_down_match_host_oracle() {
             match variant {
                 Variant::Oq4eG128Shared => {
                     let scales: Vec<u8> = (0..256 * 2)
-                        .flat_map(|g| ((0x3a80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                        .flat_map(|g| (0x3a80u16 + (g % 7) as u16 * 8).to_le_bytes())
                         .collect();
                     let biases: Vec<u8> = (0..256 * 2)
-                        .flat_map(|g| ((0xbc40u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                        .flat_map(|g| (0xbc40u16 + (g % 5) as u16 * 8).to_le_bytes())
                         .collect();
                     s.add(&format!("{base}.scales"), "BF16", &[256, 2], &scales);
                     s.add(&format!("{base}.biases"), "BF16", &[256, 2], &biases);
                 }
                 Variant::Unsloth5BitDown => {
                     let scales: Vec<u8> = (0..256 * 4)
-                        .flat_map(|g| ((0x3a80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                        .flat_map(|g| (0x3a80u16 + (g % 7) as u16 * 8).to_le_bytes())
                         .collect();
                     let biases: Vec<u8> = (0..256 * 4)
-                        .flat_map(|g| ((0xbc40u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                        .flat_map(|g| (0xbc40u16 + (g % 5) as u16 * 8).to_le_bytes())
                         .collect();
                     s.add(&format!("{base}.scales"), "BF16", &[256, 4], &scales);
                     s.add(&format!("{base}.biases"), "BF16", &[256, 4], &biases);
@@ -1395,10 +1395,10 @@ fn qwen4_resident_moe_oq4e_8bit_g128_and_unsloth_5bit_down_match_host_oracle() {
                 // 5-bit g64: 256 cols -> 40 U32 words/row (160 bytes/row).
                 let codes: Vec<u8> = (0..4 * 256 * 160).map(|i| (i * 23 + i / 19 + 53) as u8).collect();
                 let scales: Vec<u8> = (0..4 * 256 * 4)
-                    .flat_map(|g| ((0x3b00u16 + (g % 9) as u16 * 8) as u16).to_le_bytes())
+                    .flat_map(|g| (0x3b00u16 + (g % 9) as u16 * 8).to_le_bytes())
                     .collect();
                 let biases: Vec<u8> = (0..4 * 256 * 4)
-                    .flat_map(|g| ((0xbc80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                    .flat_map(|g| (0xbc80u16 + (g % 7) as u16 * 8).to_le_bytes())
                     .collect();
                 s.add(&format!("{base}.weight"), "U32", &[4, 256, 40], &codes);
                 s.add(&format!("{base}.scales"), "BF16", &[4, 256, 4], &scales);
@@ -1508,7 +1508,7 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
                 json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
             );
         };
-        let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        let add_f32 = |add: &mut AddTensor<'_>, name: &str, shape: &[usize], vals: &[f32]| {
             assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
             let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
             add(name, "F32", shape, &bytes);
@@ -1567,10 +1567,10 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
             add(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
             let groups = cols / if matches!(variant, Variant::Oq4eG128Shared) { 128 } else { 64 };
             let scales: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0x3a00u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0x3a00u16 + (g % 7) as u16 * 8).to_le_bytes())
                 .collect();
             let biases: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0xbc00u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0xbc00u16 + (g % 5) as u16 * 8).to_le_bytes())
                 .collect();
             add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
             add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
@@ -1696,7 +1696,7 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
             json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
         );
     };
-    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+    let add_f32 = |add: &mut AddTensor<'_>, name: &str, shape: &[usize], vals: &[f32]| {
         assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
         let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
         add(name, "F32", shape, &bytes);
@@ -1965,7 +1965,7 @@ fn qwen4_wy_nax_deltanet_128_and_qsa_dk256_match_oracle() {
             json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
         );
     };
-    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+    let add_f32 = |add: &mut AddTensor<'_>, name: &str, shape: &[usize], vals: &[f32]| {
         assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
         let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
         add(name, "F32", shape, &bytes);
@@ -1986,16 +1986,16 @@ fn qwen4_wy_nax_deltanet_128_and_qsa_dk256_match_oracle() {
     add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_down.weight", &[64, 8192], &down);
     add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_up.weight", &[8192, 64], &up);
 
-    let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
+    let add_u4 = |add: &mut AddTensor<'_>, base: &str, rows: usize, cols: usize, seed: usize| {
         let codes: Vec<u8> = (0..rows * (cols / 2))
             .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
             .collect();
         let groups = cols / 64;
         let scales: Vec<u8> = (0..rows * groups)
-            .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+            .flat_map(|g| (0x3900u16 + ((g + seed) % 7) as u16 * 8).to_le_bytes())
             .collect();
         let biases: Vec<u8> = (0..rows * groups)
-            .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+            .flat_map(|g| (0xbb00u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
             .collect();
         add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
         add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
@@ -2177,21 +2177,21 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
             json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
         );
     };
-    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+    let add_f32 = |add: &mut AddTensor<'_>, name: &str, shape: &[usize], vals: &[f32]| {
         assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
         let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
         add(name, "F32", shape, &bytes);
     };
-    let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
+    let add_u4 = |add: &mut AddTensor<'_>, base: &str, rows: usize, cols: usize, seed: usize| {
         let codes: Vec<u8> = (0..rows * (cols / 2))
             .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
             .collect();
         let groups = cols / 64;
         let scales: Vec<u8> = (0..rows * groups)
-            .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+            .flat_map(|g| (0x3900u16 + ((g + seed) % 7) as u16 * 8).to_le_bytes())
             .collect();
         let biases: Vec<u8> = (0..rows * groups)
-            .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+            .flat_map(|g| (0xbb00u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
             .collect();
         add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
         add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
@@ -2444,21 +2444,21 @@ fn qwen4_tree_verify_matches_serial() {
                 json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
             );
         };
-        let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        let add_f32 = |add: &mut AddTensor<'_>, name: &str, shape: &[usize], vals: &[f32]| {
             assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
             let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
             add(name, "F32", shape, &bytes);
         };
-        let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
+        let add_u4 = |add: &mut AddTensor<'_>, base: &str, rows: usize, cols: usize, seed: usize| {
             let codes: Vec<u8> = (0..rows * (cols / 2))
                 .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
                 .collect();
             let groups = cols / 64;
             let scales: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0x3900u16 + ((g + seed) % 7) as u16 * 8).to_le_bytes())
                 .collect();
             let biases: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0xbb00u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
                 .collect();
             add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
             add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
@@ -2835,11 +2835,7 @@ fn qwen4_native_mtp_matches_serial_and_speculates() {
         .filter_map(|k| {
             if let Some(suf) = k.strip_prefix("language_model.model.layers.0.") {
                 Some((k.clone(), format!("language_model.mtp.layers.0.{suf}")))
-            } else if let Some(suf) = k.strip_prefix("language_model.model.hyper_connection_mixer.") {
-                Some((k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}")))
-            } else {
-                None
-            }
+            } else { k.strip_prefix("language_model.model.hyper_connection_mixer.").map(|suf| (k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}"))) }
         })
         .collect();
     for (src_k, dst_k) in copy_keys {
@@ -3096,3 +3092,5 @@ fn demandkv_qwen4_sparse_decode_beyond_original_indexer_budget() {
     c.set_demandkv(None).unwrap();
     assert_eq!(c.decoder().unwrap().context_limit(), 32);
 }
+
+type AddTensor<'a> = dyn FnMut(&str, &str, &[usize], &[u8]) + 'a;

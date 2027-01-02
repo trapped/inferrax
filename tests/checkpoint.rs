@@ -817,10 +817,10 @@ fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() 
                     .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 31) ^ (seed * 29)) & 0xff) as u8)
                     .collect();
                 let scales: Vec<u8> = (0..rows * groups)
-                    .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                    .flat_map(|g| (0x3900u16 + ((g + seed) % 7) as u16 * 8).to_le_bytes())
                     .collect();
                 let biases: Vec<u8> = (0..rows * groups)
-                    .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                    .flat_map(|g| (0xbb00u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
                     .collect();
                 self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
                 self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
@@ -833,7 +833,7 @@ fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() 
             .map(|i| {
                 let tok = i / hidden;
                 let c = i % hidden;
-                let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+                let sgn = if (tok * 5 + c).is_multiple_of(3) { -1.0 } else { 1.0 };
                 sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
             })
             .collect();
@@ -884,10 +884,10 @@ fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() 
                 }
             }
             let scales: Vec<u8> = (0..experts * rows * groups)
-                .flat_map(|g| ((0x3a40u16 + ((g + pi * 3) % 7) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0x3a40u16 + ((g + pi * 3) % 7) as u16 * 8).to_le_bytes())
                 .collect();
             let biases: Vec<u8> = (0..experts * rows * groups)
-                .flat_map(|g| ((0xbc00u16 + ((g + pi * 5) % 5) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0xbc00u16 + ((g + pi * 5) % 5) as u16 * 8).to_le_bytes())
                 .collect();
             b.add_raw(&format!("{base}.weight"), "U32", &[experts, rows, row_words], &codes);
             b.add_raw(&format!("{base}.scales"), "BF16", &[experts, rows, groups], &scales);
@@ -1041,10 +1041,10 @@ fn mistral5_wy_nax_gdp_and_sparse_mqa_match_serial_decode() {
                 .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 31) ^ (seed * 29)) & 0xff) as u8)
                 .collect();
             let scales: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0x3900u16 + ((g + seed) % 7) as u16 * 8).to_le_bytes())
                 .collect();
             let biases: Vec<u8> = (0..rows * groups)
-                .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                .flat_map(|g| (0xbb00u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
                 .collect();
             self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
             self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
@@ -1056,7 +1056,7 @@ fn mistral5_wy_nax_gdp_and_sparse_mqa_match_serial_decode() {
         .map(|i| {
             let tok = i / hidden;
             let c = i % hidden;
-            let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+            let sgn = if (tok * 5 + c).is_multiple_of(3) { -1.0 } else { 1.0 };
             sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
         })
         .collect();
@@ -1235,7 +1235,7 @@ fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
         .map(|i| {
             let tok = i / hidden;
             let c = i % hidden;
-            let sgn = if (tok * 3 + c) % 2 == 0 { 1.0 } else { -1.0 };
+            let sgn = if (tok * 3 + c).is_multiple_of(2) { 1.0 } else { -1.0 };
             sgn * (((tok * 7 + c * 5) % 9 + 1) as f32) * 0.04
         })
         .collect();

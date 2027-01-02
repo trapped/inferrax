@@ -93,6 +93,7 @@ impl MuseGlimmerConfig {
 
         let mut rope_theta = Vec::with_capacity(num_layers);
         if let Some(arr) = t.get("layer_rope_theta").and_then(Value::as_array) {
+            #[expect(clippy::needless_range_loop)]
             for i in 0..num_layers {
                 let th = arr
                     .get(i)
@@ -554,6 +555,7 @@ impl MuseGlimmer {
         Ok((logits, tok.unwrap_or(0)))
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn forward_tokens_capturing(
         &mut self,
         c: &Checkpoint,
@@ -608,6 +610,7 @@ impl MuseGlimmer {
         Ok((last_logits, last_tok, captured_all))
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_greedy_capturing(
         &mut self,
         c: &Checkpoint,
@@ -645,6 +648,7 @@ impl MuseGlimmer {
         Ok((target_ids[..keep].to_vec(), 0, captured))
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_tree_capturing(
         &mut self,
         c: &Checkpoint,
@@ -718,6 +722,7 @@ impl MuseGlimmer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::type_complexity)]
     fn forward_chunk(
         &mut self,
         c: &Checkpoint,
@@ -1827,12 +1832,10 @@ mod tests {
                 let (_, ids, _) = m.forward_tokens_capturing(&ckpt, pr, 0, false, true, None).unwrap();
                 let mut last = ids.unwrap();
                 seq.push(last);
-                let mut pos = pr.len();
-                for _ in 0..4 {
+                for pos in pr.len()..pr.len() + 4 {
                     let (_, ids, _) = m.forward_tokens_capturing(&ckpt, &[last], pos, false, true, None).unwrap();
                     last = ids.unwrap();
                     seq.push(last);
-                    pos += 1;
                 }
                 serial_out.push(seq);
             }

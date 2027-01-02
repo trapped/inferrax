@@ -150,7 +150,10 @@ impl Linear {
         unsafe { emlx_prefill_supported(self.handle.as_ptr()) }
     }
 
-    pub(crate) fn prefill_begin_1s_map(&self, p: usize, width: usize) -> Result<&mut [f32], String> {
+    pub(crate) fn prefill_begin_1s_map(
+        &self, p: usize, width: usize, fill: impl FnOnce(&mut [f32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let len = p.checked_mul(width).ok_or("prefill embedding overflow")?;
         let mut err = [0u8; 4096];
         // SAFETY: arena stays alive and drains any pending GPU work before returning the mapped slice.
         let ptr = unsafe {
@@ -166,7 +169,7 @@ impl Linear {
             Err(metal_error(&err))
         } else {
             // SAFETY: arena allocated at least p * width floats in emb_1s shared storage.
-            Ok(unsafe { std::slice::from_raw_parts_mut(ptr, p * width) })
+            fill(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
         }
     }
 
@@ -175,13 +178,12 @@ impl Linear {
         desc: &PrefillPreMoeDesc,
         out_top_ids: &mut [u32],
         out_top_wts: &mut [f32],
-        mut capture_dst: Option<&mut [f32]>,
+        capture_dst: Option<&mut [f32]>,
         capture_start: u32,
         capture_len: u32,
     ) -> Result<(), String> {
         let mut err = [0u8; 4096];
         let cap_ptr = capture_dst
-            .as_deref_mut()
             .map_or(ptr::null_mut(), |s| s.as_mut_ptr());
         // SAFETY: descriptor buffers and output slices stay live across synchronous call.
         let ok = unsafe {

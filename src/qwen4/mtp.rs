@@ -39,6 +39,7 @@ struct MtpShared {
     final_base: String,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
+    #[expect(clippy::type_complexity)]
     cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
     width: usize,
     eps: f32,
@@ -460,6 +461,7 @@ impl Qwen4Mtp {
 
     /// Run `tokens` + `hcs` through the MTP layer stack starting at `start_pos`.
     /// Returns `(optional_greedy_token_for_last_row, last_row_post_layer_hc)`.
+    #[expect(clippy::too_many_arguments)]
     fn step_batch(
         &mut self,
         c: &Checkpoint,
@@ -567,6 +569,7 @@ impl Qwen4Mtp {
         self.step_batch_generic(c, head, vocab, streams, start_pos, 0, need_next_tok)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn step_batch_generic(
         &mut self,
         c: &Checkpoint,

@@ -77,7 +77,7 @@ impl DsparkConfig {
         let rope_theta = opt_f32(mtp, "rope_theta", 1_000_000.0);
         let sliding_window = opt(mtp, "sliding_window_size", 1024);
         let block_size = opt(mtp, "block_size", 8);
-        if block_size < 2 || block_size > 8 {
+        if !(2..=8).contains(&block_size) {
             return Err(format!("dspark requires block_size in 2..=8, got {block_size}"));
         }
         let markov_rank = req(mtp, "markov_rank")?;
@@ -725,7 +725,7 @@ impl DraftLayerKv {
         sliding: usize,
         kv_mode: u32,
     ) -> Result<Self, String> {
-        if kv_mode == 2 && hd % 32 != 0 {
+        if kv_mode == 2 && !hd.is_multiple_of(32) {
             return Err(format!("dspark: INT4 KV cache requires head_dim % 32 == 0, got {hd}"));
         }
         let kv_cap = if is_local {
@@ -859,7 +859,7 @@ impl DsparkSession {
         let q_dim = cfg.nq * cfg.head_dim;
         let kv_dim = cfg.nk * cfg.head_dim;
         let max_dim = h.max(q_dim).max(cfg.inter);
-        let n_tiles = (cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = cfg.unpadded_vocab.div_ceil(512);
 
         let mut kvs = Vec::with_capacity(cfg.num_layers);
         for l in &model.layers {
@@ -1284,7 +1284,7 @@ impl DsparkSession {
 
         // Project draft_h[1 .. 1 + n_drafts] through target lm_head ONCE -> FP16 base_logits!
         let dh_pred = self.draft_h.at(h * 4);
-        let n_tiles = (cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = cfg.unpadded_vocab.div_ceil(512);
         tape.lm_head_batch(
             lm_head,
             dh_pred,
@@ -1410,6 +1410,7 @@ mod tests {
         y
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn cpu_qk_norm_rope(
         buf: &mut [f32],
         gamma: &[f32],
@@ -1580,6 +1581,7 @@ mod tests {
         }
         let mix_row = |row: usize, t: usize, gamma_w: &[f32]| -> Vec<f32> {
             let mut acc = vec![0.0f32; h];
+            #[expect(clippy::needless_range_loop)]
             for k in 0..n_taps {
                 let a = alphas[row][k];
                 let off = (k * tap_stride + t) * h;

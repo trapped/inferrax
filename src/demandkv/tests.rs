@@ -182,7 +182,7 @@ fn fp64_full_sparse_and_section_4_3_tail_residual() {
     let q = [2., 0., 0., 0.];
     let mut k = vec![0.; 4 * n];
     let mut v = vec![0.; 4 * n];
-    let keep = |i: usize| i < 64 || i >= 256 || (120..136).contains(&i);
+    let keep = |i: usize| !(64..256).contains(&i) || (120..136).contains(&i);
     for i in 0..n {
         k[i * 4] = if (120..136).contains(&i) { 2. } else { 0. };
         if keep(i) {

@@ -208,10 +208,10 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         };
         match flag {
             "--offline" => {
-                offline = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+                offline = eq_val.is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
             }
             "--no-draft" => {
-                no_draft = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+                no_draft = eq_val.is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
             }
             "--quant" | "--model-format" => {
                 if target_quant.is_some() {
@@ -571,7 +571,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
             };
             if safe_end > 0 {
                 let mut out = io::stdout();
-                let _ = out.write_all(delta[..safe_end].as_bytes());
+                let _ = out.write_all(&delta.as_bytes()[..safe_end]);
                 let _ = out.flush();
                 *emitted += safe_end;
             }
@@ -904,10 +904,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             .map_err(|_| "background server thread panicked".to_owned())?;
         inferrax::clear_interrupt();
 
-        let (plan, exit_status) = match spawn_res {
-            Ok(pair) => pair,
-            Err(err) => return Err(err),
-        };
+        let (plan, exit_status) = spawn_res?;
 
         let stats = server.stats();
         let mut summary_lines = vec![
@@ -1268,6 +1265,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     };
     let spinner = ui::Spinner::start(spin_label);
 
+    #[expect(clippy::type_complexity)]
     let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>), String> = (|| {
         // SAFETY: local immutable checkpoint directories.
         let mut model = unsafe { Checkpoint::open(dir) }?;
@@ -1370,9 +1368,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             )
         }
         None => {
-            let mut eff_la = if lookahead_explicit {
-                lookahead
-            } else if lookahead > 0 {
+            let mut eff_la = if lookahead_explicit || lookahead > 0 {
                 lookahead
             } else {
                 model.default_mtp_lookahead()

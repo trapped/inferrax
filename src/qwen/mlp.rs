@@ -204,13 +204,14 @@ impl Mlp {
     /// `flags`: bit 0 = routed 4-bit g32 BF16 (else 4-bit g64 BF16);
     ///          bit 1 = shared 8-bit g64 BF16 (including promoted g128, else 4-bit g64 BF16);
     ///          bit 2 = routed down_proj 5-bit g64 BF16 (e.g. Unsloth mixed-bit Qwen4).
+    #[expect(clippy::type_complexity)]
     pub(crate) fn prefill_meta(&self, c: &Checkpoint, width: usize)
         -> Option<(&[String; 3], &[String; 3], usize, usize, usize, bool, u32)>
     {
         let Routed { routing, stacked: true, switch_names, shared_names, .. } = self.inner.routed.as_ref()? else {
             return None;
         };
-        if routing.experts != 256 || routing.top_k > 8 || width % 256 != 0 {
+        if routing.experts != 256 || routing.top_k > 8 || !width.is_multiple_of(256) {
             return None;
         }
         let hidden = c.projection_matrix(&switch_names[0], Some(0)).ok()?.rows;
@@ -259,7 +260,7 @@ impl Mlp {
 
     pub(crate) fn selector(&self, width: usize, experts: usize) -> Option<(usize, bool)> {
         let routing = &self.inner.routed.as_ref()?.routing;
-        (width % 256 == 0 && routing.experts == experts && experts <= 256 && routing.top_k <= 8)
+        (width.is_multiple_of(256) && routing.experts == experts && experts <= 256 && routing.top_k <= 8)
             .then_some((routing.top_k, routing.normalize))
     }
 
@@ -270,7 +271,7 @@ impl Mlp {
         -> Option<(&'a [String; 3], crate::linear::attention::ResidentExperts<'a>)>
     {
         let Routed { routing, stacked: true, switch_names, shared_names, shared_meta, addrs_cache } = self.inner.routed.as_ref()? else { return None };
-        if experts != routing.experts || experts > 256 || routing.top_k > 8 || width % 256 != 0 {
+        if experts != routing.experts || experts > 256 || routing.top_k > 8 || !width.is_multiple_of(256) {
             return None;
         }
         let meta = match shared_meta.get() {

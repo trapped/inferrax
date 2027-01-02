@@ -174,6 +174,7 @@ pub(crate) struct RoutedInput {
 pub(crate) struct ResidentExperts<'a> {
     pub addrs: Cow<'a, [[u64; 3]]>, // gate/up/down GPU addresses; shared expert last
     pub table_buf: Option<Rc<super::Packed>>,
+    #[expect(clippy::type_complexity)]
     pub slot_map: Option<(u64, [u64; 3], Rc<[[u32; 3]; 256]>)>,
     pub resources: Cow<'a, [*mut c_void]>,
     pub hidden: usize,
@@ -374,6 +375,7 @@ pub(crate) struct CachedRouteBindings {
     pub(crate) selector: Option<(usize, bool)>,
 }
 
+#[expect(clippy::large_enum_variant)]
 pub(crate) enum RouteBinding<'a> {
     Cached(Rc<CachedRouteBindings>),
     Dynamic {
@@ -663,20 +665,19 @@ impl State {
         let s = shape;
         if !(1..=64).contains(&s.heads) || s.nk == 0 || !s.heads.is_multiple_of(s.nk)
             || !(1..=256).contains(&s.dk) || !(1..=256).contains(&s.dv)
-            || s.conv > 8 || (if s.conv == 0 { s.gate > 7 || (s.gate >= 4 && s.dk % 32 != 0) } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
+            || s.conv > 8 || (if s.conv == 0 { s.gate > 7 || (s.gate >= 4 && !s.dk.is_multiple_of(32)) } else { s.gate > 1 }) || s.rotary > s.dk || !s.rotary.is_multiple_of(2)
             || (s.conv == 0 && s.dk != s.dv) || s.pos != 0
             || !s.eps.is_finite() || s.eps <= 0. || !s.theta.is_finite() || s.theta <= 0.
         {
             return Err("invalid resident attention shape".into());
         }
-        if qsa.block_topk > 0 {
-            if s.conv != 0 || qsa.n_heads == 0 || qsa.n_heads > 16
+        if qsa.block_topk > 0
+            && (s.conv != 0 || qsa.n_heads == 0 || qsa.n_heads > 16
                 || qsa.head_dim == 0 || qsa.head_dim > 256 || qsa.compress_ratio == 0
-                || qsa.block_topk > 2048 || s.rotary > qsa.head_dim
+                || qsa.block_topk > 2048 || s.rotary > qsa.head_dim)
             {
                 return Err("invalid resident QSA shape".into());
             }
-        }
         let qsa_norms = if s.conv == 0 && qsa.block_topk > 0 { 2 * qsa.head_dim } else { 0 };
         let expected = if s.conv == 0 { 2 * s.dk + qsa_norms } else {
             (2 * s.nk * s.dk + s.heads * s.dv) * s.conv + 2 * s.heads + s.dv
@@ -953,6 +954,7 @@ impl State {
 
     /// Bind consecutive layers. Only the prefix through the first
     /// miss advances. Its final post-attention residual is the host fallback.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], positions: &[usize], eps: f32,
                          slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                          mrope: Option<MropeChunk<'_>>)
@@ -961,6 +963,7 @@ impl State {
         Self::routed_inner(gpu, layers, streams, positions, eps, slabs, final_spec, mrope, None)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn routed_tree(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
                               slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                               tree: &TreeMeta)
@@ -970,6 +973,7 @@ impl State {
         Self::routed_inner(gpu, layers, streams, &positions, eps, slabs, final_spec, None, Some(tree))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], positions: &[usize], eps: f32,
                     slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                     mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
@@ -1034,7 +1038,7 @@ impl State {
             let (attention_ptr, mixers_ptr, dynamic, norm_ptrs, norm_buf) = match &layer.binding {
                 RouteBinding::Cached(b) => {
                     if b.experts != experts { break; }
-                    if channels == 0 || channels % 4 != 0 || b.channels != channels || b.width != width {
+                    if channels == 0 || !channels.is_multiple_of(4) || b.channels != channels || b.width != width {
                         scratch.work = work;
                         return Err("invalid Qwen4 routed mixer or gate dimensions".into());
                     }
@@ -1055,7 +1059,7 @@ impl State {
                 RouteBinding::Dynamic { attention: attn_mats, attention_len, mixers, norms, norm_bufs, .. } => {
                     let attn_packed = attn_mats[..*attention_len].iter().all(|m| m.as_ref().is_some_and(|m| m.packed.is_some()));
                     if mixers[6].rows != experts || !attn_packed || mixers.iter().any(|m| m.packed.is_none()) { break; }
-                    if channels == 0 || channels % 4 != 0 || norms.iter().any(|w| w.len() != channels)
+                    if channels == 0 || !channels.is_multiple_of(4) || norms.iter().any(|w| w.len() != channels)
                         || (mixers[6].width, mixers[7].width, mixers[7].rows) != (width, width, 1) {
                         scratch.work = work;
                         return Err("invalid Qwen4 routed mixer or gate dimensions".into());
@@ -1877,6 +1881,7 @@ mod tests {
         // Maintain CPU KV cache to verify the post-2048 gqa_flash outputs against exact math.
         let mut cpu_k: Vec<Vec<f32>> = Vec::with_capacity(total);
         let mut cpu_v: Vec<Vec<f32>> = Vec::with_capacity(total);
+        #[expect(clippy::needless_range_loop)]
         for t in 0..total {
             cpu_k.push(rms_rope(&matvec(&k_w, 4, 4, &xs[t]), t));
             cpu_v.push(matvec(&v_w, 4, 4, &xs[t]));
@@ -1900,6 +1905,7 @@ mod tests {
                         let gate = &qg[(2 * h + 1) * dk..(2 * h + 2) * dk];
                         let mut scores = Vec::with_capacity(t + 1);
                         let mut max_s = f32::NEG_INFINITY;
+                        #[expect(clippy::needless_range_loop)]
                         for s_idx in 0..=t {
                             let dot: f32 = (0..dk).map(|d| qh[d] * cpu_k[s_idx][d]).sum();
                             let sc = dot * inv_sqrt_dk;
@@ -1951,6 +1957,7 @@ mod tests {
                         let gate = &qg[(2 * h + 1) * dk..(2 * h + 2) * dk];
                         let mut scores = Vec::with_capacity(t + 1);
                         let mut max_s = f32::NEG_INFINITY;
+                        #[expect(clippy::needless_range_loop)]
                         for s_idx in 0..=t {
                             let dot: f32 = (0..dk).map(|d| qh[d] * cpu_k[s_idx][d]).sum();
                             let sc = dot * inv_sqrt_dk;

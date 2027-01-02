@@ -596,6 +596,7 @@ impl ChatTokenizer {
             || self.mg_eot == Some(id)
     }
 
+    #[expect(clippy::type_complexity)]
     fn render_chat(
         &self,
         messages: &[ChatMessage],
@@ -659,6 +660,7 @@ impl ChatTokenizer {
         Ok(())
     }
 
+    #[expect(clippy::type_complexity)]
     fn render_chat_multimodal(
         &self,
         messages: &[ChatMessage],
@@ -1396,7 +1398,7 @@ fn mg_esc(value: &str) -> String {
 }
 
 fn mg_esc_header(value: &str) -> String {
-    mg_esc(value).replace('\r', " ").replace('\n', " ")
+    mg_esc(value).replace(['\r', '\n'], " ")
 }
 
 fn mg_esc_attr(value: &str) -> String {
@@ -1931,7 +1933,7 @@ impl StreamParser {
         if self.emitted_bytes > decoded.len() {
             self.emitted_bytes = decoded.len();
         }
-        let start = decoded.floor_char_boundary(self.emitted_bytes);
+        let start = crate::floor_char_boundary(&decoded, self.emitted_bytes);
         let mut held_incomplete = false;
         if decoded.len() > start {
             let delta = &decoded[start..];
@@ -1968,7 +1970,7 @@ impl StreamParser {
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
         if self.window_start < self.all_ids.len() {
             let decoded = tok.decode_ids(&self.all_ids[self.window_start..])?;
-            let start = decoded.floor_char_boundary(self.emitted_bytes.min(decoded.len()));
+            let start = crate::floor_char_boundary(&decoded, self.emitted_bytes.min(decoded.len()));
             if decoded.len() > start {
                 self.pending_text.push_str(&decoded[start..]);
                 self.emitted_bytes = decoded.len();
@@ -2594,10 +2596,9 @@ fn extract_xml_name_attr(attrs: &str) -> Option<String> {
     let rest = &attrs[idx + 5..];
     let (quote, after_q) = if let Some(s) = rest.strip_prefix('"') {
         ('"', s)
-    } else if let Some(s) = rest.strip_prefix('\'') {
-        ('\'', s)
     } else {
-        return None;
+        let s = rest.strip_prefix('\'')?;
+        ('\'', s)
     };
     let end = after_q.find(quote)?;
     let name = mg_unescape_attr(&after_q[..end]);
@@ -2612,7 +2613,7 @@ fn suffix_prefix_overlap(haystack: &str, needle: &str) -> usize {
         let start = haystack.len() - len;
         if haystack.is_char_boundary(start)
             && needle.is_char_boundary(len)
-            && &haystack[start..] == &needle[..len]
+            && haystack[start..] == needle[..len]
         {
             best = len;
         }
@@ -2850,6 +2851,7 @@ impl SharedState {
             .map_err(|_| "inference engine stopped".to_owned())?
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn submit(
         &self,
         id: String,
@@ -3105,9 +3107,7 @@ impl Server {
                         )
                     }
                     None => {
-                        let mut effective_lookahead = if cfg_for_thread.lookahead_explicit || cfg_for_thread.demandkv.is_some() {
-                            cfg_for_thread.lookahead
-                        } else if cfg_for_thread.lookahead > 0 {
+                        let mut effective_lookahead = if cfg_for_thread.lookahead_explicit || cfg_for_thread.demandkv.is_some() || cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead
                         } else {
                             model.default_mtp_lookahead()
@@ -3283,12 +3283,11 @@ impl Server {
                         sync_stats(&sched, &model, clients.len(), total_requests, true);
                     }
                     if sched.is_empty() {
-                        if !prewarm_planes.is_empty() {
-                            if !model.prewarm_expert_step(&prewarm_planes, &mut prewarm_cursor, 48) {
+                        if !prewarm_planes.is_empty()
+                            && !model.prewarm_expert_step(&prewarm_planes, &mut prewarm_cursor, 48) {
                                 prewarm_planes.clear();
                                 sync_stats(&sched, &model, clients.len(), total_requests, true);
                             }
-                        }
                         continue;
                     }
                     match sched.tick() {
@@ -3630,11 +3629,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
                         chunked = true;
                     }
                 }
-                "expect" => {
-                    if val.eq_ignore_ascii_case("100-continue") {
+                "expect"
+                    if val.eq_ignore_ascii_case("100-continue") => {
                         expect_continue = true;
                     }
-                }
                 _ => {}
             }
         }
@@ -6581,8 +6579,8 @@ impl AnthropicSseState {
             AnthropicBlock::Text(i) => (i, false),
         };
         self.open = AnthropicBlock::None;
-        if is_thinking {
-            if write_anthropic_sse(
+        if is_thinking
+            && write_anthropic_sse(
                 stream,
                 "content_block_delta",
                 &json!({
@@ -6595,7 +6593,6 @@ impl AnthropicSseState {
             {
                 return false;
             }
-        }
         write_anthropic_sse(
             stream,
             "content_block_stop",

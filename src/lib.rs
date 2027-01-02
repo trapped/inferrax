@@ -213,3 +213,12 @@ impl Drop for MetalMoe {
         unsafe { emlx_destroy(self.handle.as_ptr()) };
     }
 }
+
+// str::floor_char_boundary is newer than our MSRV.
+fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}

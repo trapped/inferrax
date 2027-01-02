@@ -566,6 +566,7 @@ impl OpsTape {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn rms_norm(
         &mut self,
         x: OpsBuf,
@@ -675,6 +676,7 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn project(
         &mut self,
         proj: NativeProjection,
@@ -712,6 +714,7 @@ impl OpsTape {
     }
 
     /// BF16 decode projection with fused on-the-fly RMSNorm (`gamma` + `norm_sq` from producer).
+    #[expect(clippy::too_many_arguments)]
     pub fn project_bf16_norm(
         &mut self,
         proj: NativeProjection,
@@ -740,6 +743,7 @@ impl OpsTape {
     /// `(proj, x, optional gamma, optional norm_sq, y)`, pre-normed `(x_h, x_sum)` scratch for
     /// small-batch reuse (`count = 2..=8`), and optional fused `short_conv` + `resid` + `copy` epilogue on proj 0!
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::type_complexity)]
     pub fn project_multi_fused(
         &mut self,
         items: &[(NativeProjection, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, OpsBuf)],
@@ -1052,6 +1056,7 @@ impl OpsTape {
     }
 
     /// Batched MessageController forget+gain BF16 proj + gate apply + atomic norm_sq for 1..=3 controllers (count = 1..=8).
+    #[expect(clippy::type_complexity)]
     pub fn msg_gate_batch(
         &mut self,
         items: &[(OpsBuf, OpsBuf, OpsBuf, NativeProjection, NativeProjection, OpsBuf, Option<OpsBuf>)],
@@ -1285,6 +1290,7 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn short_conv(
         &mut self,
         x: OpsBuf,
@@ -1350,6 +1356,7 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn dyn_short_conv(
         &mut self,
         x: OpsBuf,
@@ -1563,6 +1570,7 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn kv_write(
         &mut self,
         k_in: OpsBuf,
@@ -1748,6 +1756,7 @@ impl OpsTape {
     /// `router_bias`, `route_scale`), FP32 `slot_out` butterfly combine, and optional fused
     /// static k=4 `short_conv` + `resid` + `conv_hist` save + optional speculative `tree_meta`.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::type_complexity)]
     pub fn moe_run_grouped_small(
         &mut self,
         x: OpsBuf,
@@ -1864,6 +1873,7 @@ impl OpsTape {
 
     /// Fused LM head + optional softcap + tile argmax (avoids writing full logits
     /// when only the greedy token ID is needed; falls back seamlessly for non-affine4).
+    #[expect(clippy::too_many_arguments)]
     pub fn lm_head_greedy(
         &mut self,
         proj: NativeProjection,
@@ -2143,6 +2153,7 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn n2_rot_q(&mut self, x: OpsBuf, sg: OpsBuf, q: OpsBuf, out: OpsBuf, count: usize, qdim: usize, hdim: usize) {
         let mut c = Self::blank(OP_N2_ROT_Q);
         c.b[0] = x; c.b[1] = sg; c.b[2] = q; c.b[3] = out;
@@ -2323,7 +2334,7 @@ impl OpsTape {
 
     #[allow(clippy::too_many_arguments)]
     pub fn n2_head_scatter_greedy_multi(&mut self, t1: OpsBuf, t2: OpsBuf, t3: OpsBuf, t0: OpsBuf, inv_perm: OpsBuf, win_ids: OpsBuf, win_vals: OpsBuf, count: usize, n4: usize, n3: usize, nt: usize, unpadded_vocab: usize, softcap: f32) {
-        let n_tiles = (unpadded_vocab + 511) / 512;
+        let n_tiles = unpadded_vocab.div_ceil(512);
         let mut c = Self::blank(OP_N2_HEAD_SCATTER_GREEDY_MULTI);
         c.b[0] = t1; c.b[1] = t2; c.b[2] = t3; c.b[3] = t0; c.b[4] = inv_perm; c.b[5] = win_ids; c.b[6] = win_vals;
         c.p = OpsParamsUnion {
@@ -2454,7 +2465,7 @@ impl OpsTape {
                 rank: rank as u32,
                 hidden: hidden as u32,
                 unpadded_vocab: unpadded_vocab as u32,
-                n_tiles: ((unpadded_vocab + 511) / 512) as u32,
+                n_tiles: unpadded_vocab.div_ceil(512) as u32,
                 softcap,
                 pad0: 0,
                 pad1: 0,
@@ -2635,7 +2646,7 @@ mod tests {
                 let pos = start + i;
                 let gain = (pos as f64).ln().max(16384f64.ln()) / 16384f64.ln();
                 let a = (pos / 2 + 1) as f64 * (gain * 0.25 * (hd as f64).sqrt()).exp();
-                let expected = a / (a + ((pos + 1) / 2) as f64);
+                let expected = a / (a + pos.div_ceil(2) as f64);
                 for &x in row {
                     assert!(x.is_finite());
                     worst = worst.max((f64::from(x) - expected).abs());
@@ -3383,7 +3394,7 @@ mod tests {
         // 2) Fused lm_head_greedy (on proj 0, 128 rows, unpadded=120, softcap=30.0)
         let unpadded = 120usize;
         let softcap = 30.0f32;
-        let n_tiles = (unpadded + 511) / 512;
+        let n_tiles = unpadded.div_ceil(512);
         let wids = OpsBuffer::new(&gpu, n_tiles * 4, true).unwrap();
         let wvals = OpsBuffer::new(&gpu, n_tiles * 4, true).unwrap();
         let lg_fb = OpsBuffer::new(&gpu, row_counts[0] * 4, true).unwrap();
@@ -3854,24 +3865,24 @@ mod tests {
             b
         };
         const NF3: [f32; 8] = [
-            -2.15026998, -1.34216322, -0.75451826, -0.24446087,
-             0.24446087,  0.75451826,  1.34216322,  2.15026998,
+            -2.150_27, -1.342_163_2, -0.754_518_3, -0.24446087,
+             0.24446087,  0.754_518_3,  1.342_163_2,  2.150_27,
         ];
         const NF4: [f32; 16] = [
-            -2.72696590, -2.06247278, -1.61132349, -1.24958567,
+            -2.726_966, -2.062_472_8, -1.611_323_5, -1.249_585_6,
             -0.93621256, -0.65164982, -0.38449003, -0.12710575,
              0.12710575,  0.38449003,  0.65164982,  0.93621256,
-             1.24958567,  1.61132349,  2.06247278,  2.72696590,
+             1.249_585_6,  1.611_323_5,  2.062_472_8,  2.726_966,
         ];
         const NF5: [f32; 32] = [
-            -3.22850091, -2.65483938, -2.27875474, -1.98805623,
-            -1.74571744, -1.53479215, -1.34571562, -1.17299793,
-            -1.01254495, -0.86154733, -0.71790965, -0.57960329,
-            -0.44575225, -0.31546219, -0.18784891, -0.06231905,
-             0.06231905,  0.18784891,  0.31546219,  0.44575225,
-             0.57960329,  0.71790965,  0.86154733,  1.01254495,
-             1.17299793,  1.34571562,  1.53479215,  1.74571744,
-             1.98805623,  2.27875474,  2.65483938,  3.22850091,
+            -3.228_500_8, -2.654_839_3, -2.278_754_7, -1.988_056_2,
+            -1.745_717_4, -1.534_792_2, -1.345_715_6, -1.172_998,
+            -1.012_545, -0.86154733, -0.71790965, -0.579_603_3,
+            -0.44575225, -0.315_462_2, -0.18784891, -0.06231905,
+             0.06231905,  0.18784891,  0.315_462_2,  0.44575225,
+             0.579_603_3,  0.71790965,  0.86154733,  1.012_545,
+             1.172_998,  1.345_715_6,  1.534_792_2,  1.745_717_4,
+             1.988_056_2,  2.278_754_7,  2.654_839_3,  3.228_500_8,
         ];
 
         // 1. rot_q (qdim=3, hdim=128 -> dim=384, count=8)
@@ -3964,10 +3975,10 @@ mod tests {
         // 2b. NF4 draft LUT (aux2=1) count=1 [d1] vs count=4 [dm]
         {
             const DRAFT_NF4: [f32; 16] = [
-                -2.73258948, -2.06901717, -1.61804640, -1.25623119,
-                -0.94234049, -0.65675908, -0.38804829, -0.12839501,
-                 0.12839501,  0.38804829,  0.65675908,  0.94234049,
-                 1.25623119,  1.61804640,  2.06901717,  2.73258948,
+                -2.732_589_5, -2.069_017_2, -1.618_046_4, -1.256_231_2,
+                -0.942_340_5, -0.656_759_1, -0.388_048_3, -0.128_395,
+                 0.128_395,  0.388_048_3,  0.656_759_1,  0.942_340_5,
+                 1.256_231_2,  1.618_046_4,  2.069_017_2,  2.732_589_5,
             ];
             let (rows, cols, count) = (64usize, 256usize, 4usize);
             let ng = cols / 128; let n_c32 = cols / 32;
@@ -4156,7 +4167,7 @@ mod tests {
             let mut dn_al = Vec::new();
             for e in 0..n_exp {
                 let r = rates[e];
-                meta[e * 4 + 0] = r as u32;
+                meta[e * 4] = r as u32;
                 meta[e * 4 + 1] = r as u32;
                 meta[e * 4 + 2] = gu_pay.len() as u32;
                 meta[e * 4 + 3] = dn_pay.len() as u32;
@@ -4384,7 +4395,7 @@ mod tests {
         {
             let (count, n4, n3, nt, n0) = (3usize, 128usize, 200usize, 300usize, 36usize);
             let vocab = n4 + n3 + nt + n0;
-            let n_tiles = (vocab + 511) / 512;
+            let n_tiles = vocab.div_ceil(512);
             let softcap = 30.0f32;
             let t1 = det_vec(count * n4, 171, 20.0);
             let t2 = det_vec(count * n3, 172, 20.0);
@@ -4403,6 +4414,7 @@ mod tests {
             let wv = wvals.as_slice::<f32>(count * n_tiles);
             for tok in 0..count {
                 let mut best_v = f32::NEG_INFINITY; let mut best_i = 0u32;
+                #[expect(clippy::needless_range_loop)]
                 for idx in 0..vocab {
                     let sr = inv_perm[idx] as usize;
                     let raw = if sr < n4 { t1[tok * n4 + sr] }
@@ -4785,6 +4797,7 @@ mod tests {
         tape.execute(&gpu, &[]).unwrap();
         let got_rope = b_rope.as_slice::<f32>(total);
         let half = hd / 2;
+        #[expect(clippy::needless_range_loop)]
         for t in 0..count {
             let pos = (base_pos + meta.depths[t] as usize) as f64;
             for h in 0..n_heads {

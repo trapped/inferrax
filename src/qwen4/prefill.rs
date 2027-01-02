@@ -45,9 +45,7 @@ fn ensure_layer_binding(c: &Checkpoint, layer: &mut Layer) -> Option<Rc<CachedRo
             Some(id) => c.projection_matrix_by_id(id, name).ok()?,
             None => c.projection_matrix(name, None).ok()?,
         };
-        if mat.packed.is_none() {
-            return None;
-        }
+        mat.packed?;
         mixers.push(mat);
     }
     let mixers: [crate::checkpoint::Matrix<'_>; 8] = mixers.try_into().ok()?;
@@ -285,24 +283,20 @@ impl Qwen4 {
             // 1. Decode 1-stream embeddings directly into shared Metal emb_1s buffer (zero 805 MiB res_host,
             //    zero 4x CPU replication, zero memcpy -> GPU broadcasts 1->4 into private res_all in 0.8ms!).
             let t0 = prof.then(std::time::Instant::now);
-            let emb_dst = match gpu.prefill_begin_1s_map(p, width) {
-                Ok(s) => s,
-                Err(e) => {
-                    poison_all(&mut self.layers);
-                    return Err(e);
-                }
-            };
             let mut tmp_emb = std::mem::take(&mut self.embed_buf);
             let slab_start = start + slab_off;
-            for (j, &tok) in slab_tokens.iter().enumerate() {
-                if let Err(e) = self.embed_into_1s_at(c, tok, slab_start + j, mm, &mut tmp_emb) {
-                    self.embed_buf = tmp_emb;
-                    poison_all(&mut self.layers);
-                    return Err(e);
+            let result = gpu.prefill_begin_1s_map(p, width, |dst| {
+                for (j, &tok) in slab_tokens.iter().enumerate() {
+                    self.embed_into_1s_at(c, tok, slab_start + j, mm, &mut tmp_emb)?;
+                    dst[j * width..(j + 1) * width].copy_from_slice(&tmp_emb);
                 }
-                emb_dst[j * width..(j + 1) * width].copy_from_slice(&tmp_emb);
-            }
+                Ok(())
+            });
             self.embed_buf = tmp_emb;
+            if let Err(e) = result {
+                poison_all(&mut self.layers);
+                return Err(e);
+            }
             let slab_mrope: Option<(Vec<u32>, [u64; 2])> = mm.and_then(|m| {
                 m.chunk_needs_mrope(slab_start, p)
                     .then(|| (m.chunk_mrope_flat(slab_start, p), m.axis_bits))

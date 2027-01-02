@@ -63,7 +63,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
 fn decode_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     match dtype {
         "F32" => {
-            if raw.len() % 4 != 0 {
+            if !raw.len().is_multiple_of(4) {
                 return Err(format!("wsp: F32 byte length {} not divisible by 4", raw.len()));
             }
             Ok(raw
@@ -72,7 +72,7 @@ fn decode_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
                 .collect())
         }
         "F16" => {
-            if raw.len() % 2 != 0 {
+            if !raw.len().is_multiple_of(2) {
                 return Err(format!("wsp: F16 byte length {} not divisible by 2", raw.len()));
             }
             Ok(raw
@@ -81,7 +81,7 @@ fn decode_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
                 .collect())
         }
         "BF16" => {
-            if raw.len() % 2 != 0 {
+            if !raw.len().is_multiple_of(2) {
                 return Err(format!("wsp: BF16 byte length {} not divisible by 2", raw.len()));
             }
             Ok(raw
@@ -283,11 +283,11 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("test_lora.safetensors");
         // rank=4 with only slot 2 active
-        let mut a = vec![0.0f32; 4 * 8];
+        let mut a = [0.0f32; 4 * 8];
         for k in 0..8 {
             a[2 * 8 + k] = (k + 1) as f32 * 0.1;
         }
-        let mut b = vec![0.0f32; 6 * 4];
+        let mut b = [0.0f32; 6 * 4];
         for o in 0..6 {
             b[o * 4 + 2] = (o + 1) as f32 * 0.25;
         }

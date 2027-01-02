@@ -120,6 +120,7 @@ enum AttentionCache {
     Demand(Box<crate::demandkv::Layer>),
 }
 
+#[expect(clippy::large_enum_variant)]
 enum Operator {
     Conv {
         input: NativeProjection,
@@ -480,6 +481,7 @@ impl Lfm3 {
 }
 
 impl Layer {
+    #[expect(clippy::too_many_arguments)]
     fn record(
         &mut self,
         gpu: &Linear,

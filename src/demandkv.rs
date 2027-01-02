@@ -420,7 +420,7 @@ impl Layer {
                         *dst = *dst * old + p * val.to_f32();
                     }
                     if i + 1 >= MIN
-                        && (i + 1 - MIN) % 16 == 0
+                        && (i + 1 - MIN).is_multiple_of(16)
                         && snapshots.len() < curve.len() * s.d
                     {
                         snapshots.extend(sum.iter().map(|x| x / z));

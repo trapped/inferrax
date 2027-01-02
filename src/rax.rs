@@ -1633,6 +1633,7 @@ pub struct PackReport {
 /// `generation_config.json`, and `chat_template` embedded. Otherwise, a sharded `.rax` directory
 /// containing `manifest.rax.json`, `model-00001-of-0000N.rax` shards, and companion metadata files
 /// is written.
+#[expect(clippy::type_complexity)]
 pub fn pack_checkpoint(
     src: &Path,
     dst: &Path,

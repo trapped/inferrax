@@ -942,7 +942,7 @@ impl GpuMistral5 {
         if !c.supports_resident_projections() {
             return Ok(None);
         }
-        if cfg.hidden % 4 != 0
+        if !cfg.hidden.is_multiple_of(4)
             || cfg.hidden > 3072
             || cfg.dk != 128
             || cfg.dv != 64
@@ -950,7 +950,7 @@ impl GpuMistral5 {
             || cfg.experts > MAX_RESIDENT_EXPERTS
             || cfg.top_k == 0
             || cfg.top_k > 16
-            || cfg.latent % 256 != 0
+            || !cfg.latent.is_multiple_of(256)
         {
             return Ok(None);
         }
@@ -1139,7 +1139,7 @@ impl GpuMistral5 {
 
         let max_tile = if has_moe && plane_bytes_seen > 0 {
             let per_tok = cfg.top_k.saturating_mul(2).saturating_mul(plane_bytes_seen);
-            if per_tok == 0 { M5_BATCH_TOKENS } else { (expert_budget / per_tok / 4).clamp(1, M5_BATCH_TOKENS) }
+            expert_budget.checked_div(per_tok).map_or(M5_BATCH_TOKENS, |n| (n / 4).clamp(1, M5_BATCH_TOKENS))
         } else {
             M5_BATCH_TOKENS
         };
@@ -1471,6 +1471,7 @@ impl GpuMistral5 {
     /// Processes prompts in outer slabs of up to 2,048 tokens across all layers so
     /// shared Q8/BF16 weights and 3-bit MoE experts execute on NAX tensor cores with
     /// cache-bounded wave residency (cutting 2K+ TTFT by 6-10x).
+    #[expect(clippy::type_complexity)]
     fn try_prefill(
         &mut self,
         c: &Checkpoint,
@@ -1483,10 +1484,10 @@ impl GpuMistral5 {
         if min_tok == 0
             || tokens.len() < min_tok
             || self.pending_gdp_restore.is_some()
-            || cfg.hidden % 64 != 0
-            || cfg.latent % 64 != 0
-            || self.moe_inter % 64 != 0
-            || self.dense_inter % 64 != 0
+            || !cfg.hidden.is_multiple_of(64)
+            || !cfg.latent.is_multiple_of(64)
+            || !self.moe_inter.is_multiple_of(64)
+            || !self.dense_inter.is_multiple_of(64)
             || cfg.experts > MAX_RESIDENT_EXPERTS
             || cfg.top_k > 16
         {
@@ -1982,6 +1983,7 @@ impl GpuMistral5 {
         Ok((final_hidden, tok))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn forward_tile_ext(
         &mut self,
         c: &Checkpoint,
@@ -2036,6 +2038,7 @@ impl GpuMistral5 {
         while start_layer < n_layers {
             let slabs = self.sync_expert_tables(c, start_layer)?;
             let mut descs = Vec::with_capacity(n_layers);
+            #[expect(clippy::needless_range_loop)]
             for l in 0..n_layers {
                 let layer = &mut self.layers[l];
                 let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
@@ -2241,6 +2244,7 @@ impl GpuMistral5 {
         Ok((greedy_out, lm_head_proj.is_some()))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn run_mtp_batch(
         &mut self,
         c: &Checkpoint,
@@ -2479,7 +2483,7 @@ impl GpuMistral5 {
                 }
             }
         }
-        let step_cap = self.max_tile.min(M5_BATCH_TOKENS).max(1);
+        let step_cap = self.max_tile.clamp(1, M5_BATCH_TOKENS);
         loop {
             let len = match &self.mtp {
                 Some(m) if m.active => m.pending_tokens.len(),
@@ -2501,6 +2505,7 @@ impl GpuMistral5 {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn run_mtp_chain(
         &mut self,
         c: &Checkpoint,
@@ -2782,7 +2787,7 @@ impl GpuMistral5 {
                 m.pending_hiddens.extend_from_slice(&prev_h);
             }
         }
-        let step_cap = self.max_tile.min(M5_BATCH_TOKENS).max(1);
+        let step_cap = self.max_tile.clamp(1, M5_BATCH_TOKENS);
         self.flush_mtp_pending(c, cfg, step_cap)?;
         let (toks, h_in, base_pos) = {
             let m = self.mtp.as_mut().unwrap();
@@ -2807,8 +2812,8 @@ impl GpuMistral5 {
         let mut drafts = Vec::with_capacity(max_drafts);
         drafts.push(d1);
         let mut cur_tok = d1;
-        let mut tent_pos = self.mtp.as_ref().unwrap().committed_pos;
-        for step in 1..max_drafts {
+        let start = self.mtp.as_ref().unwrap().committed_pos;
+        for (step, tent_pos) in (1..max_drafts).zip(start..) {
             let want_h = step + 1 < max_drafts;
             let (dn_opt, next_h) = self.run_mtp_batch(
                 c, cfg, &[cur_tok], &cur_h, tent_pos, true, want_h,
@@ -2817,7 +2822,6 @@ impl GpuMistral5 {
             drafts.push(dn);
             cur_tok = dn;
             cur_h = next_h;
-            tent_pos += 1;
         }
         Ok(drafts)
     }

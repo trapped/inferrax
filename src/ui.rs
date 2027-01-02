@@ -939,7 +939,7 @@ impl Spinner {
                         st.border("["),
                         bar,
                         st.border("]"),
-                        format!("{} {}", st.white_bold(&lbl), st.muted(&format!("{elapsed:.1}s"))),
+                        format_args!("{} {}", st.white_bold(&lbl), st.muted(&format!("{elapsed:.1}s"))),
                     );
                     let _ = err.flush();
                     i += 1;

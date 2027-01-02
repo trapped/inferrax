@@ -72,6 +72,7 @@ fn log_softmax_f64(logits: &[f32]) -> (Vec<f32>, Vec<f32>, usize, [usize; 5]) {
     (probs, log_probs, top5_ids[0], top5_ids)
 }
 
+#[expect(clippy::type_complexity)]
 fn eval_format(
     dir: &Path,
     tokens: &[u32],
@@ -132,6 +133,7 @@ fn eval_format(
     Ok((all_p, all_lp, all_top1, all_top5, ppl, shared_gib, secs, tok_s))
 }
 
+#[expect(clippy::type_complexity)]
 fn load_ref_logits(
     path: &Path,
     tokens: &[u32],
@@ -248,6 +250,7 @@ fn main() -> Result<(), String> {
         "format", "shared_GiB", "mean_KLD", "p95_KLD", "max_KLD", "top1_eq%", "top5_in%", "PPL"
     );
 
+    #[expect(clippy::type_complexity)]
     let (ref_p, ref_lp, ref_top1, eval_list): (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, &[&str]) =
         if let Some(ref ref_path) = ref_logits_path {
             let (rp, rlp, rt1, rppl) = load_ref_logits(Path::new(ref_path), &tokens)?;

@@ -879,6 +879,7 @@ impl VisionEncoder {
         let half_d = self.cfg.head_dim / 2;
         let qtr_d = half_d / 2;
         let mut inv_freq = vec![0.0f32; qtr_d];
+        #[expect(clippy::needless_range_loop)]
         for k in 0..qtr_d {
             inv_freq[k] = 1.0 / 10000.0_f32.powf((2 * k) as f32 / half_d as f32);
         }
@@ -1053,7 +1054,7 @@ mod tests {
             counts[ax] += 1;
         }
         assert_eq!(counts, [11, 11, 10]);
-        assert_eq!((bits >> 0) & 3, 0);
+        assert_eq!(bits & 3, 0);
         assert_eq!((bits >> 2) & 3, 1);
         assert_eq!((bits >> 4) & 3, 2);
         assert_eq!((bits >> 60) & 3, 0);
@@ -1257,7 +1258,7 @@ mod tests {
         let xn2 = ln(&h, seq_len, hidden, &n2w, &n2b);
         let mut mlp = mm(&xn2, seq_len, hidden, &f1w, inter, &f1b);
         for v in &mut mlp {
-            let inner = 0.7978845608_f32 * (*v + 0.044715 * (*v) * (*v) * (*v));
+            let inner = 0.797_884_6_f32 * (*v + 0.044715 * (*v) * (*v) * (*v));
             *v = 0.5 * (*v) * (1.0 + inner.tanh());
         }
         let mlp2 = mm(&mlp, seq_len, inter, &f2w, hidden, &f2b);
@@ -1270,8 +1271,8 @@ mod tests {
             let s = if x < 0.0 { -1.0f32 } else { 1.0f32 };
             let ax = x.abs();
             let t = 1.0 / (1.0 + 0.3275911 * ax);
-            let erf = s * (1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
-                                   - 0.284496736) * t + 0.254829592) * t) * (-ax * ax).exp());
+            let erf = s * (1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t
+                                   - 0.284_496_72) * t + 0.254_829_6) * t) * (-ax * ax).exp());
             *v = 0.5 * (*v) * (1.0 + erf);
         }
         let cpu_out = mm(&m1, out_toks, merge_dim, &m2w, out_hidden, &m2b);

@@ -2444,7 +2444,7 @@ fn read_response_head(stream: HttpStream, no_body: bool) -> Result<StreamRespons
 fn format_hf_http_error(status: u16, url: &str, body: &str) -> String {
     let excerpt = body.trim();
     let detail = if excerpt.len() > 240 {
-        let cut = excerpt.floor_char_boundary(240);
+        let cut = crate::floor_char_boundary(excerpt, 240);
         format!("{}...", &excerpt[..cut])
     } else {
         excerpt.to_owned()

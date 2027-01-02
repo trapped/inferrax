@@ -420,7 +420,7 @@ impl SuffixIndex {
                 let p = raw_p as usize;
                 if p >= 1 && p < max_p && hist[p] == c && hist[p - 1] == b {
                     let freq = c2[w];
-                    if freq >= 1 && freq <= 2 {
+                    if (1..=2).contains(&freq) {
                         consider(p, 2, freq, &mut best, &mut n_found);
                     }
                     break;
@@ -558,6 +558,7 @@ impl DepthModel {
             let start_k = if self.smooth_curve { 1 } else { 8 };
             let mut best_k: Option<usize> = None;
             let mut best_dist = usize::MAX;
+            #[expect(clippy::needless_range_loop)]
             for k in start_k..self.ema_v.len() {
                 if self.seen_v[k] > 0.0 {
                     let d = k.abs_diff(j);
@@ -734,6 +735,7 @@ fn push_q8_g64_aligned(blob: &mut Vec<u8>, bf16_bytes: &[u8], rows: usize, cols:
         for g in 0..groups_per_row {
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
+            #[expect(clippy::needless_range_loop)]
             for i in 0..64 {
                 let b = (g * 64 + i) * 2;
                 let v = bf16_to_f32(src_row[b], src_row[b + 1]);
@@ -785,6 +787,7 @@ fn push_q4_g64_aligned(blob: &mut Vec<u8>, bf16_bytes: &[u8], rows: usize, cols:
         for g in 0..groups_per_row {
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
+            #[expect(clippy::needless_range_loop)]
             for i in 0..64 {
                 let b = (g * 64 + i) * 2;
                 let v = bf16_to_f32(src_row[b], src_row[b + 1]);
@@ -1160,7 +1163,7 @@ impl DFlash2 {
                 }
                 return push_mat(blob, t.data(), rows, cols);
             }
-            if t.dtype() == Dtype::U32 && cols % 64 == 0 && t.shape() == [rows, cols / 8] {
+            if t.dtype() == Dtype::U32 && cols.is_multiple_of(64) && t.shape() == [rows, cols / 8] {
                 let s_name = format!("{base_name}.scales");
                 let b_name = format!("{base_name}.biases");
                 let st = tensors
@@ -1177,7 +1180,7 @@ impl DFlash2 {
                 {
                     return Err(format!("DFlash2 invalid MLX Q4 scales/biases for {base_name}"));
                 }
-                if weight_format == QuantFormat::Int4Affine && cols % 256 == 0 {
+                if weight_format == QuantFormat::Int4Affine && cols.is_multiple_of(256) {
                     let pad = (256 - blob.len() % 256) % 256;
                     blob.resize(blob.len() + pad, 0);
                     let offset = blob.len();
@@ -2403,7 +2406,7 @@ impl DFlash2 {
         } else if self.min_cum_prob > 0.0 && tree.tokens.len() > 1 {
             let mut keep = 1usize;
             while keep < tree.tokens.len() {
-                if keep - 1 >= self.min_drafts && tree.node_probs[keep] < self.min_cum_prob {
+                if keep > self.min_drafts && tree.node_probs[keep] < self.min_cum_prob {
                     break;
                 }
                 keep += 1;
@@ -2816,6 +2819,7 @@ impl DFlash2 {
         (out, n)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn select_candidates(
         &self,
         anchor: u32,
@@ -2875,6 +2879,7 @@ impl DFlash2 {
             }
             if self.min_cum_prob > 0.0 || self.throughput_sizing {
                 let mut denom = 0.0f32;
+                #[expect(clippy::needless_range_loop)]
                 for c in 0..k {
                     denom += (scores[c] - best_score).exp();
                 }
@@ -3730,7 +3735,7 @@ mod tests {
             for c in 0..top_k {
                 let gid = topk_ids[p * top_k + c];
                 let gval = topk_vals[p * top_k + c];
-                assert!(gid < 1024 || gid >= 1792, "ID {gid} outside subrange");
+                assert!(!(1024..1792).contains(&gid), "ID {gid} outside subrange");
                 assert!((gval - top[c].1).abs() < 0.05, "pos {p} rank {c}: gpu {gval} vs cpu {}", top[c].1);
             }
         }

@@ -431,7 +431,7 @@ impl Fixture {
                 *g = *g * u / (1. + (-*g).exp());
             }
             linear(&gate, w("feed_forward.w2"), F)
-        } else if i % 2 == 0 {
+        } else if i.is_multiple_of(2) {
             let raw = linear(&x, w("conv.in_proj"), D);
             let kernel = w("conv.conv");
             let mut out = vec![0.; x.len()];
@@ -544,6 +544,7 @@ impl Fixture {
                         .collect();
                     softmax(&mut scores);
                     for (&i, p) in ids.iter().zip(scores) {
+                        #[expect(clippy::needless_range_loop)]
                         for k in 0..D {
                             y[k] += node(i)[k] * p;
                         }

@@ -198,6 +198,7 @@ struct ControllerWeights {
     gain: NativeProjection,
 }
 
+#[expect(clippy::large_enum_variant)]
 enum KvConvWeights {
     Static { k_w: OpsBuffer, v_w: OpsBuffer },
     Dynamic {
@@ -282,7 +283,7 @@ struct VisitCache {
 
 impl VisitCache {
     fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_mode: u32) -> Result<Self, String> {
-        if kv_mode >= 2 && hd % 32 != 0 {
+        if kv_mode >= 2 && !hd.is_multiple_of(32) {
             return Err(format!("inkling2: quantized KV mode {kv_mode} requires head_dim % 32 == 0, got {hd}"));
         }
         let is_sliding = sliding > 0;
@@ -435,7 +436,7 @@ impl Scratch {
         let max_blocks = (cfg.num_layers / cfg.layers_per_block + 4).max(8);
         let rank = cfg.loop_cfg.as_ref().map_or(64, |lc| lc.gate_rank);
         let max_dim = q_dim.max(h).max(2 * h);
-        let n_tiles = (cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = cfg.unpadded_vocab.div_ceil(512);
 
         let mut moe_planes = Vec::with_capacity(cfg.num_layers);
         for _ in 0..cfg.num_layers {
@@ -511,11 +512,11 @@ impl Scratch {
             route_logits: OpsBuffer::new(gpu, cap * cfg.n_experts * 4, false)?,
             top_ids: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
             top_wts: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
-            moe_x_h: OpsBuffer::new(gpu, cap.min(64).max(16) * h * 2, false)?,
+            moe_x_h: OpsBuffer::new(gpu, cap.clamp(16, 64) * h * 2, false)?,
             moe_mid: OpsBuffer::new(gpu, cap * cfg.top_k * cfg.inter * 2, false)?,
             moe_slot_out: OpsBuffer::new(
                 gpu,
-                (cap * cfg.top_k * h * 2).max(cap.min(64).max(16) * cfg.top_k * h * 4),
+                (cap * cfg.top_k * h * 2).max(cap.clamp(16, 64) * cfg.top_k * h * 4),
                 false,
             )?,
             moe_sorted: OpsBuffer::new(gpu, cap * cfg.top_k * 8, true)?,
@@ -1157,7 +1158,7 @@ impl Inkling2 {
             let items = tbl.as_mut_slice::<OpsConvRestoreItem>(self.visits.len() * 4);
             for (i, (vc, ch)) in self.visits.iter().zip(&self.conv_hist).enumerate() {
                 let kv4 = ((vc.nk * vc.hd) >> 2) as u32;
-                items[i * 4 + 0] = OpsConvRestoreItem {
+                items[i * 4] = OpsConvRestoreItem {
                     state_addr: vc.convs[0].gpu_address(),
                     hist_addr: ch[0].gpu_address(),
                     ch4: kv4,
@@ -1396,6 +1397,7 @@ impl Inkling2 {
         Ok(drafts)
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_greedy_capturing(
         &mut self,
         c: &Checkpoint,
@@ -1454,6 +1456,7 @@ impl Inkling2 {
 
     /// Speculative tree verification (`tokens.len() <= 16`, `parents[0] = -1`, `0 <= parents[i] < i`),
     /// returning `(accepted_plus_bonus_ids, 0, path_captured)` with deferred GPU conv+KV commit.
+    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_tree_capturing(
         &mut self,
         c: &Checkpoint,
@@ -1666,6 +1669,7 @@ impl Inkling2 {
         Ok((logits, tok.unwrap_or(0)))
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn forward_tokens_capturing(
         &mut self,
         c: &Checkpoint,
@@ -1725,6 +1729,7 @@ impl Inkling2 {
         Ok((last_logits, last_tok, captured_all))
     }
 
+    #[expect(clippy::too_many_arguments, clippy::type_complexity)]
     fn forward_chunk(
         &mut self,
         c: &Checkpoint,
@@ -2146,16 +2151,16 @@ impl Inkling2 {
                     let rank = self.cfg.loop_cfg.as_ref().unwrap().gate_rank;
                     self.tape.msg_ctrl_down_batch(
                         &[
-                            (src_p(0), self.scratch.messages.at(0 * block_bytes), ctrls[0].down, self.scratch.msg_hid[0].as_buf(), Some(self.scratch.norm_sq[0].as_buf())),
-                            (src_p(1), self.scratch.messages.at(1 * block_bytes), ctrls[1].down, self.scratch.msg_hid[1].as_buf(), Some(self.scratch.norm_sq[1].as_buf())),
+                            (src_p(0), self.scratch.messages.at(0), ctrls[0].down, self.scratch.msg_hid[0].as_buf(), Some(self.scratch.norm_sq[0].as_buf())),
+                            (src_p(1), self.scratch.messages.at(block_bytes), ctrls[1].down, self.scratch.msg_hid[1].as_buf(), Some(self.scratch.norm_sq[1].as_buf())),
                             (src_p(2), self.scratch.messages.at(2 * block_bytes), ctrls[2].down, self.scratch.msg_hid[2].as_buf(), Some(self.scratch.norm_sq[2].as_buf())),
                         ],
                         count, h, rank, eps,
                     );
                     self.tape.msg_gate_batch(
                         &[
-                            (src_p(0), self.scratch.messages.at(0 * block_bytes), self.scratch.msg_hid[0].as_buf(), ctrls[0].forget, ctrls[0].gain, self.scratch.x_norm[0].as_buf(), Some(self.scratch.norm_sq[0].as_buf())),
-                            (src_p(1), self.scratch.messages.at(1 * block_bytes), self.scratch.msg_hid[1].as_buf(), ctrls[1].forget, ctrls[1].gain, self.scratch.x_norm[1].as_buf(), Some(self.scratch.norm_sq[1].as_buf())),
+                            (src_p(0), self.scratch.messages.at(0), self.scratch.msg_hid[0].as_buf(), ctrls[0].forget, ctrls[0].gain, self.scratch.x_norm[0].as_buf(), Some(self.scratch.norm_sq[0].as_buf())),
+                            (src_p(1), self.scratch.messages.at(block_bytes), self.scratch.msg_hid[1].as_buf(), ctrls[1].forget, ctrls[1].gain, self.scratch.x_norm[1].as_buf(), Some(self.scratch.norm_sq[1].as_buf())),
                             (src_p(2), self.scratch.messages.at(2 * block_bytes), self.scratch.msg_hid[2].as_buf(), ctrls[2].forget, ctrls[2].gain, self.scratch.x_norm[2].as_buf(), Some(self.scratch.norm_sq[2].as_buf())),
                         ],
                         count, h, rank,
@@ -2300,6 +2305,7 @@ impl Inkling2 {
                     }
                     let mut fused_all = count <= 8 || count >= 32;
                     if fused_all {
+                        #[expect(clippy::needless_range_loop)]
                         for p in 0..3 {
                             let ok = matches!(
                                 (ctrls[p].forget.bf16_dense_raw(), ctrls[p].gain.bf16_dense_raw()),
@@ -3363,7 +3369,7 @@ impl Inkling2 {
             visit += 1;
         }
 
-        let n_tiles = (self.cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = self.cfg.unpadded_vocab.div_ceil(512);
         if let Some(taps_buf) = taps_buf_opt {
             // Capture final post-norm hidden state for ALL `count` tokens into tap `n_visits`
             let final_ti = tap_ids
@@ -3624,7 +3630,7 @@ impl Inkling2 {
                 let taps_sl = self.taps.as_ref().unwrap().as_slice::<f32>(n_taps * count * h);
                 if n_rows >= 256 {
                     let n_threads = 8usize.min(n_rows / 64).max(1);
-                    let chunk = (n_rows + n_threads - 1) / n_threads;
+                    let chunk = n_rows.div_ceil(n_threads);
                     let mut parts: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_threads);
                     std::thread::scope(|sc| {
                         let mut handles = Vec::with_capacity(n_threads);
@@ -3695,14 +3701,14 @@ impl Inkling2 {
             let ent_thresh = self.infer_loop.entropy_thresh;
             let apply_cd = if ent_thresh > 0.0 && vlen > 1 {
                 let mut max_m = f32::NEG_INFINITY;
-                for i in 0..vlen {
-                    let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                for &value in &mid[..vlen] {
+                    let lm = if cap > 0.0 { cap * (value / cap).tanh() } else { value };
                     if lm > max_m { max_m = lm; }
                 }
                 let mut z = 0.0f64;
                 let mut z_num = 0.0f64;
-                for i in 0..vlen {
-                    let lm = if cap > 0.0 { cap * (mid[i] / cap).tanh() } else { mid[i] };
+                for &value in &mid[..vlen] {
+                    let lm = if cap > 0.0 { cap * (value / cap).tanh() } else { value };
                     let dz = (lm - max_m) as f64;
                     let e = dz.exp();
                     z += e;
@@ -3727,8 +3733,7 @@ impl Inkling2 {
                     }
                 }
             } else {
-                for i in 0..vlen {
-                    let lf = fin[i];
+                for (i, &lf) in fin[..vlen].iter().enumerate() {
                     if lf > best_v {
                         best_v = lf;
                         best_i = i as u32;

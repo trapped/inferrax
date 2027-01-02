@@ -230,6 +230,7 @@ fn restore_range(gpu: &crate::linear::Linear, layers: &mut [Layer], snap: &Range
     true
 }
 
+#[expect(clippy::too_many_arguments)]
 fn run_single_layer_range(
     c: &Checkpoint,
     state: &mut Qwen4,
@@ -310,6 +311,7 @@ pub(crate) struct Qwen4Template {
     embed_id: Option<usize>,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
+    #[expect(clippy::type_complexity)]
     cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
     width: usize,
     eps: f32,
@@ -325,6 +327,7 @@ pub(crate) struct Qwen4 {
     embed_id: Option<usize>,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
+    #[expect(clippy::type_complexity)]
     cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
     log_pool: LogPool,
     embed_buf: Vec<f32>,
@@ -1150,6 +1153,7 @@ impl Qwen4 {
         // Zero-alloc single-token warm fast path: avoids 32 KiB large-allocator
         // churn and per-token Vec scaffolding when all layers + fused final tail
         // complete in one GPU submission; preserves exact cold-miss fallback.
+        #[expect(clippy::type_complexity)]
         let mut pre_advanced: Option<(usize, RoutedInput, Vec<(usize, Vec<f32>)>)> = None;
         if rows.len() == 1 && rows[0].1.len() == 1 && count <= State::MAX_DEPTH
             && !rows[0].0.has_custom_hooks()
@@ -1586,10 +1590,8 @@ impl Qwen4 {
                 for r in 0..rows.len() {
                     if span_errors[r].is_some() { continue; }
                     if next[r] == i + 1 || ran_fallback_i[r] {
-                        for slot in &mut streams[r] {
-                            if let Ok(s) = slot {
-                                apply_wsp_resid(&la, scale, width, s);
-                            }
+                        for s in streams[r].iter_mut().flatten() {
+                            apply_wsp_resid(&la, scale, width, s);
                         }
                     }
                 }
@@ -1781,6 +1783,7 @@ impl Qwen4 {
     }
 }
 
+#[expect(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         lm_head_id: Option<usize>,
                         cache_slot: Option<&std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
@@ -1865,6 +1868,7 @@ fn mixer(c: &Checkpoint, base: &str, streams: &[f32], eps: f32, inject: bool)
     mixers(c, base, &[streams], eps, inject)?.pop().ok_or("missing hyperconnection output".into())
 }
 
+#[expect(clippy::type_complexity)]
 fn mixers(c: &Checkpoint, base: &str, streams: &[&[f32]], eps: f32, inject: bool)
     -> Result<Vec<(Vec<f32>, Option<Vec<f32>>)>, String>
 {
@@ -1928,6 +1932,7 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
     active
 }
 
+#[expect(clippy::too_many_arguments, clippy::type_complexity)]
 fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], positions: &[usize], eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
                mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)

@@ -438,11 +438,10 @@ impl<'a> Scheduler<'a> {
                 }
                 let lcp = multimodal_lcp(&tokens, &new_image_keys, &seq.prompt_tokens, &seq.image_keys);
                 let share = lcp.min(tokens.len().saturating_sub(1));
-                if share.saturating_sub(best_cached) >= COALESCE_MIN_LCP && share > seq.computed {
-                    if best_leader.is_none_or(|(_, bl)| share > bl) {
+                if share.saturating_sub(best_cached) >= COALESCE_MIN_LCP && share > seq.computed
+                    && best_leader.is_none_or(|(_, bl)| share > bl) {
                         best_leader = Some((h, share));
                     }
-                }
             }
             if let Some((leader_h, share)) = best_leader {
                 if let Some(leader) = self.sequences.get_mut(&leader_h) {
@@ -993,6 +992,7 @@ impl<'a> Scheduler<'a> {
                 let tree_opt = if active.len() == 1 && last - first == 1 {
                     self.sequences.get_mut(&plan.handles[first]).and_then(|s| s.pending_tree.take())
                 } else {
+                    #[expect(clippy::needless_range_loop)]
                     for idx in first..last {
                         if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
                             s.pending_tree = None;
@@ -1013,6 +1013,7 @@ impl<'a> Scheduler<'a> {
                     Decoder::verify_chunks_capturing(&mut active, capture_layers)
                 }
             } else {
+                #[expect(clippy::needless_range_loop)]
                 for idx in first..last {
                     if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
                         s.pending_tree = None;
@@ -1401,6 +1402,7 @@ impl<'a> Scheduler<'a> {
         Ok(events)
     }
 
+    #[expect(clippy::type_complexity)]
     fn ordinary(&self, active: &mut [(&mut Decoder<'a>, &[u32])], emits: Vec<bool>,
                 capture_layers: Option<&[usize]>)
         -> Vec<Result<(Vec<u32>, Vec<Vec<f32>>), String>>
@@ -1437,6 +1439,7 @@ impl<'a> Scheduler<'a> {
         }).collect()
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn ordinary_with_checkpoints(
         &self,
         decoder: &mut Decoder<'a>,
@@ -1606,11 +1609,10 @@ fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usiz
     let mut spaced = Vec::with_capacity(cands.len());
     for cp in cands {
         let is_anchor = Some(cp) == first_semantic || Some(cp) == last_semantic;
-        if !is_anchor && prompt_len - cached_len >= 1024 {
-            if cp.saturating_sub(cached_len) < min_gap || prompt_len.saturating_sub(cp) < min_gap {
+        if !is_anchor && prompt_len - cached_len >= 1024
+            && (cp.saturating_sub(cached_len) < min_gap || prompt_len.saturating_sub(cp) < min_gap) {
                 continue;
             }
-        }
         if spaced.last().is_none_or(|&prev: &usize| is_anchor || cp.saturating_sub(prev) >= min_gap) {
             spaced.push(cp);
         }

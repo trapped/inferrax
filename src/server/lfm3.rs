@@ -69,6 +69,7 @@ fn template_json(v: &Value) -> String {
 }
 
 impl ChatTokenizer {
+    #[expect(clippy::type_complexity)]
     pub(super) fn render_lfm3(
         &self,
         messages: &[ChatMessage],

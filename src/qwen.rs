@@ -245,6 +245,7 @@ impl Layer {
         }))
     }
 
+    #[expect(clippy::type_complexity)]
     pub(crate) fn route<'a>(&'a mut self, c: &'a Checkpoint, mixers: [crate::checkpoint::Matrix<'a>; 8],
         norms: [std::borrow::Cow<'a, [f32]>; 2], norm_bufs: [Option<&'a crate::linear::Packed>; 2],
         cache: Option<&crate::experts::ExpertCache>)
@@ -326,7 +327,7 @@ impl Layer {
                 Some(id) => c.projection_matrix_by_id(id, name).ok()?,
                 None => c.projection_matrix(name, None).ok()?,
             };
-            if mat.packed.is_none() { return None; }
+            mat.packed?;
             out.push(Some(mat));
         }
         Some(out)

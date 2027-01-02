@@ -144,7 +144,7 @@ impl Shape {
                     continue;
                 }
                 let bucket = (n * 13 + (n / m) * 7) % m;
-                let sign = if (n * 0x9e3779b1usize).count_ones() % 2 == 0 {
+                let sign = if (n * 0x9e3779b1usize).count_ones().is_multiple_of(2) {
                     1.
                 } else {
                     -1.

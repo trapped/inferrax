@@ -22,14 +22,14 @@ const DRAFT_MAX_CTX: usize = 32_768;
 const VERIFY_MAX_TOK: usize = 16;
 
 const NF3: [f32; 8] = [
-    -2.15026998, -1.34216322, -0.75451826, -0.24446087,
-     0.24446087,  0.75451826,  1.34216322,  2.15026998,
+    -2.150_27, -1.342_163_2, -0.754_518_3, -0.24446087,
+     0.24446087,  0.754_518_3,  1.342_163_2,  2.150_27,
 ];
 const NF4: [f32; 16] = [
-    -2.72696590, -2.06247278, -1.61132349, -1.24958567,
+    -2.726_966, -2.062_472_8, -1.611_323_5, -1.249_585_6,
     -0.93621256, -0.65164982, -0.38449003, -0.12710575,
      0.12710575,  0.38449003,  0.65164982,  0.93621256,
-     1.24958567,  1.61132349,  2.06247278,  2.72696590,
+     1.249_585_6,  1.611_323_5,  2.062_472_8,  2.726_966,
 ];
 
 #[derive(Clone, Debug)]
@@ -381,8 +381,10 @@ impl Neutrino2Draft {
         let fuse = file.read_f32_vec("fuse_ch_weight")?;
         let mut mix = vec![0.0f32; 16 * hidden];
         for m in 0..4 {
+            #[expect(clippy::needless_range_loop)]
             for i in 0..4 {
                 let tn = &tap_norms[i];
+                #[expect(clippy::needless_range_loop)]
                 for c in 0..hidden {
                     let idx = (m * 4 + i) * hidden + c;
                     mix[idx] = fuse[idx] * tn[c];
@@ -443,7 +445,7 @@ impl Neutrino2Draft {
         let tap_cap = VERIFY_MAX_TOK;
         let q_dim = nq * hd;
         let kv_dim = nk * hd;
-        let n_tiles = (target_cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = target_cfg.unpadded_vocab.div_ceil(512);
         let mut vocab_ids_gpu = OpsBuffer::new(gpu, vocab_ids.len() * 4, true)?;
         vocab_ids_gpu.as_mut_slice::<u32>(vocab_ids.len()).copy_from_slice(&vocab_ids);
         Ok(Self {
@@ -801,7 +803,7 @@ struct VisitCache {
 
 impl VisitCache {
     fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_mode: u32) -> Result<Self, String> {
-        if kv_mode >= 2 && hd % 32 != 0 {
+        if kv_mode >= 2 && !hd.is_multiple_of(32) {
             return Err(format!("neutrino2: quantized KV mode {kv_mode} requires head_dim % 32 == 0, got {hd}"));
         }
         let is_sliding = sliding > 0;
@@ -927,7 +929,7 @@ impl N2Scratch {
         let q_dim = cfg.nq * cfg.hd;
         let kv_dim = cfg.nk * cfg.hd;
         let max_blocks = (cfg.num_layers / cfg.layers_per_block + 4).max(8);
-        let n_tiles = (cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = cfg.unpadded_vocab.div_ceil(512);
         Ok(Self {
             cap,
             x_cur: OpsBuffer::new(gpu, cap * h * 4, true)?,
@@ -1129,6 +1131,7 @@ impl EmbedTable {
                 let rb = &pay[row * row_b..(row + 1) * row_b];
                 let mut tmp = vec![0.0f32; self.hidden];
                 let mut bit_pos = 0usize;
+                #[expect(clippy::needless_range_loop)]
                 for k in 0..self.hidden {
                     let byte_i = bit_pos >> 3;
                     let sh = bit_pos & 7;
@@ -1496,7 +1499,7 @@ impl Neutrino2 {
                 for (i, vc) in self.visits.iter().enumerate() {
                     let ch = vc.conv_hists.as_ref().unwrap();
                     let kv4 = ((vc.nk * vc.hd) >> 2) as u32;
-                    items[i * 4 + 0] = OpsConvRestoreItem {
+                    items[i * 4] = OpsConvRestoreItem {
                         state_addr: vc.convs[0].gpu_address(),
                         hist_addr: ch[0].gpu_address(),
                         ch4: kv4,
@@ -1800,6 +1803,7 @@ impl Neutrino2 {
         Ok((lg, tok))
     }
 
+    #[expect(clippy::type_complexity)]
     fn forward_chunk_impl(
         &mut self,
         gpu: &Linear,
@@ -2293,7 +2297,7 @@ impl Neutrino2 {
             visit += 1;
         }
 
-        let n_tiles = (self.cfg.unpadded_vocab + 511) / 512;
+        let n_tiles = self.cfg.unpadded_vocab.div_ceil(512);
         if emit || capture_taps {
             self.tape.attn_residual(
                 self.scratch.blocks.as_buf(), Some(self.scratch.x_cur.as_buf()), self.final_res_q.as_buf(),
@@ -2367,13 +2371,13 @@ impl Neutrino2 {
             let ent_thresh = self.infer_loop.entropy_thresh;
             let apply_cd = if ent_thresh > 0.0 && vlen > 1 {
                 let mut max_m = f32::NEG_INFINITY;
-                for i in 0..vlen {
-                    if mid[i] > max_m { max_m = mid[i]; }
+                for &value in &mid[..vlen] {
+                    if value > max_m { max_m = value; }
                 }
                 let mut z = 0.0f64;
                 let mut z_num = 0.0f64;
-                for i in 0..vlen {
-                    let dz = (mid[i] - max_m) as f64;
+                for &value in &mid[..vlen] {
+                    let dz = (value - max_m) as f64;
                     let e = dz.exp();
                     z += e;
                     z_num += dz * e;
@@ -2392,8 +2396,8 @@ impl Neutrino2 {
                     if bl > best_v { best_v = bl; best_i = i as u32; }
                 }
             } else {
-                for i in 0..vlen {
-                    if fin[i] > best_v { best_v = fin[i]; best_i = i as u32; }
+                for (i, &value) in fin[..vlen].iter().enumerate() {
+                    if value > best_v { best_v = value; best_i = i as u32; }
                 }
             }
             best_i

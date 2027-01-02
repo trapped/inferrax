@@ -34,6 +34,7 @@ fn build_prompt_tokens(tok: &Tokenizer, target_len: usize) -> Result<Vec<u32>, S
     Ok(ids)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn bench_target_config(
     dir: &Path,
     tok: &Tokenizer,

@@ -392,7 +392,7 @@ impl NativeProjection {
             && self.layout.group == 64
             && self.layout.format == 2
             && self.layout.cols > 0
-            && (self.layout.cols % 64) == 0
+            && self.layout.cols.is_multiple_of(64)
     }
 }
 
@@ -1251,7 +1251,7 @@ mod tests {
         let codes: Vec<_> = (0..rows * width / 2).map(|i| (i * 13 + i / 37) as u8).collect();
         let params: Vec<_> = (0..rows * width / 64).map(|i| {
             let exponent = 1 + (i / 32 % 229) as u32;
-            f32::from_bits((i as u32 & 1) << 31 | exponent << 23 | (i as u32 * 17 & 127) << 16)
+            f32::from_bits((i as u32 & 1) << 31 | exponent << 23 | ((i as u32 * 17) & 127) << 16)
         }).collect();
         let scales = encoded(Dtype::BF16, &params);
         let biases = encoded(Dtype::BF16, &params.iter().map(|&x| -2.0 * x).collect::<Vec<_>>());

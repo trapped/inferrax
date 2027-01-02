@@ -131,6 +131,7 @@ impl TensorBuilder {
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups);
         let mut s2_raw = Vec::with_capacity(n_exp * 4);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
+        #[expect(clippy::needless_range_loop)]
         for e in 0..n_exp {
             let s2 = scale * (0.6 + 0.15 * (e as f32));
             s2_raw.extend_from_slice(&s2.to_le_bytes());
@@ -171,6 +172,7 @@ impl TensorBuilder {
         let mut w_raw = Vec::with_capacity(n_exp * rows * words_per_row * 4);
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
+        #[expect(clippy::needless_range_loop)]
         for e in 0..n_exp {
             for r in 0..rows {
                 for g in 0..groups {
@@ -212,6 +214,7 @@ impl TensorBuilder {
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups * 2);
         let mut b_raw = Vec::with_capacity(n_exp * rows * groups * 2);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
+        #[expect(clippy::needless_range_loop)]
         for e in 0..n_exp {
             for r in 0..rows {
                 for g in 0..groups {
@@ -535,8 +538,8 @@ fn dyn_conv_step_32(
     let mut y = vec![0.0f32; c];
     for i in 0..c {
         let h = i / hd;
-        let v = (x[i] * (sw[0 * c + i] + dw[h * 4 + 0])
-            + st[2][i] * (sw[1 * c + i] + dw[h * 4 + 1])
+        let v = (x[i] * (sw[i] + dw[h * 4])
+            + st[2][i] * (sw[c + i] + dw[h * 4 + 1])
             + st[1][i] * (sw[2 * c + i] + dw[h * 4 + 2])
             + st[0][i] * (sw[3 * c + i] + dw[h * 4 + 3])
             + x[i])
@@ -573,6 +576,7 @@ impl OracleModel {
                         prelude_blocks = blocks.len();
                     } else {
                         bank.clear();
+                        #[expect(clippy::needless_range_loop)]
                         for sb in (prelude_blocks + 1)..blocks.len() {
                             bank.push(rms_norm(&blocks[sb], None, self.eps));
                         }
@@ -687,6 +691,7 @@ impl OracleModel {
                 let qh = &q[head * self.hd..(head + 1) * self.hd];
                 let rh = &r[head * self.d_rel..(head + 1) * self.d_rel];
                 let mut scores = Vec::with_capacity(pos + 1 - k_start + 1);
+                #[expect(clippy::needless_range_loop)]
                 for kp in k_start..=pos {
                     let kk = &vc.k_cache[kp][kh * self.hd..(kh + 1) * self.hd];
                     let mut sc = qh
@@ -723,7 +728,7 @@ impl OracleModel {
                 }
             }
             let o_proj_out = matvec(&layer.o_proj, h, self.nq * self.hd, &attn_out);
-            let is_block_boundary = (li % self.layers_per_block) == 0;
+            let is_block_boundary = li.is_multiple_of(self.layers_per_block);
             let resid = static_conv_step(
                 &o_proj_out,
                 &layer.attn_sconv,
@@ -1353,7 +1358,7 @@ fn inkling2_dspark_speculative_and_conv_rollback_bit_exact_parity() {
             assert_eq!(drafts.len(), block_size - 1);
             // Force partial match on even steps (1 correct + 2 wrong), all-reject on odd steps
             let next_ref = ref_toks[mix_toks.len()];
-            if step_idx % 2 == 0 {
+            if step_idx.is_multiple_of(2) {
                 drafts[0] = next_ref;
                 drafts[1] = (next_ref + 1) % (oracle.unpadded_vocab as u32);
                 drafts[2] = (next_ref + 2) % (oracle.unpadded_vocab as u32);

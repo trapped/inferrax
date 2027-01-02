@@ -158,7 +158,7 @@ fn write_tiny_safetensors_checkpoint(dir: &Path) {
     layer("linear_attn.conv1d.weight", &[3 * hidden, 2, 1], &vec![0.1; 3 * hidden * 2]);
     layer("linear_attn.A_log", &[2], &[0.0, 0.0]);
     layer("linear_attn.dt_bias", &[2], &[0.0, 0.0]);
-    layer("linear_attn.norm.weight", &[32], &vec![1.0; 32]);
+    layer("linear_attn.norm.weight", &[32], &[1.0; 32]);
     layer("linear_attn.out_proj.weight", &[hidden, hidden], &det_mat(hidden, hidden, 2));
     for (idx, proj) in ["gate", "up", "down"].iter().enumerate() {
         layer(

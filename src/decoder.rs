@@ -361,7 +361,7 @@ impl Decoder<'_> {
         tokens: &[u32],
         parents: &[i8],
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String> {
+    ) -> Result<Verification, String> {
         if tokens.len() != parents.len() || !(2..=crate::linear::attention::MAX_SINGLE_SPAN).contains(&tokens.len()) {
             return Err("invalid speculative tree window".into());
         }
@@ -547,6 +547,7 @@ impl Decoder<'_> {
     // All chunks in one call are verification windows from the same model.
     // Snapshot only mutable histories; weights and the expert cache stay shared.
     // Report submitted drafts and inputs actually replayed, not just rejected tokens.
+    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_chunks(rows: &mut [(&mut Self, &[u32])]) -> Vec<Result<(Vec<u32>, usize, usize), String>> {
         Self::verify_chunks_capturing(rows, None)
             .into_iter()
@@ -557,7 +558,7 @@ impl Decoder<'_> {
     pub(crate) fn verify_chunks_capturing(
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
-    ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
+    ) -> Vec<Result<Verification, String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
         if first.demand_prefill.is_some() {
@@ -597,7 +598,7 @@ impl Decoder<'_> {
         }
         if matches!(first.state, State::MuseGlimmer(_)) {
             if rows.len() >= 2 && rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::MuseGlimmer(_))) {
-                let mut results: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> =
+                let mut results: Vec<Result<Verification, String>> =
                     (0..rows.len()).map(|_| Err("unscheduled".into())).collect();
                 let mut idx = 0usize;
                 while idx < rows.len() {
@@ -895,7 +896,7 @@ impl Decoder<'_> {
     }
 
     fn forward_chunk_capturing(&mut self, tokens: &[u32], capture_layers: Option<&[usize]>, emit_greedy: bool)
-        -> Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>
+        -> Result<CapturedStep, String>
     {
         if matches!(self.state, State::Qwen4(_)) {
             return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
@@ -961,7 +962,7 @@ impl Decoder<'_> {
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
         emits: &[bool],
-    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
+    ) -> Vec<Result<CapturedStep, String>>
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let checkpoint = first.checkpoint;
@@ -987,8 +988,8 @@ impl Decoder<'_> {
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
         emits: &[bool],
-    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> {
-        let mut results: Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> =
+    ) -> Vec<Result<CapturedStep, String>> {
+        let mut results: Vec<Result<CapturedStep, String>> =
             (0..rows.len()).map(|_| Err("unscheduled".into())).collect();
         let mut idx = 0usize;
         while idx < rows.len() {
@@ -1046,7 +1047,7 @@ impl Decoder<'_> {
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
         emits: &[bool],
-    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
+    ) -> Vec<Result<CapturedStep, String>>
     {
         // Fast layer-major Metal 4.1 NAX prefill path for single long prompts (>= 64 tokens).
         if rows.len() == 1 {
@@ -1133,3 +1134,7 @@ impl Decoder<'_> {
         }
     }
 }
+
+type Verification = (Vec<u32>, usize, usize, Vec<Vec<f32>>);
+
+type CapturedStep = (usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>);

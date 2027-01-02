@@ -268,9 +268,9 @@ mod tests {
         let mut h = NGrams::new(20, 7, 1, vec![1,3,5], vec![11,13], vec![0,11]).unwrap();
         // Two prime tables of 11 and 13 rows, the second offset by 11.
         let first = h.rows(2);
-        assert_eq!(first, [(2 ^ 21) % 11, 11 + (2 ^ 21 ^ 35) % 13]);
-        assert_eq!(h.rows(4), [(4 ^ 6) % 11, 11 + (4 ^ 6 ^ 35) % 13]);
-        assert_eq!(h.rows(7), [(7 ^ 12) % 11, 11 + (7 ^ 12 ^ 10) % 13]);
+        assert_eq!(first, [(2 ^ 21) % 11, 11]);
+        assert_eq!(h.rows(4), [(4 ^ 6), 11 + (4 ^ 6 ^ 35) % 13]);
+        assert_eq!(h.rows(7), [(7 ^ 12) % 11, 11 + (7 ^ 12 ^ 10)]);
         assert_eq!(h.rows(2), first);
     }
 }
