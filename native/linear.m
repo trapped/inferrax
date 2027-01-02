@@ -69,7 +69,7 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
        DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
-       MlxAffine, AffineLanesK8,
+       MlxAffine, MlxGemm, AffineLanesK8,
        AffineMultiK8R1,
        AffineByteK8,
        QsaPrepareQk,
@@ -381,7 +381,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
                              @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge",
-                             @"mlx_affine", @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
+                             @"mlx_affine", @"mlx_gemm", @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
                              @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"qsa_union_verify_blocks", @"gqa_qsa_sparse_attn", @"gqa_qsa_sparse_kv", @"gqa_qsa_sparse_split", @"gqa_qsa_sparse_split_multi", @"gqa_qsa_sparse_split_sram",
                              @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope",
                              @"delta_conv_tree", @"delta_update_tree", @"delta_all_head_tree",
@@ -836,6 +836,13 @@ static bool encode_mlx_affine(EmlxLinear *linear, id<MTLComputeCommandEncoder> e
     if ((s.bits != 4 && s.bits != 8) || (s.format != 1 && s.format != 2) ||
         (s.group != 32 && s.group != 64 && s.group != 128) ||
         (s.format == 2 && s.group == 64 && s.cols % 256 == 0)) return false;
+    if (count >= 12) {
+        [enc setComputePipelineState:linear->pipelines[MlxGemm]];
+        [enc setBytes:&count length:sizeof(count) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((s.lane_tile + 31) / 32, (count + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
     [enc setComputePipelineState:linear->pipelines[MlxAffine]];
     [enc setBytes:&count length:sizeof(count) atIndex:6];
     [enc dispatchThreads:MTLSizeMake((size_t)s.lane_tile * SimdWidth, (count + 7) / 8, 1)

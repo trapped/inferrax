@@ -221,3 +221,37 @@ impl Lfm3 {
         Ok((ids, keep))
     }
 }
+
+#[test]
+#[ignore = "requires a local Wave2-Best checkpoint"]
+fn code1_trace() {
+    let path = std::env::var("LFM_MODEL").unwrap();
+    // SAFETY: benchmark requires a trusted immutable local checkpoint.
+    let mut c = unsafe { Checkpoint::open(std::path::Path::new(&path)) }.unwrap();
+    c.set_shared_cache_bytes(super::SHARED_BYTES);
+    let mut model = Lfm3::new(&c, None).unwrap();
+    let dim = model.cfg.hidden_size;
+    let count = model.layers.len();
+    model.taps = Some(Taps {
+        visits: (0..count).collect(),
+        values: OpsBuffer::new(c.gpu().unwrap(), count * dim * 4, true).unwrap(),
+        dim,
+    });
+    let prompt = [
+        3162, 2013, 26848, 93635, 98340, 4673, 360, 21744, 6915, 1394, 91391, 4263, 310, 267, 1815,
+        302, 278, 9062, 3452, 22, 22679, 482, 11209, 20953, 43659, 360, 3391, 550, 24708,
+    ];
+    model.forward(&c, &prompt, 0, false).unwrap();
+    model.forward(&c, &[360], prompt.len(), false).unwrap();
+    let hidden = model.forward(&c, &[374], prompt.len() + 1, false).unwrap();
+    let logits = c.linear(HEAD, &hidden).unwrap();
+    eprintln!("288={:.10} 1858={:.10}", logits[288], logits[1858]);
+    if let Ok(path) = std::env::var("LFM_TRACE") {
+        let taps = model.taps.unwrap();
+        std::fs::write(path, taps.values.as_slice::<u8>(count * dim * 4)).unwrap();
+    }
+    assert_eq!(crate::greedy_token(&logits).unwrap(), 288);
+    // Independent float64 evaluation of the same BF16 weights and prefix.
+    assert!((logits[288] - 22.825_912).abs() < 0.001);
+    assert!((logits[1858] - 22.813_673).abs() < 0.001);
+}

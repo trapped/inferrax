@@ -359,7 +359,10 @@ impl Lfm3 {
                                 cfg.num_key_value_heads,
                                 h,
                                 window,
-                                kv_mode_id(c.kv_cache()),
+                                match c.kv_cache() {
+                                    crate::KvCacheMode::Fp32 => crate::ops::kv::KV_FP32,
+                                    mode => kv_mode_id(mode),
+                                },
                                 CHUNK,
                             )?)
                         },
@@ -500,7 +503,10 @@ impl Layer {
         let branch = s.branch.as_buf();
         let qbuf = s.q_or_conv.as_buf();
         let mixed = s.mixed.as_buf();
-        let project = |t: &mut OpsTape, p, input: OpsBuf, out: OpsBuf| {
+        let project = |t: &mut OpsTape, p: NativeProjection, input: OpsBuf, out: OpsBuf| {
+            if p.bf16_dense_raw().is_some() {
+                return t.project_bf16_fp32(p, input, out, n);
+            }
             t.project(p, input, s.half.as_buf(), s.sum.as_buf(), out, n, false)
         };
         if let Some((lp, j)) = read {

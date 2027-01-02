@@ -3479,7 +3479,7 @@ struct OpsAttnParams {
     uint rel_extent;   // e.g. 1024
     uint has_sink;     // 1 = per-query-head sink logit
     uint has_gate;     // 1 = fuse out * sigmoid(gate)
-    uint kv_int8;      // 0 = FP16; 1 = INT8; 2 = Q4_G32; 3 = Turbo3; 4 = Polar3; 5 = QJL2
+    uint kv_int8;      // 0 = FP16; 1 = INT8; 2 = Q4_G32; 3 = Turbo3; 4 = Polar3; 5 = QJL2; 6 = LFM3 FP32
     float scale;       // rsqrt(head_dim)
     uint splits;       // split-K partitions for long-context decode
     float k_clip_thresh; // >0: fuse per-head K L2-norm clip directly in ops_kv_write (0 = off)
@@ -3924,6 +3924,16 @@ kernel void ops_kv_write(device const float *k_in [[buffer(0)]],
         float v_mult = 1.0f;
         if (p.v_norm_eps > 0.0f) {
             v_mult = rsqrt(simd_sum(vsq) / float(p.head_dim) + p.v_norm_eps);
+        }
+        if (p.kv_int8 == 6u) {
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = e * 32u + lane;
+                if (d < p.head_dim) {
+                    reinterpret_cast<device float *>(k_cache)[dst_off + d] = kv[e] * k_mult;
+                    reinterpret_cast<device float *>(v_cache)[dst_off + d] = vv[e] * v_mult;
+                }
+            }
+            return;
         }
         if (p.kv_int8 == 0u) {
             device half *kd = reinterpret_cast<device half *>(k_cache) + dst_off;
@@ -4461,7 +4471,9 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             ulong koff4 = (ulong(slot) * p.nk + kh) * hd4;
             float dot_qk = 0.0f;
             float vs_val = 1.0f;
-            if (p.kv_int8 == 0u) {
+            if (p.kv_int8 == 6u) {
+                if (lane < hd4) dot_qk = dot(qv, reinterpret_cast<device const float4 *>(k_cache)[koff4 + lane]);
+            } else if (p.kv_int8 == 0u) {
                 if (lane < hd4) dot_qk = dot(qv, float4(kh4[koff4 + lane]));
             } else if (p.kv_int8 >= 3u) {
                 if (lane < hd4) dot_qk = dot(qv, ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane, lane));
@@ -4487,7 +4499,8 @@ kernel void ops_attn_flash(device const float *q_buf [[buffer(0)]],
             l_val = l_val * alpha + beta;
             float wv = beta * vs_val;
             if (lane < hd4) {
-                float4 vv = (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
+                float4 vv = (p.kv_int8 == 6u) ? reinterpret_cast<device const float4 *>(v_cache)[koff4 + lane]
+                          : (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
                           : (p.kv_int8 >= 3u) ? ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane, lane)
                           : (p.kv_int8 == 2u) ? ops_kv_q4_load4_f32(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane)
                                               : float4(vi4[koff4 + lane]);
@@ -4986,7 +4999,9 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
             ulong koff4 = (ulong(slot) * p.nk + kh) * hd4;
             float dot_qk = 0.0f;
             float vs_val = 1.0f;
-            if (p.kv_int8 == 0u) {
+            if (p.kv_int8 == 6u) {
+                if (lane < hd4) dot_qk = dot(qv, reinterpret_cast<device const float4 *>(k_cache)[koff4 + lane]);
+            } else if (p.kv_int8 == 0u) {
                 if (lane < hd4) dot_qk = dot(qv, float4(kh4[koff4 + lane]));
             } else if (p.kv_int8 >= 3u) {
                 if (lane < hd4) dot_qk = dot(qv, ops_kv_sub4_load4_f32(p.kv_int8, true, k_cache, k_scales, ulong(slot) * p.nk + kh, hd4, lane, lane));
@@ -5012,7 +5027,8 @@ kernel void ops_attn_split_decode(device const float *q_buf [[buffer(0)]],
             l_val = l_val * alpha + beta;
             float wv = beta * vs_val;
             if (lane < hd4) {
-                float4 vv = (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
+                float4 vv = (p.kv_int8 == 6u) ? reinterpret_cast<device const float4 *>(v_cache)[koff4 + lane]
+                          : (p.kv_int8 == 0u) ? float4(vh4[koff4 + lane])
                           : (p.kv_int8 >= 3u) ? ops_kv_sub4_load4_f32(p.kv_int8, false, v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane, lane)
                           : (p.kv_int8 == 2u) ? ops_kv_q4_load4_f32(v_cache, v_scales, ulong(slot) * p.nk + kh, hd4, lane)
                                               : float4(vi4[koff4 + lane]);

@@ -2,8 +2,11 @@
 use super::{Linear, OpsBuffer, OpsTape};
 use crate::KvCacheMode;
 
+pub(crate) const KV_FP32: u32 = 6;
+
 fn kv_slot_bytes(nk: usize, hd: usize, kv_mode: u32) -> (usize, usize, usize, usize) {
     match kv_mode {
+        KV_FP32 => (nk * hd * 4, nk * hd * 4, 0, 0),
         5 => (nk * (hd / 32) * 12, nk * (hd / 32) * 8, nk * 4, nk * 2),
         3 | 4 => (nk * (hd / 32) * 12, nk * (hd / 32) * 12, nk * 2, nk * 2),
         2 => (nk * (hd / 2), nk * (hd / 2), nk * (hd / 32) * 4, nk * (hd / 32) * 4),
@@ -26,7 +29,7 @@ pub(crate) struct LayerCache {
 
 impl LayerCache {
     pub(crate) fn new(gpu: &Linear, nk: usize, hd: usize, sliding: usize, kv_mode: u32, chunk: usize) -> Result<Self, String> {
-        if kv_mode >= 2 && !hd.is_multiple_of(32) {
+        if (2..=5).contains(&kv_mode) && !hd.is_multiple_of(32) {
             return Err(format!("quantized KV mode {kv_mode} requires head_dim % 32 == 0, got {hd}"));
         }
         let is_sliding = sliding > 0;

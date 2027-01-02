@@ -876,8 +876,35 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
                             id<MTLBuffer> x_h, size_t x_h_off,
                             id<MTLBuffer> x_sum, size_t x_sum_off,
                             id<MTLBuffer> y_buf, size_t y_off, size_t count, bool use_nax,
-                            bool xh_prepped) {
+                            bool xh_prepped, bool preserve_fp32) {
     if (!job->packed || !x_f32 || !y_buf || count == 0) return false;
+    // Native BF16 uploads have no quantization header. Read their raw
+    // words directly, bypassing quant dispatch that rounds activations.
+    if (preserve_fp32 && (job->layout.cols % 32u) == 0u && count >= 12) {
+        Layout layout = job->layout;
+        layout.lane_tile = (uint32_t)job->rows;
+        id<MTLBuffer> weights = (__bridge id<MTLBuffer>)job->packed;
+        uint32_t m = (uint32_t)count;
+        [enc setComputePipelineState:linear->pipelines[MlxGemm]];
+        [enc setBuffer:x_f32 offset:x_f32_off atIndex:0];
+        [enc setBuffer:weights offset:job->packed_offset atIndex:1];
+        [enc setBuffer:y_buf offset:y_off atIndex:2];
+        [enc setBytes:&layout length:sizeof(layout) atIndex:3];
+        [enc setBuffer:weights offset:0 atIndex:4];
+        [enc setBuffer:weights offset:0 atIndex:5];
+        [enc setBytes:&m length:sizeof(m) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((job->rows + 31) / 32, (count + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+    Projection dense;
+    if (preserve_fp32 && job->layout.quant_fmt == 2u) {
+        dense = *job;
+        dense.layout.quant_fmt = 0;
+        dense.layout.format = 2;
+        dense.layout.weight_stride = dense.layout.cols * 2u;
+        job = &dense;
+    }
     if (job->layout.quant_fmt != 0u) {
         uint32_t qfmt = job->layout.quant_fmt - 1u;
         id<MTLBuffer> wb = (__bridge id<MTLBuffer>)job->packed;
@@ -923,7 +950,7 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return true;
             }
-            if (count >= 16u && (s.cols % 32u) == 0u && st->dense_bf16_gemm_nax) {
+            if (!preserve_fp32 && count >= 16u && (s.cols % 32u) == 0u && st->dense_bf16_gemm_nax) {
                 [enc setComputePipelineState:st->dense_bf16_gemm_nax];
                 [enc setBuffer:x_f32 offset:x_f32_off atIndex:0];
                 [enc setBuffer:wb offset:w_off atIndex:1];
@@ -2069,7 +2096,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     prepped_xh_off = 0;
                     if (!ops_encode_proj(linear, st, enc, &c->proj,
                                          xf, c->b[0].off, xh, c->b[1].off, xs, c->b[2].off,
-                                         y, c->b[3].off, c->count, use_nax, xh_prepped)) {
+                                         y, c->b[3].off, c->count, use_nax, xh_prepped, (c->flags & 8u) != 0)) {
                         [enc endEncoding];
                         report(error, capacity, @"OpsProject dispatch failed");
                         return false;
@@ -2479,7 +2506,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             id<MTLBuffer> yb = ops_buf(yb_s);
                             if (!ops_encode_proj(linear, st, enc, pj,
                                                  xb, xb_s.off, xh, c->b[1].off, xs, c->b[2].off,
-                                                 yb, yb_s.off, c->count, use_nax, false)) {
+                                                 yb, yb_s.off, c->count, use_nax, false, false)) {
                                 [enc endEncoding];
                                 report(error, capacity, @"OpsProjectMulti fallback dispatch failed");
                                 return false;
@@ -2947,7 +2974,9 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
 
                     uint32_t det_base_blk = 0u, det_splits = 0u;
                     bool can_split_batch = false;
-                    if (ap.count <= 16u && !bidir && st->attn_split_batch != nil && pml != nil && po != nil &&
+                    // FP32 LFM3 caches use the float4 flash and split-decode paths only.
+                    bool fp32_kv = ap.kv_int8 == 6u;
+                    if (!fp32_kv && ap.count <= 16u && !bidir && st->attn_split_batch != nil && pml != nil && po != nil &&
                         ap.head_dim <= 128u && (ap.head_dim & 3u) == 0u && (ap.nq % ap.nk) == 0u) {
                         ops_det_kv_splits(ap.base_pos, ap.count, ap.sliding, &det_base_blk, &det_splits);
                         size_t need_ml = (size_t)ap.count * ap.nq * det_splits * 8u;
@@ -3070,7 +3099,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                 prepped_xh_off = out_h_off;
                             }
                         }
-                    } else if (ap.count <= 8u && attend_len > 16u && attend_len <= 256u &&
+                    } else if (!fp32_kv && ap.count <= 8u && attend_len > 16u && attend_len <= 256u &&
                         ap.head_dim <= 128u && (ap.head_dim & 3u) == 0u && st->attn_flash_1pass) {
                         uint32_t nsg = (attend_len <= 64u) ? 4u : 8u;
                         [enc setComputePipelineState:st->attn_flash_1pass];
@@ -3117,7 +3146,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBuffer:ob offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(ap.nq, ap.count, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    } else if (ap.count >= 16u && (ap.head_dim == 128u || (ap.head_dim == 64u && ap.kv_int8 <= 2u)) &&
+                    } else if (!fp32_kv && ap.count >= 16u && (ap.head_dim == 128u || (ap.head_dim == 64u && ap.kv_int8 <= 2u)) &&
                                ap.d_rel <= 16u && st->attn_flash_nax) {
                         uint32_t gqa = ap.nq / ap.nk;
                         bool use_hd128_fp16 = (ap.head_dim == 128u && ap.kv_int8 == 0u && st->attn_flash_nax_hd128_fp16 != nil);
@@ -3141,7 +3170,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
                         [enc dispatchThreadgroups:MTLSizeMake(tiles, ap.nk, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else if (ap.count >= 4u && ap.head_dim <= 128u && (ap.head_dim & 3u) == 0u && st->attn_flash_tiled) {
+                    } else if (!fp32_kv && ap.count >= 4u && ap.head_dim <= 128u && (ap.head_dim & 3u) == 0u && st->attn_flash_tiled) {
                         uint32_t gqa = ap.nq / ap.nk;
                         uint32_t tiles = (ap.count * gqa + 15u) / 16u;
                         [enc setComputePipelineState:st->attn_flash_tiled];
@@ -3750,7 +3779,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         id<MTLBuffer> lg = ops_buf(c->b[3]);
                         if (!lg || !ops_encode_proj(linear, st, enc, &c->proj,
                                                     xf, c->b[0].off, nil, 0, nil, 0,
-                                                    lg, c->b[3].off, 1u, false, false)) {
+                                                    lg, c->b[3].off, 1u, false, false, false)) {
                             [enc endEncoding];
                             report(error, capacity, @"OpsLmHeadGreedy fallback projection failed");
                             return false;
@@ -3983,7 +4012,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             if (!ops_encode_proj(linear, st, enc, &c->proj,
                                                  xf, c->b[0].off + (size_t)t * bp.cols * 4u,
                                                  nil, 0, nil, 0,
-                                                 lfb, c->b[6].off, 1u, false, false)) {
+                                                 lfb, c->b[6].off, 1u, false, false, false)) {
                                 [enc endEncoding];
                                 report(error, capacity, @"OpsLmHeadBatch fallback projection failed");
                                 return false;

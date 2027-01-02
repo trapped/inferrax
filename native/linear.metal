@@ -3077,6 +3077,81 @@ kernel void mlx_affine(device const float4 *x [[buffer(0)]],
     }
 }
 
+// Four SIMD groups share a 32x32 weight tile. Stage FP32 values so neither
+// dequantization nor the accumulator introduces a half-precision rounding.
+kernel void mlx_gemm(device const float4 *x [[buffer(0)]],
+                     device const uint *w [[buffer(1)]],
+                     device float *y [[buffer(2)]],
+                     constant Layout &s [[buffer(3)]],
+                     device const uchar *scales [[buffer(4)]],
+                     device const uchar *biases [[buffer(5)]],
+                     constant uint &count [[buffer(6)]],
+                     uint2 tile [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float weights[32 * 32];
+    threadgroup float inputs[32 * 32];
+    uint n0 = tile.x * 32, m0 = tile.y * 32;
+    uint r = tid / 4, c = (tid % 4) * 8;
+    uint row = min(n0 + r, s.lane_tile - 1);
+    simdgroup_matrix<float, 8, 8> acc[4];
+    for (uint i = 0; i < 4; ++i)
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    for (uint k = 0; k < s.cols; k += 32) {
+        ulong offset = ulong(row) * s.cols + k + c;
+        float4 lo, hi;
+        if (s.bits == 0) {
+            auto dense = reinterpret_cast<device const ushort4 *>(w);
+            lo = as_type<float4>(uint4(dense[offset / 4]) << 16);
+            hi = as_type<float4>(uint4(dense[offset / 4 + 1]) << 16);
+        } else {
+            ulong g = offset >> ctz(s.group);
+            float a = read_float(scales, g, s.format);
+            float b = read_float(biases, g, s.format);
+            if (s.bits == 4) {
+                uint4 p = uint4(w[offset / 8]);
+                lo = float4((p >> uint4(0,4,8,12)) & 15u);
+                hi = float4((p >> uint4(16,20,24,28)) & 15u);
+            } else {
+                lo = float4(as_type<uchar4>(w[offset / 4]));
+                hi = float4(as_type<uchar4>(w[offset / 4 + 1]));
+            }
+            lo = fma(lo, a, b);
+            hi = fma(hi, a, b);
+        }
+        ulong j = (ulong(m0 + r) * s.cols + k + c) / 4;
+        float4 xl = m0 + r < count ? x[j] : float4(0);
+        float4 xh = m0 + r < count ? x[j + 1] : float4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto wt = reinterpret_cast<threadgroup float4 *>(weights);
+        auto xt = reinterpret_cast<threadgroup float4 *>(inputs);
+        wt[2 * tid] = lo;
+        wt[2 * tid + 1] = hi;
+        xt[2 * tid] = xl;
+        xt[2 * tid + 1] = xh;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_matrix<float, 8, 8> a, b;
+            simdgroup_load(b, weights + sg * 256 + kk, 32, ulong2(0), true);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
+                simdgroup_load(a, inputs + i * 256 + kk, 32);
+                simdgroup_multiply_accumulate(acc[i], a, b, acc[i]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < 4; ++i)
+        simdgroup_store(acc[i], weights + i * 256 + sg * 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024; i += 128) {
+        uint m = m0 + i / 32, n = n0 + i % 32;
+        if (m < count && n < s.lane_tile)
+            y[ulong(m) * s.lane_tile + n] = finish_row(weights[i], s.silu_scale);
+    }
+}
+
 kernel void affine_gemv(device const float *x [[buffer(0)]],
                         device const uchar *weights [[buffer(1)]],
                         device float *y [[buffer(2)]],

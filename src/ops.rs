@@ -690,6 +690,14 @@ impl OpsTape {
         self.project_with_prepped_xh(proj, x_f32, x_h, x_sum, out, count, use_nax, false);
     }
 
+    /// Avoid the half-accumulator tensor path for BF16 prefill. The tiled
+    /// kernel uses the same FP32 inputs and reductions as single-token GEMV.
+    pub fn project_bf16_fp32(&mut self, proj: NativeProjection, x: OpsBuf, out: OpsBuf, count: usize) {
+        debug_assert!(proj.bf16_dense_raw().is_some());
+        self.project(proj, x, OpsBuf::NULL, OpsBuf::NULL, out, count, false);
+        self.cmds.last_mut().unwrap().flags |= 8;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn project_with_prepped_xh(
         &mut self,
