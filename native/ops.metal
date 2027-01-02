@@ -3436,19 +3436,29 @@ kernel void ops_lfm3_conv(device const float *raw [[buffer(0)]],
                           device float *out [[buffer(3)]],
                           constant uint &count [[buffer(4)]],
                           constant uint &dim [[buffer(5)]],
+                          constant uint &window [[buffer(6)]],
                           uint j [[thread_position_in_grid]]) {
     float h[6];
-    for (uint i = 0; i < 6; ++i) h[i] = history[i * dim + j];
+    // Load all six samples before compacting an overlapping window.
+    uint start = window >> 1;
+    bool verify = (window & 1u) != 0;
+    for (uint i = 0; i < 6; ++i) h[i] = history[(start + i) * dim + j];
+    if (verify && start) {
+        for (uint i = 0; i < 6; ++i) history[i * dim + j] = h[i];
+    }
     for (uint t = 0; t < count; ++t) {
         uint at = t * 3 * dim + j;
         float bx = raw[at] * raw[at + 2 * dim];
+        if (verify) history[(6 + t) * dim + j] = bx;
         float y = weights[7 * j + 6] * bx;
         for (uint i = 0; i < 6; ++i) y += weights[7 * j + i] * h[i];
         out[t * dim + j] = raw[at + dim] * y;
         for (uint i = 0; i < 5; ++i) h[i] = h[i + 1];
         h[5] = bx;
     }
-    for (uint i = 0; i < 6; ++i) history[i * dim + j] = h[i];
+    if (!verify) {
+        for (uint i = 0; i < 6; ++i) history[i * dim + j] = h[i];
+    }
 }
 
 // Broadcast each gate over a group of contiguous channels.

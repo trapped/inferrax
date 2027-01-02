@@ -2843,6 +2843,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBuffer:ops_buf(c->b[i]) offset:c->b[i].off atIndex:i];
                     [enc setBytes:&c->count length:sizeof(c->count) atIndex:4];
                     [enc setBytes:&dim length:sizeof(dim) atIndex:5];
+                    [enc setBytes:&c->flags length:sizeof(c->flags) atIndex:6];
                     [enc dispatchThreads:MTLSizeMake(dim, 1, 1)
                        threadsPerThreadgroup:MTLSizeMake(MIN(256u, dim), 1, 1)];
                     break;

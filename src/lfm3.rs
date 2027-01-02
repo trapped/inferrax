@@ -19,6 +19,7 @@ pub(crate) const HEAD: &str = "model.embed_tokens";
 pub(crate) const IM_END: u32 = 124900;
 pub(crate) const SHARED_BYTES: usize = 4096 << 20;
 const CHUNK: usize = 128;
+const VERIFY_ROWS: usize = 16;
 const SPLITS: usize = 32;
 
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
@@ -186,6 +187,8 @@ impl Rotary {
 }
 
 struct Scratch {
+    accepted: usize,
+    verifying: bool,
     sliding: Rotary,
     full: Rotary,
     x: OpsBuffer,
@@ -211,6 +214,8 @@ impl Scratch {
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let rows = |width| OpsBuffer::new(gpu, CHUNK * width * 4, false);
         Ok(Self {
+            accepted: 0,
+            verifying: false,
             sliding: Rotary::new(gpu, cfg.head_dim, true)?,
             full: Rotary::new(gpu, cfg.head_dim, false)?,
             x: OpsBuffer::new(gpu, CHUNK * d * 4, true)?,
@@ -325,7 +330,7 @@ impl Lfm3 {
                 if shape != [d, 1, 7] && shape != [d, 7, 1] {
                     return Err(format!("{name}: invalid depthwise filter {shape:?}"));
                 }
-                let history = OpsBuffer::new(gpu, 6 * d * 4, false)?;
+                let history = OpsBuffer::new(gpu, (6 + VERIFY_ROWS) * d * 4, false)?;
                 (
                     Operator::Conv {
                         input: proj(&format!("{p}.conv.in_proj"), 3 * d, d)?,
@@ -407,8 +412,11 @@ impl Lfm3 {
         c: &Checkpoint,
         tokens: &[u32],
         mut pos: usize,
-        all: bool,
-    ) -> Result<Vec<f32>, String> {
+        verify: bool,
+    ) -> Result<&[f32], String> {
+        if verify && tokens.len() > VERIFY_ROWS {
+            return Err("oversized verification window".into());
+        }
         let gpu = c.gpu()?;
         let d = self.cfg.hidden_size;
         let s = &mut self.scratch;
@@ -423,7 +431,8 @@ impl Lfm3 {
         } else {
             None
         };
-        let output_rows = if all { tokens.len() } else { 1 };
+        s.verifying = verify;
+        let output_rows = if verify { tokens.len() } else { 1 };
         for chunk in tokens.chunks(CHUNK) {
             if crate::interrupted() {
                 return Err("interrupted".into());
@@ -455,7 +464,7 @@ impl Lfm3 {
                 if pos + n == end {
                     if let Some(taps) = &self.taps {
                         let src = read.map_or(s.x.as_buf(), |(lp, j)| lp.output(j + 1));
-                        taps.capture(tape, i, src, n);
+                        taps.capture(tape, i, src, n, verify);
                     }
                 }
                 if let Some((lp, j)) = read {
@@ -478,8 +487,9 @@ impl Lfm3 {
                 );
             }
             tape.execute(gpu, &[])?;
+            s.accepted = 0;
         }
-        Ok(s.norm.as_slice::<f32>(d * output_rows).to_vec())
+        Ok(s.norm.as_slice::<f32>(d * output_rows))
     }
 }
 
@@ -520,7 +530,7 @@ impl Layer {
                 history,
             } => {
                 project(tape, *input, norm, qbuf);
-                tape.lfm3_conv(qbuf, kernel.as_buf(), history.as_buf(), mixed, n, d);
+                tape.lfm3_conv(qbuf, kernel.as_buf(), history.as_buf(), mixed, n, d, s.accepted, s.verifying);
             }
             Operator::Attention {
                 q,

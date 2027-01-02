@@ -1560,9 +1560,11 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn lfm3_conv(&mut self, raw: OpsBuf, kernel: OpsBuf, history: OpsBuf, out: OpsBuf,
-                     count: usize, dim: usize) {
+                     count: usize, dim: usize, accepted: usize, verify: bool) {
         let mut c = Self::blank(OP_LFM3_CONV);
+        c.flags = (accepted as u32) << 1 | u32::from(verify);
         c.count = count as u32;
         c.aux_u32 = dim as u32;
         c.b[..4].copy_from_slice(&[raw, kernel, history, out]);

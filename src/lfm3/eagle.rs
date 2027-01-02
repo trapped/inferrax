@@ -1,6 +1,6 @@
 //! Optional Temper Eagle head. Shared weights, private last-token taps.
 // The draft consumes the pending token and rolls its own hidden state forward.
-use super::{HEAD, Lfm3, Operator};
+use super::{HEAD, Lfm3, VERIFY_ROWS};
 use crate::{
     Checkpoint,
     ops::{OpsBuf, OpsBuffer, OpsTape},
@@ -17,6 +17,8 @@ struct Spec {
     vocab_size: usize,
     tap_layers: Vec<usize>,
     block_size: usize,
+    #[serde(default)]
+    shared_target: bool,
 }
 
 pub(crate) struct Eagle {
@@ -61,7 +63,16 @@ impl Checkpoint {
                 .checked_mul(s.target_hidden_size)
                 .ok_or("tap width overflow")?,
         )?;
-        matrix("embed_tokens", s.vocab_size, d)?;
+        if s.shared_target {
+            matrix("embed_proj", d, s.target_hidden_size)?;
+            matrix("head_proj", s.target_hidden_size, d)?;
+            let head = self.inspect_matrix(HEAD)?;
+            if (head.rows, head.width) != (s.vocab_size, s.target_hidden_size) {
+                return Err("invalid shared target embedding".into());
+            }
+        } else {
+            matrix("embed_tokens", s.vocab_size, d)?;
+        }
         for i in 0..s.num_hidden_layers {
             let p = format!("layers.{i}.mlp");
             matrix(&format!("{p}.gate_proj"), 2 * d, d)?;
@@ -78,7 +89,13 @@ impl Checkpoint {
 }
 
 impl Eagle {
-    fn propose(&self, features: &[f32], mut token: u32, limit: usize) -> Result<Vec<u32>, String> {
+    fn propose(
+        &self,
+        target: &Checkpoint,
+        features: &[f32],
+        mut token: u32,
+        limit: usize,
+    ) -> Result<Vec<u32>, String> {
         let c = &self.weights;
         let mut taps = features.to_vec();
         for row in taps.chunks_mut(self.spec.target_hidden_size) {
@@ -91,7 +108,11 @@ impl Eagle {
         let scale = (self.spec.hidden_size as f32).sqrt().recip();
         let mut ids = Vec::new();
         for _ in 0..limit {
-            let mut x = c.row("embed_tokens", token as usize)?;
+            let mut x = if self.spec.shared_target {
+                c.linear("embed_proj", &target.row(HEAD, token as usize)?)?
+            } else {
+                c.row("embed_tokens", token as usize)?
+            };
             for (v, f) in x.iter_mut().zip(&prior) {
                 *v += f * scale;
             }
@@ -111,7 +132,12 @@ impl Eagle {
                 }
             }
             prior = norm(c, "norm", &x, 1e-6, 0.)?;
-            token = c.greedy_head("embed_tokens", self.spec.vocab_size, &[&prior])?[0];
+            token = if self.spec.shared_target {
+                let projected = c.linear("head_proj", &prior)?;
+                target.greedy_head(HEAD, self.spec.vocab_size, &[&projected])?[0]
+            } else {
+                c.greedy_head("embed_tokens", self.spec.vocab_size, &[&prior])?[0]
+            };
             ids.push(token);
             if token == super::IM_END {
                 break;
@@ -127,10 +153,15 @@ pub(super) struct Taps {
     dim: usize,
 }
 impl Taps {
-    pub fn capture(&self, tape: &mut OpsTape, visit: usize, src: OpsBuf, n: usize) {
+    pub fn capture(&self, tape: &mut OpsTape, visit: usize, src: OpsBuf, n: usize, verify: bool) {
         if let Ok(i) = self.visits.binary_search(&visit) {
             let bytes = self.dim * 4;
-            tape.copy_buf(src.at((n - 1) * bytes), self.values.at(i * bytes), bytes);
+            // Token-major so the accepted row can be borrowed directly by propose.
+            let rows = if verify { n } else { 1 };
+            for t in 0..rows {
+                let dst = (t * self.visits.len() + i) * bytes;
+                tape.copy_buf(src.at((n - rows + t) * bytes), self.values.at(dst), bytes);
+            }
         }
     }
 }
@@ -148,7 +179,7 @@ impl Lfm3 {
                 }
             }
         }
-        let values = OpsBuffer::new(c.gpu()?, visits.len() * dim * 4, true)?;
+        let values = OpsBuffer::new(c.gpu()?, VERIFY_ROWS * visits.len() * dim * 4, true)?;
         self.taps = Some(Taps {
             visits,
             values,
@@ -165,8 +196,11 @@ impl Lfm3 {
         let (Some(t), Some(e)) = (&self.taps, &c.eagle) else {
             return Ok(vec![]);
         };
+        let width = t.dim * t.visits.len();
+        let end = self.scratch.accepted.max(1) * width;
         e.propose(
-            t.values.as_slice(t.dim * t.visits.len()),
+            c,
+            &t.values.as_slice(end)[end - width..],
             anchor,
             limit.min(15),
         )
@@ -178,47 +212,28 @@ impl Lfm3 {
         tokens: &[u32],
         pos: usize,
     ) -> Result<(Vec<u32>, usize), String> {
-        if tokens.len() > 16 {
-            return Err("LFM3 verification supports at most 15 drafts".into());
+        if tokens.is_empty() || tokens.len() > VERIFY_ROWS {
+            return Err("LFM3 verification requires an anchor and at most 15 drafts".into());
         }
-        // Absolute KV positions hide a rejected suffix. The sliding ring has
-        // CHUNK extra slots, so a trial cannot overwrite any live prefix.
-        // Restore only the convolution histories and replay the accepted inputs.
         let d = self.cfg.hidden_size;
-        let mut save = OpsTape::default();
-        let mut restore = OpsTape::default();
-        let mut buffers = Vec::new();
-        for layer in &self.layers {
-            if let Operator::Conv { history, .. } = &layer.op {
-                let b = OpsBuffer::new(c.gpu()?, 6 * d * 4, false)?;
-                save.copy_buf(history.as_buf(), b.as_buf(), 6 * d * 4);
-                restore.copy_buf(b.as_buf(), history.as_buf(), 6 * d * 4);
-                buffers.push(b);
-            }
-        }
-        if !save.is_empty() {
-            save.execute(c.gpu()?, &[])?;
-        }
+        let vocab = self.cfg.vocab_size;
         let hidden = self.forward(c, tokens, pos, true)?;
-        let mut ids = c.greedy_head(
-            HEAD,
-            self.cfg.vocab_size,
-            &hidden.chunks_exact(d).collect::<Vec<_>>(),
-        )?;
+        let mut rows: [&[f32]; VERIFY_ROWS] = [&[]; VERIFY_ROWS];
+        for (row, x) in rows.iter_mut().zip(hidden.chunks_exact(d)) {
+            *row = x;
+        }
+        let mut ids = c.greedy_head(HEAD, vocab, &rows[..tokens.len()])?;
         let keep = 1 + ids
             .iter()
             .zip(&tokens[1..])
             .take_while(|(a, b)| a == b)
             .count();
-        if keep == tokens.len() {
-            return Ok((ids, 0));
-        }
+        // Absolute KV positions hide the rejected suffix. Every conv visit
+        // saved [old six samples, trial B*x]. One cursor selects the next
+        // six-sample window for all visits and the corresponding Eagle taps.
+        self.scratch.accepted = keep;
         ids.truncate(keep);
-        if !restore.is_empty() {
-            restore.execute(c.gpu()?, &[])?;
-        }
-        self.forward(c, &tokens[..keep], pos, false)?;
-        Ok((ids, keep))
+        Ok((ids, 0))
     }
 }
 
@@ -244,7 +259,7 @@ fn code1_trace() {
     model.forward(&c, &prompt, 0, false).unwrap();
     model.forward(&c, &[360], prompt.len(), false).unwrap();
     let hidden = model.forward(&c, &[374], prompt.len() + 1, false).unwrap();
-    let logits = c.linear(HEAD, &hidden).unwrap();
+    let logits = c.linear(HEAD, hidden).unwrap();
     eprintln!("288={:.10} 1858={:.10}", logits[288], logits[1858]);
     if let Ok(path) = std::env::var("LFM_TRACE") {
         let taps = model.taps.unwrap();

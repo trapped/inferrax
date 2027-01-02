@@ -131,6 +131,8 @@ fn short_conv_isolates_channels_and_sequences() {
             out.as_buf(),
             values.len(),
             2,
+            0,
+            false,
         );
         tape.execute(&g, &[]).unwrap();
         out.as_slice::<f32>(2 * values.len()).to_vec()
@@ -657,28 +659,38 @@ fn sliding_ring_wrap_and_full_kv_growth_survive_chunk_boundaries() {
 
 #[test]
 fn eagle_draft_rolls_back_rejections_and_preserves_greedy_tokens() {
+    check_eagle(false);
+    check_eagle(true);
+}
+
+fn check_eagle(shared: bool) {
     let f = Fixture::new("bf16", true);
     let mut ck = f.open();
     let path = f.root.join("draft.rax");
     let mut writer = crate::rax::RaxWriter::create(&path).unwrap();
     writer.set_config(
         json!({"model_type":"temper_eagle","vocab_size":VOCAB,"hidden_size":D,
-        "target_hidden_size":D,"num_hidden_layers":1,"block_size":1,"tap_layers":[0,1,3]}),
+        "shared_target":shared,"target_hidden_size":D,"num_hidden_layers":1,"block_size":1,"tap_layers":[0,1,3]}),
     );
-    for (name, shape) in [
-        ("embed_tokens", vec![VOCAB, D]),
+    let mut tensors = vec![
         ("fusion", vec![D, 3 * D]),
         ("norm", vec![D]),
         ("layers.0.post_attention_layernorm", vec![D]),
         ("layers.0.mlp.gate_proj", vec![F, D]),
         ("layers.0.mlp.up_proj", vec![F, D]),
         ("layers.0.mlp.down_proj", vec![D, F]),
-    ] {
+    ];
+    if shared {
+        tensors.extend([("embed_proj", vec![D, D]), ("head_proj", vec![D, D])]);
+    } else {
+        tensors.push(("embed_tokens", vec![VOCAB, D]));
+    }
+    for (name, shape) in tensors {
         let data: Vec<_> = (0..shape.iter().product::<usize>())
             .flat_map(|i| {
                 // An identity embedding and a small nonzero projection make the
                 // pending token win every draft step, independently of target IDs.
-                let v = if shape.len() == 1 || name == "embed_tokens" && i / D == i % D {
+                let v = if shape.len() == 1 || matches!(name, "embed_tokens" | "embed_proj" | "head_proj") && i / D == i % D {
                     1f32
                 } else if name == "fusion" {
                     0.0001
@@ -709,7 +721,13 @@ fn eagle_draft_rolls_back_rejections_and_preserves_greedy_tokens() {
     let mut d = ck.decoder().unwrap();
     d.enable_mtp().unwrap();
     assert_eq!(d.greedy(IDS).unwrap(), anchor);
-    assert_eq!(d.propose_mtp(7, 3).unwrap(), vec![7; 3]);
+    let proposed = d.propose_mtp(7, 3).unwrap();
+    if shared {
+        assert_eq!(proposed.len(), 3);
+        assert!(proposed.iter().all(|&id| (id as usize) < VOCAB));
+    } else {
+        assert_eq!(proposed, vec![7; 3]);
+    }
     let wrong = (correction + 1) % VOCAB as u32;
     assert_eq!(
         d.verify_greedy(anchor, &[next, wrong]).unwrap(),
@@ -824,4 +842,33 @@ fn demandkv_loads_and_validates_calibrated_router_before_decode() {
     fs::write(&router, json.to_string()).unwrap();
     c.set_demandkv(Some(config)).unwrap();
     assert!(c.decoder().err().unwrap().contains("router"));
+}
+
+#[test]
+fn verification_cursor_survives_consecutive_partial_and_full_windows() {
+    let fixture = Fixture::new("bf16", true);
+    let ck = fixture.open();
+    let mut plain = Lfm3::new(&ck, None).unwrap();
+    let mut trial = Lfm3::new(&ck, None).unwrap();
+    let mut pos = 0;
+    let mut anchor = IDS[0];
+    for keep in [1, 2, 6, 7, 16, 15, 1, 3] {
+        let mut inputs = vec![anchor];
+        let mut expected = Vec::new();
+        for j in 0..keep {
+            let hidden = plain.forward(&ck, &[inputs[j]], pos + j, false).unwrap();
+            let next = ck.greedy_head(HEAD, VOCAB, &[hidden]).unwrap()[0];
+            expected.push(next);
+            inputs.push(next);
+        }
+        anchor = inputs.pop().unwrap();
+        inputs.resize(VERIFY_ROWS, (anchor + 1) % VOCAB as u32);
+        let (actual, replayed) = trial.verify(&ck, &inputs, pos).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(replayed, 0);
+        pos += keep;
+    }
+    let a = plain.forward(&ck, &[anchor], pos, false).unwrap();
+    let b = trial.forward(&ck, &[anchor], pos, false).unwrap();
+    close(a, b, 0.0001);
 }

@@ -943,7 +943,7 @@ impl Decoder<'_> {
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
         if let State::Lfm3(s) = &mut self.state {
-            let hidden = s.forward(self.checkpoint, tokens, start, false)?;
+            let hidden = s.forward(self.checkpoint, tokens, start, false)?.to_vec();
             return Ok((end, hidden, Vec::new(), None));
         }
         if let State::Mistral5(s) = &mut self.state {
