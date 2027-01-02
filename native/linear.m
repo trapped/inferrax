@@ -69,7 +69,7 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
        DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
-       AffineLanesK8,
+       MlxAffine, AffineLanesK8,
        AffineMultiK8R1,
        AffineByteK8,
        QsaPrepareQk,
@@ -381,7 +381,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
                              @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge",
-                             @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
+                             @"mlx_affine", @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
                              @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"qsa_union_verify_blocks", @"gqa_qsa_sparse_attn", @"gqa_qsa_sparse_kv", @"gqa_qsa_sparse_split", @"gqa_qsa_sparse_split_multi", @"gqa_qsa_sparse_split_sram",
                              @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope",
                              @"delta_conv_tree", @"delta_update_tree", @"delta_all_head_tree",
@@ -829,6 +829,20 @@ static bool ensure_staging(EmlxLinear *linear, char *error, size_t capacity) {
     return false;
 }
 
+// The dedicated g64 BF16 kernels keep their existing dispatch priority.
+// Both the staged vocabulary head and resident tape bind slots 0 through 5.
+static bool encode_mlx_affine(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc,
+                              Layout s, uint32_t count) {
+    if ((s.bits != 4 && s.bits != 8) || (s.format != 1 && s.format != 2) ||
+        (s.group != 32 && s.group != 64 && s.group != 128) ||
+        (s.format == 2 && s.group == 64 && s.cols % 256 == 0)) return false;
+    [enc setComputePipelineState:linear->pipelines[MlxAffine]];
+    [enc setBytes:&count length:sizeof(count) atIndex:6];
+    [enc dispatchThreads:MTLSizeMake((size_t)s.lane_tile * SimdWidth, (count + 7) / 8, 1)
+       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
 static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
                             const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
                             bool fast_reduce, bool x_h_ready) {
@@ -876,6 +890,7 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
     if (s.bits) {
         [encoder setBuffer:weights offset:slice.scales atIndex:4];
         [encoder setBuffer:weights offset:slice.biases atIndex:5];
+        if (encode_mlx_affine(linear, encoder, s, (uint32_t)inputs)) return;
         // A nonuniform final threadgroup still consists of whole SIMD rows.
         // A short tail must not force a separate weight read for *every*
         // input. Dispatch disjoint input/output spans against the same rows.

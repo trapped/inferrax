@@ -1219,6 +1219,7 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
     [enc setBytes:&s length:sizeof(s) atIndex:3];
     [enc setBuffer:wb offset:s_off atIndex:4];
     [enc setBuffer:wb offset:b_off atIndex:5];
+    if (encode_mlx_affine(linear, enc, s, (uint32_t)count)) return true;
     if (!u4_lanes && !u8_lanes && !u3_g64) {
         id<MTLComputePipelineState> pso = linear->pipelines[Affine];
         [enc setComputePipelineState:pso];

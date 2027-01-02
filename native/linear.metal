@@ -3018,6 +3018,65 @@ kernel void expert_grid(device const float *x [[buffer(0)]],
     }
 }
 
+// One SIMD group per output row. Every lane decodes eight contiguous
+// codes and reuses both float4 vectors across a tile of prompt tokens.
+// Keep the original MLX parameter precision, including FP16 subnormals.
+template<uint Bits, uint Tile>
+inline void mlx_tile(device const float4 *x, device const uint *words, device float *y,
+                     constant Layout &s, device const uchar *scales, device const uchar *biases,
+                     uint row, uint first, uint count, uint lane) {
+    float sums[Tile] = {};
+    uint shift = ctz(s.group);
+    uint stride = s.cols >> 2;
+    uint groups = s.cols >> shift;
+    for (uint col = lane * 8; col < s.cols; col += 256) {
+        ulong group = ulong(row) * groups + (col >> shift);
+        float a = read_float(scales, group, s.format);
+        float b = read_float(biases, group, s.format);
+        ulong index = (ulong(row) * s.cols + col) >> 3;
+        float4 lo, hi;
+        if constexpr (Bits == 4) {
+            uint p = words[index];
+            lo = float4((uint4(p) >> uint4(0,4,8,12)) & 15u);
+            hi = float4((uint4(p) >> uint4(16,20,24,28)) & 15u);
+        } else {
+            lo = float4(as_type<uchar4>(words[2 * index]));
+            hi = float4(as_type<uchar4>(words[2 * index + 1]));
+        }
+        lo = fma(lo, a, b);
+        hi = fma(hi, a, b);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < Tile; ++i) {
+            if (first + i >= count) break;
+            ulong j = ulong(first + i) * stride + (col >> 2);
+            sums[i] += dot(lo, x[j]) + dot(hi, x[j + 1]);
+        }
+    }
+    for (uint i = 0; i < Tile && first + i < count; ++i) {
+        float total = simd_sum(sums[i]);
+        if (lane == 0) y[ulong(first + i) * s.lane_tile + row] = finish_row(total, s.silu_scale);
+    }
+}
+
+kernel void mlx_affine(device const float4 *x [[buffer(0)]],
+                       device const uint *w [[buffer(1)]],
+                       device float *y [[buffer(2)]],
+                       constant Layout &s [[buffer(3)]],
+                       device const uchar *a [[buffer(4)]],
+                       device const uchar *b [[buffer(5)]],
+                       constant uint &count [[buffer(6)]],
+                       uint2 gid [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint row = gid.x >> 5, first = gid.y * 8;
+    if (s.bits == 4) {
+        if (count == 1) mlx_tile<4,1>(x,w,y,s,a,b,row,0,1,lane);
+        else mlx_tile<4,8>(x,w,y,s,a,b,row,first,count,lane);
+    } else {
+        if (count == 1) mlx_tile<8,1>(x,w,y,s,a,b,row,0,1,lane);
+        else mlx_tile<8,8>(x,w,y,s,a,b,row,first,count,lane);
+    }
+}
+
 kernel void affine_gemv(device const float *x [[buffer(0)]],
                         device const uchar *weights [[buffer(1)]],
                         device float *y [[buffer(2)]],

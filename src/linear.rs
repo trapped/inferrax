@@ -1144,6 +1144,47 @@ mod tests {
     }
 
     #[test]
+    fn mlx_affine_tiles_match_unpacked_fp64() {
+        let gpu = Linear::new().unwrap();
+        let (rows, width) = (7, 512);
+        let inputs: Vec<Vec<f32>> = (0..8).map(|t| (0..width)
+            .map(|j| ((j + t * 5) as f32 * 0.1).cos()).collect()).collect();
+        let xs: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
+        for bits in [4, 8] {
+            let data: Vec<_> = (0..rows * width * bits / 8).map(|i| (i * 73 + i / 3) as u8).collect();
+            for group in [32, 64, 128] {
+                for dtype in [Dtype::BF16, Dtype::F16] {
+                    let params = |i: usize| {
+                        let x = (i as f32 * 0.43).cos() * 0.013;
+                        if dtype == Dtype::F16 { f16::from_f32(x).to_f32() }
+                        else { bf16::from_f32(x).to_f32() }
+                    };
+                    let values: Vec<_> = (0..rows * width / group).map(params).collect();
+                    let scales = encoded(dtype, &values);
+                    let biases = encoded(dtype, &values.iter().rev().copied().collect::<Vec<_>>());
+                    let affine = Some(Affine { bits, group, dtype, scales: &scales, biases: &biases });
+                    let packed = gpu.pack(width, &data, affine, 65536).unwrap();
+                    for n in [1, 3, 8] {
+                        let ys = gpu.apply_batch(&xs[..n], Some(&packed), rows, Dtype::U32, &data, affine).unwrap();
+                        for (x, y) in xs.iter().zip(ys) {
+                            for (r, got) in y.iter().enumerate() {
+                                let expected: f64 = x.iter().enumerate().map(|(j, &v)| {
+                                    let i = r * width + j;
+                                    let code = (data[i * bits / 8] >> (i * bits % 8)) as usize & ((1 << bits) - 1);
+                                    let g = i / group;
+                                    (code as f64 * values[g] as f64 + values[values.len()-1-g] as f64) * v as f64
+                                }).sum();
+                                assert!((*got as f64 - expected).abs() < 5e-5 * expected.abs().max(1.),
+                                    "{bits}/{group}/{dtype:?} n={n}: {got} vs {expected}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn affine_group64_matches_generic_lane_order_exactly() {
         // Duplicating the BF16 parameters in adjacent groups of 32 represents
         // the same rows while forcing the generic bit unpacker.
