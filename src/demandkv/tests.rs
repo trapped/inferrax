@@ -217,6 +217,12 @@ fn fp64_full_sparse_and_section_4_3_tail_residual() {
         "DemandKV FP64 max abs: dense={dense_err:.9} eq5={eq_err:.9} sparse={before:.9} compensated={after:.9}"
     );
     assert!(eq_err < 0.0001);
+    let gpu = crate::linear::Linear::new().unwrap();
+    l.decode_host(&gpu, &q, &mut out).unwrap();
+    assert!(l.decode.view.is_some());
+    let metal_err = error(&out.map(f64::from), &eq5);
+    eprintln!("DemandKV Metal vs FP64 sparse compensated max abs={metal_err:.9}");
+    assert!(metal_err < 0.0001);
     assert!(after < 0.85 * before);
 }
 
@@ -543,4 +549,39 @@ fn fp64_static_checkpoint_scores_all_projections_and_skips_query_gates() {
     );
     drop(c);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn metal_gather_matches_cpu_for_partial_pages_and_gqa() {
+    let gpu = crate::linear::Linear::new().unwrap();
+    for (d, budget) in [(4, 320), (128, 336), (256, 320), (256, 1024)] {
+        let s = Shape {
+            nq: 6,
+            nk: 2,
+            ..shape(d)
+        };
+        let mut l = layer(s, budget);
+        let seq = |count, phase| {
+            (0..count)
+                .map(|j| ((j * 73 + phase) as f32 * 0.003).sin())
+                .collect::<Vec<_>>()
+        };
+        let q = seq(s.nq * d, 0usize);
+        let width = s.nk * d;
+        l.append(0, &seq(width * 511, 1), &seq(width * 511, 7))
+            .unwrap();
+        for n in 511..515 {
+            if n > 511 {
+                l.append(n - 1, &seq(width, n), &seq(width, n + 1)).unwrap();
+            }
+            let mut cpu = vec![0.; q.len()];
+            let mut metal = vec![0.; q.len()];
+            l.attend(&q, &mut cpu).unwrap();
+            l.decode_host(&gpu, &q, &mut metal).unwrap();
+            assert!(l.decode.view.is_some());
+            for (a, b) in cpu.iter().zip(&metal) {
+                assert!((a - b).abs() < 1e-5, "d={d} n={n}: {a} vs {b}");
+            }
+        }
+    }
 }

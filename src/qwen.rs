@@ -717,7 +717,7 @@ fn full_attention(
         let mut queries = prepare_query(&mut qg, config, &qw, offset, pos);
         temperature.scale(pos, &mut queries);
         let mut out = vec![0.; nq * d];
-        paged.attend(&queries, &mut out)?;
+        paged.decode_host(c.gpu()?, &queries, &mut out)?;
         for (head, packed) in out.chunks_exact_mut(d).zip(qg.chunks_exact(stride)) {
             for (val, g) in head.iter_mut().zip(&packed[d..]) { *val *= sigmoid(*g); }
         }

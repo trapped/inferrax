@@ -3461,6 +3461,127 @@ kernel void ops_lfm3_conv(device const float *raw [[buffer(0)]],
     }
 }
 
+// The default router scores two independently scaled INT8 groups. One
+// thread owns a token and preserves the channel order in each dot product.
+// Store log probabilities for both GQA page ranking and the tail correction.
+struct DemandIndex {
+    char code[64];
+    half scales[2];
+};
+
+kernel void ops_demand_scores(device const DemandIndex *index [[buffer(0)]],
+                              device const float *sketch [[buffer(1)]],
+                              device float *scores [[buffer(2)]],
+                              constant uint4 &shape [[buffer(3)]],
+                              uint g [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint n = shape.w, nk = shape.y, h = g / (shape.x / nk);
+    threadgroup float partial[8];
+    float peak = -INFINITY;
+    scores += ulong(g) * n;
+    sketch += g * 64;
+    for (uint t = tid; t < n; t += 256) {
+        device const DemandIndex &key = index[ulong(t) * nk + h];
+        float score = 0;
+        for (uint i = 0; i < 2; ++i) {
+            float dot = 0;
+            for (uint j = i * 32; j < (i + 1) * 32; ++j)
+                dot += float(key.code[j]) * sketch[j];
+            score += float(key.scales[i]) * dot;
+        }
+        score /= sqrt(float(shape.z));
+        scores[t] = score;
+        peak = max(peak, score);
+    }
+    peak = simd_max(peak);
+    if (!lane) partial[sg] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = simd_max(lane < 8 ? partial[lane] : -INFINITY);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0;
+    for (uint t = tid; t < n; t += 256) sum += exp(scores[t] - peak);
+    sum = simd_sum(sum);
+    if (!lane) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z = peak + log(simd_sum(lane < 8 ? partial[lane] : 0.f));
+    for (uint t = tid; t < n; t += 256) scores[t] -= z;
+}
+
+// Ranking by the sum of normalized probabilities is equivalent to ranking
+// by their log-sum-exp. Keep log space for small probabilities.
+kernel void ops_demand_pool(device const float *scores [[buffer(0)]],
+                            device float *pooled [[buffer(1)]],
+                            constant uint4 &shape [[buffer(2)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    uint groups = shape.x / shape.y;
+    ulong base = ulong(gid.y * groups) * shape.w + gid.x;
+    float p = scores[base];
+    for (uint i = 1; i < groups; ++i) {
+        float a = scores[base + ulong(i) * shape.w];
+        p = max(p, a) + log(1.f + exp(-abs(a - p)));
+    }
+    pooled[ulong(gid.y) * shape.w + gid.x] = p;
+}
+
+// One threadgroup per query head. Read the selected positions directly from
+// the interleaved FP16 master, with no dense gather buffer or KV conversion.
+kernel void ops_demand_attention(device const float4 *query [[buffer(0)]],
+                                 device const half4 *kv [[buffer(1)]],
+                                 device const uint *positions [[buffer(2)]],
+                                 device const float *blend [[buffer(3)]],
+                                 device const float4 *sum [[buffer(4)]],
+                                 device float4 *out [[buffer(5)]],
+                                 constant uint4 &shape [[buffer(6)]],
+                                 uint g [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint nk = shape.y, h = g / (shape.x / nk), width = shape.z / 4;
+    uint begin = positions[h], end = positions[h + 1];
+    float scale = rsqrt(float(shape.z));
+    float4 q0 = lane < width ? query[g * width + lane] * scale : float4(0);
+    float4 q1 = lane + 32 < width ? query[g * width + lane + 32] * scale : float4(0);
+    float4 a0 = 0, a1 = 0;
+    float peak = -INFINITY, z = 0;
+    for (uint i = begin + sg; i < end; i += 8) {
+        uint t = positions[nk + 1 + i];
+        ulong j = (ulong(t) * nk + h) * 2 * width + lane;
+        float score = lane < width ? dot(q0, float4(kv[j])) : 0;
+        if (lane + 32 < width) score += dot(q1, float4(kv[j + 32]));
+        score = simd_sum(score);
+        float next = max(peak, score);
+        float old = exp(peak - next), p = exp(score - next);
+        z = z * old + p;
+        peak = next;
+        if (lane < width) a0 = a0 * old + p * float4(kv[j + width]);
+        if (lane + 32 < width) a1 = a1 * old + p * float4(kv[j + width + 32]);
+    }
+    threadgroup float2 stats[8];
+    threadgroup float4 partial[8 * 64];
+    if (!lane) stats[sg] = float2(peak, z);
+    partial[sg * 64 + lane] = a0;
+    partial[sg * 64 + lane + 32] = a1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float maximum = simd_max(lane < 8 ? stats[lane].x : -INFINITY);
+    float denom = 0;
+    a0 = 0;
+    a1 = 0;
+    for (uint i = 0; i < 8; ++i) {
+        float w = exp(stats[i].x - maximum);
+        denom += stats[i].y * w;
+        a0 += w * partial[i * 64 + lane];
+        a1 += w * partial[i * 64 + lane + 32];
+    }
+    float alpha = (1.f - blend[g]) / denom;
+    float beta = blend[g] / float(shape.w);
+    if (lane < width)
+        out[g * width + lane] = alpha * a0 + beta * sum[h * width + lane];
+    if (lane + 32 < width)
+        out[g * width + lane + 32] = alpha * a1 + beta * sum[h * width + lane + 32];
+}
+
 // Broadcast each gate over a group of contiguous channels.
 kernel void ops_sigmoid_gate_mul(device float *x [[buffer(0)]],
                                  device const float *gate [[buffer(1)]],

@@ -264,6 +264,8 @@ enum {
     OpsOpLfm3Conv                 = 50,
     OpsOpLoopRead                 = 51,
     OpsOpQueryGain                = 52,
+    OpsOpDemandAttention          = 53,
+    OpsOpDemandScores             = 54,
 };
 
 typedef struct {
@@ -474,6 +476,9 @@ typedef struct {
     id<MTLComputePipelineState> msg_gate_proj_apply_batch_f16;
     id<MTLComputePipelineState> loop_read;
     id<MTLComputePipelineState> lfm3_conv;
+    id<MTLComputePipelineState> demand_attention;
+    id<MTLComputePipelineState> demand_scores;
+    id<MTLComputePipelineState> demand_pool;
     id<MTLComputePipelineState> query_gain, sigmoid_gate_mul;
     id<MTLComputePipelineState> kv_write;
     id<MTLComputePipelineState> kv_conv_write;
@@ -663,7 +668,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_attn_residual", @"ops_attn_residual_reg", @"ops_attn_residual_fast",
         @"ops_message_pair_norm", @"ops_message_gate_apply", @"ops_message_gate_proj_apply",
         @"ops_msg_ctrl_down_batch", @"ops_msg_ctrl_down_batch_f16", @"ops_msg_gate_proj_apply_batch", @"ops_msg_gate_proj_apply_batch_f16",
-        @"ops_loop_read", @"ops_lfm3_conv", @"ops_query_gain", @"ops_sigmoid_gate_mul", @"ops_kv_write", @"ops_kv_conv_write", @"ops_kv_conv_write_par", @"ops_attn_flash", @"ops_attn_flash_1pass", @"ops_attn_flash_tiled",
+        @"ops_loop_read", @"ops_lfm3_conv", @"ops_demand_attention", @"ops_demand_scores", @"ops_demand_pool", @"ops_query_gain", @"ops_sigmoid_gate_mul", @"ops_kv_write", @"ops_kv_conv_write", @"ops_kv_conv_write_par", @"ops_attn_flash", @"ops_attn_flash_1pass", @"ops_attn_flash_tiled",
         @"ops_attn_split_decode", @"ops_attn_split_batch", @"ops_attn_split_batch_q2", @"ops_attn_split_batch_q3", @"ops_attn_split_reduce", @"ops_tree_accept_kv",
         @"ops_moe_route", @"ops_moe_route_128", @"ops_moe_route_128_buckets", @"ops_moe_gate_up_act", @"ops_moe_down_combine", @"ops_moe_down_combine_par",
         @"ops_moe_build_buckets", @"ops_moe_prep_x_half", @"ops_moe_grouped_gate_up", @"ops_moe_grouped_down",
@@ -707,7 +712,7 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->attn_residual, &st->attn_residual_reg, &st->attn_residual_fast,
         &st->msg_pair_norm, &st->msg_gate_apply, &st->msg_gate_proj_apply,
         &st->msg_ctrl_down_batch, &st->msg_ctrl_down_batch_f16, &st->msg_gate_proj_apply_batch, &st->msg_gate_proj_apply_batch_f16,
-        &st->loop_read, &st->lfm3_conv, &st->query_gain, &st->sigmoid_gate_mul, &st->kv_write, &st->kv_conv_write, &st->kv_conv_write_par, &st->attn_flash, &st->attn_flash_1pass, &st->attn_flash_tiled,
+        &st->loop_read, &st->lfm3_conv, &st->demand_attention, &st->demand_scores, &st->demand_pool, &st->query_gain, &st->sigmoid_gate_mul, &st->kv_write, &st->kv_conv_write, &st->kv_conv_write_par, &st->attn_flash, &st->attn_flash_1pass, &st->attn_flash_tiled,
         &st->attn_split_decode, &st->attn_split_batch, &st->attn_split_batch_q2, &st->attn_split_batch_q3, &st->attn_split_reduce, &st->tree_accept_kv,
         &st->moe_route, &st->moe_route_128, &st->moe_route_128_buckets, &st->moe_gate_up_act, &st->moe_down_combine, &st->moe_down_combine_par,
         &st->moe_build_buckets, &st->moe_prep_x_half, &st->moe_grouped_gate_up, &st->moe_grouped_down,
@@ -1548,6 +1553,12 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
         }
         case OpsOpLoopRead:
             HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_IN(5); HZ_OUT(6);
+            break;
+        case OpsOpDemandScores:
+            HZ_IN(0); HZ_IN(1); HZ_OUT(2); HZ_OUT(3);
+            break;
+        case OpsOpDemandAttention:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_OUT(5);
             break;
         case OpsOpLfm3Conv:
             HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_OUT(2); HZ_OUT(3);
@@ -2834,6 +2845,33 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     [enc setBytes:&c->aux_u32 length:sizeof(c->aux_u32) atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(c->count, 1, 1)
                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case OpsOpDemandScores: {
+                    uint32_t shape[4] = {c->count, c->aux_u32, c->flags, (uint32_t)c->bytes};
+                    [enc setComputePipelineState:st->demand_scores];
+                    for (uint32_t i = 0; i < 3; ++i)
+                        [enc setBuffer:ops_buf(c->b[i]) offset:c->b[i].off atIndex:i];
+                    [enc setBytes:shape length:sizeof(shape) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->count, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:st->demand_pool];
+                    [enc setBuffer:ops_buf(c->b[2]) offset:c->b[2].off atIndex:0];
+                    [enc setBuffer:ops_buf(c->b[3]) offset:c->b[3].off atIndex:1];
+                    [enc setBytes:shape length:sizeof(shape) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(shape[3], shape[1], 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    break;
+                }
+                case OpsOpDemandAttention: {
+                    uint32_t shape[4] = {c->count, c->aux_u32, c->flags, (uint32_t)c->bytes};
+                    [enc setComputePipelineState:st->demand_attention];
+                    for (uint32_t i = 0; i < 6; ++i)
+                        [enc setBuffer:ops_buf(c->b[i]) offset:c->b[i].off atIndex:i];
+                    [enc setBytes:shape length:sizeof(shape) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->count, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     break;
                 }
                 case OpsOpLfm3Conv: {

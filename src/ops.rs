@@ -499,6 +499,8 @@ const OP_BATCH_ATTN_STAGE: u32 = 49;
 const OP_LFM3_CONV: u32 = 50;
 const OP_LOOP_READ: u32 = 51;
 const OP_QUERY_GAIN: u32 = 52;
+const OP_DEMAND_ATTENTION: u32 = 53;
+const OP_DEMAND_SCORES: u32 = 54;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1568,6 +1570,26 @@ impl OpsTape {
         c.count = count as u32;
         c.aux_u32 = dim as u32;
         c.b[..4].copy_from_slice(&[raw, kernel, history, out]);
+        self.cmds.push(c);
+    }
+
+    pub fn demand_scores(&mut self, buffers: [OpsBuf; 4], shape: crate::demandkv::Shape, len: usize) {
+        let mut c = Self::blank(OP_DEMAND_SCORES);
+        c.count = shape.nq as u32;
+        c.aux_u32 = shape.nk as u32;
+        c.flags = shape.d as u32;
+        c.bytes = len as u64;
+        c.b[..4].copy_from_slice(&buffers);
+        self.cmds.push(c);
+    }
+
+    pub fn demand_attention(&mut self, buffers: [OpsBuf; 6], shape: crate::demandkv::Shape, len: usize) {
+        let mut c = Self::blank(OP_DEMAND_ATTENTION);
+        c.count = shape.nq as u32;
+        c.aux_u32 = shape.nk as u32;
+        c.flags = shape.d as u32;
+        c.bytes = len as u64;
+        c.b[..6].copy_from_slice(&buffers);
         self.cmds.push(c);
     }
 

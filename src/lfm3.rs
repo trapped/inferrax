@@ -615,7 +615,10 @@ impl Layer {
                             Some((stage.k.as_buf(), stage.v.as_buf(), None, None))
                         } else {
                             tape.temperature.scale(pos, s.q_or_conv.as_mut_slice(d));
-                            paged.attend(s.q_or_conv.as_slice(d), s.mixed.as_mut_slice(d))?;
+                            let query = s.q_or_conv.as_slice(d);
+                            if !paged.record_decode(gpu, tape, query, qbuf, mixed)? {
+                                paged.attend(query, s.mixed.as_mut_slice(d))?;
+                            }
                             None
                         }
                     }

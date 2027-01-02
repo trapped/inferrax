@@ -48,6 +48,7 @@ impl Weights {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct Index {
     data: [i8; 64],
     scale: [f16; 2],

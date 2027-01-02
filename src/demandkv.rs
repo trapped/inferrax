@@ -1,6 +1,7 @@
 //! DemandKV (arXiv:2612.35756), single-device Apple Silicon runtime.
 //! All mutable state belongs to one decoder. Only calibration is shared.
 mod budget;
+mod decode;
 mod router;
 mod stage;
 mod store;
@@ -203,6 +204,7 @@ impl Plan {
                     number: i,
                     quotas: quotas.clone(),
                     prefill: prefill.clone(),
+                    decode: Default::default(),
                     cold: Cold::new(self.config.cold_dir.as_deref())?,
                     hot: (0..s.nk).map(|_| Clock::new(3 * base[i] / PAGE)).collect(),
                     index: (0..s.nk).map(|_| Vec::new()).collect(),
@@ -239,6 +241,8 @@ pub(crate) struct Layer {
     quotas: Rc<RefCell<Quotas>>,
     // End of the current multi-token prefill, or zero during decode.
     prefill: Rc<Cell<usize>>,
+    // Drop the zero-copy Metal view before the backing store.
+    decode: decode::Decode,
     cold: Cold,
     hot: Vec<Clock>,
     index: Vec<Vec<Index>>,
@@ -297,6 +301,7 @@ impl Layer {
         if rows.iter().any(|x| !x.is_finite()) {
             return Err("DemandKV FP16 KV overflow".into());
         }
+        self.decode.view = None;
         self.cold
             .append(&rows)
             .map_err(|e| format!("DemandKV cold write: {e}"))
@@ -445,21 +450,27 @@ impl Layer {
     }
 
     fn select(&self, query: &[f32], quota: usize) -> Result<Selection, String> {
+        let angles = self.shape.angles(self.len - 1);
+        let mut result = Selection::default();
+        let mut pooled = Vec::with_capacity(self.len * self.shape.nk);
+        for h in 0..self.shape.nk {
+            pooled.extend(self.score_head(query, h, &angles, &mut result)?);
+        }
+        result.pages = self.select_pages(quota, &pooled);
+        Ok(result)
+    }
+
+    fn select_pages(&self, quota: usize, pooled: &[f32]) -> Vec<Vec<usize>> {
         let s = self.shape;
         let n = self.len;
         let pages = n.div_ceil(PAGE);
         let recent = n.saturating_sub(RECENT) / PAGE;
         let pinned = SINK / PAGE + pages - recent;
-        let mut result = Selection {
-            pages: vec![Vec::new(); s.nk],
-            ..Default::default()
-        };
+        let mut result = vec![Vec::new(); s.nk];
         let mut pool = Vec::new();
-        let angles = s.angles(n - 1);
         let far = quota.saturating_sub(pinned);
-        for h in 0..s.nk {
-            let probabilities = self.score_head(query, h, &angles, &mut result)?;
-            let active = &mut result.pages[h];
+        for (h, active) in result.iter_mut().enumerate() {
+            let probabilities = &pooled[h * n..][..n];
             active.extend(0..SINK / PAGE);
             active.extend(recent..pages);
             let mut candidates: Vec<_> = (SINK / PAGE..recent)
@@ -485,12 +496,12 @@ impl Layer {
             pool.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0));
         }
         for &(_, h, p) in &pool[..take] {
-            result.pages[h].push(p);
+            result[h].push(p);
         }
-        for active in &mut result.pages {
+        for active in &mut result {
             active.sort_unstable();
         }
-        Ok(result)
+        result
     }
 
     pub fn attend(&mut self, q: &[f32], out: &mut [f32]) -> Result<(), String> {

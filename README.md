@@ -81,7 +81,7 @@ Generation, chat and serving accept both flags independently of DemandKV. Neithe
 
 The optional JSON contains a `layers` array in global layer execution order. Each entry has flat row-major `q` [query heads, M, D] and `kv` [KV heads, M, 2D] arrays, 16 `planes` pairs [a,b] per query head, one positive `gamma` per query head and one four-element `decay` array per query head. D is head width and M is 32 (64 with empty `planes` for NoPE). Optional top-level `distortion` holds one L1 error curve per layer sampled at 320, 336, 352, … tokens.
 
-Routing, paging and sparse attention run in Rust on the CPU. Metal prefill stages one global layer’s KV at a time. Qwen4 keeps its layer-major fast path on supported hardware and uses dense attention in place of QSA during prefill. Expect synchronization overhead and possible changes to generated tokens. Automatic drafting is disabled. Explicit drafts, positive lookahead, quantized KV, vision and ReFrame are incompatible.
+For decode, Metal scores the default router and reads selected FP16 rows directly from the mapped history. The CPU builds query sketches, allocates pages and computes the tail weight. Calibrated routing uses CPU scores. Unsupported head widths and histories Metal cannot map fall back to CPU attention. Metal prefill stages one global layer’s KV at a time. Qwen4 keeps its layer-major fast path on supported hardware and uses dense attention in place of QSA during prefill. Expect synchronization overhead and possible changes to generated tokens. Automatic drafting is disabled. Explicit drafts, positive lookahead, quantized KV, vision and ReFrame are incompatible.
 
 ### Elastic expert and KV memory
 

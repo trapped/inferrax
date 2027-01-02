@@ -13,14 +13,16 @@ use std::{
 };
 
 pub(super) enum Cold {
-    Host(Vec<f16>),
+    Host { map: memmap2::MmapMut, used: usize },
     Disk { file: File, map: Mmap, used: usize },
 }
 
 impl Cold {
     pub fn new(dir: Option<&Path>) -> Result<Self, String> {
         let Some(dir) = dir else {
-            return Ok(Self::Host(Vec::new()));
+            // Dedicated page-aligned storage for Metal bytesNoCopy views.
+            let map = memmap2::MmapMut::map_anon(65536).map_err(|e| e.to_string())?;
+            return Ok(Self::Host { map, used: 0 });
         };
         static ID: AtomicU64 = AtomicU64::new(0);
         let path = dir.join(format!(
@@ -47,7 +49,17 @@ impl Cold {
     }
     pub fn append(&mut self, data: &[f16]) -> std::io::Result<()> {
         match self {
-            Self::Host(v) => v.extend_from_slice(data),
+            Self::Host { map, used } => {
+                let end = *used + size_of_val(data);
+                if end > map.len() {
+                    let mut next = memmap2::MmapMut::map_anon(end.next_power_of_two())?;
+                    next[..*used].copy_from_slice(&map[..*used]);
+                    *map = next;
+                }
+                // SAFETY: f16 has no padding and the length is in bytes.
+                map[*used..end].copy_from_slice(unsafe { data.align_to::<u8>() }.1);
+                *used = end;
+            }
             Self::Disk { file, map, used } => {
                 let end = *used + size_of_val(data);
                 if end > map.len() {
@@ -64,7 +76,8 @@ impl Cold {
     }
     pub fn rows(&self) -> &[f16] {
         match self {
-            Self::Host(v) => v,
+            // SAFETY: anonymous mappings are aligned, and append writes whole f16 values.
+            Self::Host { map, used } => unsafe { map[..*used].align_to::<f16>() }.1,
             // SAFETY: page-aligned mapping, whole f16 elements written by
             // append. All bit patterns are valid, no writers while borrowed.
             Self::Disk { map, used, .. } => unsafe { map[..*used].align_to::<f16>() }.1,
