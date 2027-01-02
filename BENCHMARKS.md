@@ -4,7 +4,7 @@ All numbers below were measured on Apple Silicon hardware using release builds, 
 
 ## Test Hardware & Software
 
-For M4 Max results, see [LFM3 and DemandKV](#lfm3-and-demandkv-on-m4-max) and the [ReFrame pressure trace](#reframe-on-m4-max). The primary comparison uses the setup below.
+For M4 Max results, see [Wave 3 and Metal sparse decode](#wave-3-lfm3-and-metal-demandkv-on-m4-max), [earlier LFM3 and DemandKV](#lfm3-and-demandkv-on-m4-max) and the [ReFrame pressure trace](#reframe-on-m4-max). The primary comparison uses the setup below.
 
 - **Machine**: Apple M5 Max (40-core GPU, 18-core CPU, 64 GiB unified memory)
 - **OS / GPU**: macOS 27.3, Metal 4.1 (NAX `tensor_ops::matmul2d` enabled)
@@ -60,6 +60,131 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 
 ---
 
+## Wave 3 LFM3 and Metal DemandKV on M4 Max
+
+Apple M4 Max, 14 CPU cores, 32 GPU cores, 36 GiB unified memory, macOS 27.2.1 (26B131), Rust 1.100.1, release builds. The measurements below use the Metal changes through `20c19b4`. The two additional short Q8 sweeps used the final release build after Clippy and test changes. Numbers in this section use process peak RSS and Metal allocations. These overlap and should not be added.
+
+### LFM3 greedy generation
+
+We ran `inferrax bench-decode MODEL PROMPT 64 --offline --no-draft` once for each of the [six raw Wave 3 prompts](benchmarks/lfm3_wave3.json), in separate processes with default KV settings. Inputs were 19, 20, 27, 29, 31 and 33 tokens. Each timing column gives the median of six measurements. Setup is excluded. Prefill counts input tokens and decode counts intervals after the first token. The left side of each arrow comes from the saved Wave 3 trials (`live` for quantized models and `ir.Eagle.0.plain` for BF16). This historical comparison includes run-to-run variation.
+
+| LFM3-1.7B checkpoint | Prefill tok/s | Decode tok/s | TTFT ms | Metal GiB | Peak RSS GiB | Matching prompts | Output IDs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4-Plain | 41.8 → 500.6 | 35.9 → 144.8 | 668.1 → 57.6 | 1.484 → 1.484 | 2.940 → 2.463 | 6/6 | 384 |
+| Q4-Spectral | 42.1 → 403.8 | 35.9 → 143.0 | 656.6 → 71.0 | 1.494 → 1.494 | 2.961 → 2.484 | 6/6 | 376 |
+| Q8 | 41.4 → 332.0 | 35.2 → 122.3 | 675.1 → 81.2 | 2.167 → 2.167 | 3.967 → 3.648 | 6/6 | 332 |
+| Wave2-Best BF16 | 481.2 → 600.3 | 87.4 → 88.3 | 62.4 → 45.5 | 3.361 → 3.361 | 3.535 → 3.358 | 6/6 | 332 |
+| Wave2-Best + Draft-Eagle | 513.6 | 73.5 | 50.2 | 3.449 | 3.511 | 6/6 | 332 |
+
+Memory comes from one separate `bench-batch MODEL 64 1 512 GENERAL0 --offline --no-draft` per model. The two Eagle probes replaced `--no-draft` with `--draft DRAFT --lookahead 2` using `LFM3-1.7B-Draft-Eagle`. The old build could not load this shared-head checkpoint.
+
+All **1,424** plain output IDs matched the independent [NumPy FP64 reference](benchmarks/lfm3_reference.py) using the respective weights. We also matched the saved Temper Metal runs (`infer MODEL --token-ids IDS --max-tokens 64 --device metal --temperature 0 --json`). We appended 124900 to the Temper ID array only when it reported a stop. The FP64 check evaluates every prediction with a causal mask, including that stop. Before the fix, Wave2-Best matched 5/6 prompts.
+
+The three affine checkpoints use group size 32 with FP16 scales and biases. Spectral has Q8 exceptions among Q4 matrices. The old vector dispatch required BF16 group-64 parameters, leaving these matrices on a generic path that unpacked codes individually. The SIMD kernel now unpacks eight codes per lane. A 32 × 32 tiled matrix kernel reuses weights across prompt rows with FP32 accumulation. The synthetic `mlx_affine_tiles_match_unpacked_fp64` test covers both bit widths, groups 32/64/128, FP16/BF16 parameters and partial tiles. Only group-32 FP16 was timed here.
+
+Short Q8 prefill fell below 400 tok/s. Two additional sweeps gave 411.8 and 400.0 tok/s with identical IDs. Across all 18 Q8 runs the medians were 367.4 tok/s prefill, 124.1 tok/s decode and 70.8 ms TTFT.
+
+For a longer prefill we repeated `general0` with a trailing space 27 times (514 tokens), using the same single-request flags and 64 output IDs. These are medians of three runs per model. The range includes the first process in each series.
+
+| Checkpoint | Prefill tok/s | Prefill range | TTFT ms | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Q4-Plain | 1,835.5 | 1,777–1,844 | 280.0 | 142.2 |
+| Q4-Spectral | 1,804.2 | 1,730–1,865 | 284.9 | 141.9 |
+| Q8 | 1,736.2 | 1,658–1,792 | 296.1 | 121.5 |
+| Wave2-Best | 1,932.8 | 809–2,024 | 266.0 | 87.5 |
+
+**Eagle** matched plain generation on all 332 IDs. It accepted 73 of 500 verified proposals (14.6%). Across 326 decode intervals, plain took 3,727.9 ms (11.44 ms/interval) and Eagle took 4,377.2 ms (13.43 ms/interval), giving **0.85×** throughput. Enabling the shared-head draft added 0.088 GiB of live Metal allocations in the memory probe. That probe reported 20 accepted, 68 verified and zero replayed. Verification retains the six preceding convolution samples plus the trial values and taps in reusable storage. One cursor picks the accepted state across all layers. Proposal and verification costs still outweighed the saved steps.
+
+### Wave2-Best code1, third output ID
+
+After the 29-token prompt and outputs 360 and 374, the FP64 margin was **+0.01223968**, above the 0.001 near-tie threshold. Two precision issues affected this path. LFM3 used FP16 storage when FP32 KV was requested. The packed BF16 projection path also rounded intermediate activations. Keeping the BF16 weights and using FP32 activations, accumulation and requested KV storage restored the decision. Convolution and rotary formulas did not need changes.
+
+| Run | Logit 288 | Logit 1858 | 288 minus 1858 |
+| --- | ---: | ---: | ---: |
+| Original | 22.8360710144 | 22.8453941345 | −0.00932312 |
+| FP32 KV alone | 22.8209495544 | 22.8354072571 | −0.01445770 |
+| Fixed | 22.8259162903 | 22.8136730194 | +0.01224327 |
+| Temper | 22.8259353638 | 22.8136882782 | +0.01224709 |
+| FP64 | 22.8259122777 | 22.8136725943 | +0.01223968 |
+
+<details>
+<summary>Maximum absolute activation error against FP64 by layer</summary>
+
+We compared the 2,048 residual channels after each layer at the last input position. Temper supplied top-16 logits and taps from eight three-layer draft cache exports for the same prefix. The discrepancy was already visible at layer 0.
+
+| Layer | Original | Fixed | Temper |
+| ---: | ---: | ---: | ---: |
+| 0 | 1.937e-05 | 3.779e-08 | 1.835e-07 |
+| 1 | 2.417e-05 | 4.139e-08 | 1.181e-06 |
+| 2 | 3.350e-04 | 6.737e-08 | 2.195e-07 |
+| 3 | 2.811e-04 | 1.654e-07 | 2.186e-07 |
+| 4 | 7.881e-04 | 2.855e-07 | 2.814e-07 |
+| 5 | 3.160e-03 | 2.529e-07 | 6.133e-07 |
+| 6 | 9.877e-04 | 2.489e-07 | 6.328e-07 |
+| 7 | 9.076e-04 | 1.380e-06 | 1.797e-06 |
+| 8 | 1.051e-03 | 5.018e-07 | 5.763e-07 |
+| 9 | 3.219e-03 | 6.097e-07 | 2.219e-06 |
+| 10 | 2.138e-03 | 5.717e-07 | 1.700e-06 |
+| 11 | 1.623e-03 | 4.482e-07 | 3.394e-06 |
+| 12 | 2.131e-03 | 1.356e-06 | 8.738e-07 |
+| 13 | 4.044e-03 | 5.708e-07 | 1.193e-06 |
+| 14 | 2.715e-03 | 2.413e-06 | 2.128e-06 |
+| 15 | 2.748e-03 | 2.120e-06 | 1.918e-06 |
+| 16 | 4.257e-03 | 3.414e-06 | 3.116e-06 |
+| 17 | 4.752e-03 | 2.987e-06 | 2.012e-06 |
+| 18 | 7.852e-03 | 1.495e-06 | 1.943e-06 |
+| 19 | 1.288e-02 | 2.753e-06 | 2.730e-06 |
+| 20 | 1.443e-02 | 3.348e-06 | 2.833e-06 |
+| 21 | 1.565e-02 | 2.298e-06 | 3.265e-06 |
+| 22 | 2.377e-02 | 3.332e-06 | 4.252e-06 |
+| 23 | 7.035e-02 | 3.906e-06 | 7.593e-06 |
+
+</details>
+
+To rerun the six comparisons, set `LFM_MODEL` to one of the local single-file safetensors checkpoints and install NumPy. The script keeps prompt whitespace intact. The optional ignored regression below it requires Wave2-Best. Set `LFM_TRACE` to a writable file to save the 24 post-layer rows for `--trace` with the code1 prompt IDs followed by 360,374.
+
+```bash
+cargo build --release
+python3 - <<'PY'
+import json, os, subprocess, sys
+model = os.environ["LFM_MODEL"]
+def csv(ids):
+    return ",".join(map(str, ids))
+with open("benchmarks/lfm3_wave3.json") as f:
+    prompts = json.load(f)
+for name, text in prompts.items():
+    r = json.loads(subprocess.check_output([
+        "target/release/inferrax", "bench-decode", model, text, "64", "--offline", "--no-draft"
+    ]))
+    print(name, r["prefill_tok_s"], r["decode_tok_s"], r["ttft_ms"], flush=True)
+    subprocess.run([sys.executable, "benchmarks/lfm3_reference.py", model,
+                    csv(r["prompt_ids"]), "--continuation", csv(r["output_ids"])], check=True)
+PY
+# With LFM_MODEL set to Wave2-Best
+cargo test --release --lib code1_trace -- --ignored --nocapture
+```
+
+### 4K DemandKV sparse decode
+
+We ran [the trace](examples/demandkv_trace.rs) once per configuration at `4452871` and again with the Metal kernels. Each process warmed up with 512 tokens and up to four outputs, then ran short prompts and one 4,096-token needle in fresh decoders. Use `--model MODEL --kv-cache fp16 --shared-cache-mib 4096 --expert-cache-mib 0` for Wave2-Best, or 2048 and 4096 MiB respectively for Qwen4-35B-A3B-MLX-4bit. Sparse rows add `--demandkv --demandkv-budget 1024` with the default router and RAM backing. TTFT includes first selection and excludes setup. Metal is the largest live allocation sampled during that request. RSS is the process peak through that request.
+
+| Model | Build | Budget | TTFT ms | Prefill tok/s | Decode tok/s | Metal GiB | RSS GiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wave2-Best | Before | Off | 1,613 | 2,539 | 66.52 | 3.492 | 2.969 |
+| Wave2-Best | Before | 1,024 | 1,541 | 2,657 | 30.62 | 3.425 | 2.876 |
+| Wave2-Best | After | Off | 1,682 | 2,436 | 73.72 | 3.494 | 3.358 |
+| Wave2-Best | After | 1,024 | 1,842 | 2,224 | 55.37 | 3.485 | 3.633 |
+| Qwen4 | Before | Off | 6,589 | 622 | 11.41 | 6.609 | 5.035 |
+| Qwen4 | Before | 1,024 | 8,114 | 505 | 7.44 | 6.408 | 5.620 |
+| Qwen4 | After | Off | 5,276 | 776 | 9.34 | 6.609 | 5.002 |
+| Qwen4 | After | 1,024 | 6,233 | 657 | 8.19 | 6.503 | 5.674 |
+
+All eight runs returned **73918426** and the stop ID. LFM3 emitted `[26432,4286,1616,124900]`, Qwen4 emitted `[22,18,24,16,23,19,17,21,248046]`. Sparse and off also matched every output ID on the short cases (LFM3 code, math, chat and Qwen4 math). The needle has only three and eight timed decode intervals respectively. The dense controls varied between builds. Treat the observed sparse improvements (1.81× and 1.10×) as single observations. On the new build sparse decode still lagged off by 25% and 12%, respectively, and used more RSS.
+
+Metal scores and pools default router sketches, gathers selected rows directly from mapped FP16 KV and computes attention with tail compensation. CPU page selection and synchronization remain. Calibrated routing uses CPU scores. Unsupported shapes or mappings retain a CPU fallback. On the synthetic 512-token residual test, the Metal output differed from FP64 **compensated sparse** attention by at most 7.06 × 10⁻⁷. Page selection is approximate. Equal greedy IDs on these traces do not imply dense logit equality.
+
+---
+
 ## LFM3 and DemandKV on M4 Max
 
 We ran the [single-sequence trace](examples/demandkv_trace.rs) on an Apple M4 Max (14 CPU cores, 32 GPU cores, 36 GiB unified memory), macOS 27.2.1, Rust 1.100.1, release mode. The controls were `d181f09` for LFM3 and `d606eae` for Qwen4. The DemandKV build was `db94d32`. All timed runs used FP16 KV, greedy decoding, no drafts, no prefix reuse and a 4,128-token context limit. DemandKV used RAM for cold storage and the default router.
@@ -102,7 +227,7 @@ Each row is a single measurement. The short case is the 19-token reasoning promp
 | Track1 | 4096 | 8192 | 2701.03 | 20.63 | 1516.46 | 3.585 | 3.425 | 3.799 |
 | Track1 | 4096 | 1024 | 2572.74 | 32.59 | 1592.08 | 3.297 | 3.425 | 3.746 |
 
-DemandKV reduced sampled Metal allocations in the long case but slowed decode. It keeps the full history in RAM here. The larger budget still runs attention on the CPU during decode. One retrieval probe per checkpoint cannot establish general recall.
+DemandKV reduced sampled Metal allocations in the long case but slowed decode. It keeps the full history in RAM here. On that build, the larger budget still ran attention on the CPU during decode. One retrieval probe per checkpoint cannot establish general recall.
 
 ### Qwen4-35B-A3B-MLX-4bit
 
