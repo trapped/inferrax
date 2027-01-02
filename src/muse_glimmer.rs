@@ -7,6 +7,10 @@
 //! all 6 KV cache formats (`fp16 | int8 | int4 | turbo3 | polar3 | qjl2`), linear & tree speculative
 //! verification with DFlash2 hidden-state capture, and prefix-cache snapshots / live cloning.
 
+type DraftVerification = (Vec<u32>, usize, Vec<Vec<f32>>);
+type CapturedTokens = (Vec<f32>, Option<u32>, Vec<Vec<f32>>);
+type CapturedChunk = (Vec<f32>, Vec<u32>, Vec<Vec<f32>>);
+
 use crate::checkpoint::Checkpoint;
 use crate::linear::{Linear, NativeProjection};
 use crate::ops::kv::{LayerCache, kv_mode_id};
@@ -93,12 +97,11 @@ impl MuseGlimmerConfig {
 
         let mut rope_theta = Vec::with_capacity(num_layers);
         if let Some(arr) = t.get("layer_rope_theta").and_then(Value::as_array) {
-            #[expect(clippy::needless_range_loop)]
-            for i in 0..num_layers {
+            for (i, &sliding) in is_sliding.iter().enumerate() {
                 let th = arr
                     .get(i)
                     .and_then(Value::as_f64)
-                    .map_or(if is_sliding[i] { default_theta } else { 0.0 }, |v| v as f32);
+                    .map_or(if sliding { default_theta } else { 0.0 }, |v| v as f32);
                 rope_theta.push(th);
             }
         } else {
@@ -555,7 +558,6 @@ impl MuseGlimmer {
         Ok((logits, tok.unwrap_or(0)))
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn forward_tokens_capturing(
         &mut self,
         c: &Checkpoint,
@@ -564,7 +566,7 @@ impl MuseGlimmer {
         need_logits: bool,
         emit: bool,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<f32>, Option<u32>, Vec<Vec<f32>>), String> {
+    ) -> Result<CapturedTokens, String> {
         if tokens.is_empty() {
             return Err("muse_glimmer: empty token slice".into());
         }
@@ -610,14 +612,13 @@ impl MuseGlimmer {
         Ok((last_logits, last_tok, captured_all))
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_greedy_capturing(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start: usize,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+    ) -> Result<DraftVerification, String> {
         if tokens.is_empty() || tokens.len() > 16 {
             return Err(format!("muse_glimmer verify window {} out of 1..=16", tokens.len()));
         }
@@ -648,7 +649,6 @@ impl MuseGlimmer {
         Ok((target_ids[..keep].to_vec(), 0, captured))
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_tree_capturing(
         &mut self,
         c: &Checkpoint,
@@ -656,7 +656,7 @@ impl MuseGlimmer {
         parents: &[i8],
         start: usize,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+    ) -> Result<DraftVerification, String> {
         let n = tokens.len();
         if n != parents.len() || !(2..=16).contains(&n) || parents[0] != -1 {
             return Err(format!("muse_glimmer invalid tree verify window len={n}"));
@@ -722,7 +722,6 @@ impl MuseGlimmer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     fn forward_chunk(
         &mut self,
         c: &Checkpoint,
@@ -732,7 +731,7 @@ impl MuseGlimmer {
         external_taps: Option<&[usize]>,
         tree_meta: Option<OpsBuf>,
         capture_skip: usize,
-    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
+    ) -> Result<CapturedChunk, String> {
         let gpu = c.gpu()?;
         let count = tokens.len();
         let h = self.cfg.hidden;

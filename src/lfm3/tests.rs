@@ -546,9 +546,8 @@ impl Fixture {
                         .collect();
                     softmax(&mut scores);
                     for (&i, p) in ids.iter().zip(scores) {
-                        #[expect(clippy::needless_range_loop)]
-                        for k in 0..D {
-                            y[k] += node(i)[k] * p;
+                        for (dst, x) in y.iter_mut().zip(node(i)) {
+                            *dst += x * p;
                         }
                     }
                 }

@@ -1121,8 +1121,7 @@ impl QuantMatrix {
                     }
                 } else {
                     let mask = (1u16 << q.bits) - 1;
-                    #[expect(clippy::needless_range_loop)]
-                    for i in 0..cols {
+                    for (i, value) in dst[..cols].iter_mut().enumerate() {
                         let bit = i * q.bits;
                         let pos = bit / 8;
                         let pair = u16::from_le_bytes([
@@ -1131,7 +1130,7 @@ impl QuantMatrix {
                         ]);
                         let code = (pair >> (bit % 8)) & mask;
                         let g = i / q.group;
-                        dst[i] = (code as f32) * load_param(s_bytes, g) + load_param(b_bytes, g);
+                        *value = (code as f32) * load_param(s_bytes, g) + load_param(b_bytes, g);
                     }
                 }
             } else {

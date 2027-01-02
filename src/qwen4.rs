@@ -1,6 +1,11 @@
 //! Text-only Qwen4-MoE, targeting the MLX-VLM `language_model` checkpoint layout.
 //! QSA reduces to causal attention while every visible token fits in the budget.
 
+type FinalCache = std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>;
+type AdvancedInput = (usize, RoutedInput, Vec<(usize, Vec<f32>)>);
+type StreamOutput = (Vec<f32>, Option<Vec<f32>>);
+type RoutedSpan = (usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>);
+
 mod math;
 mod mtp;
 mod prefill;
@@ -311,8 +316,7 @@ pub(crate) struct Qwen4Template {
     embed_id: Option<usize>,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
-    #[expect(clippy::type_complexity)]
-    cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
+    cached_final: Rc<FinalCache>,
     width: usize,
     eps: f32,
     limit: usize,
@@ -327,8 +331,7 @@ pub(crate) struct Qwen4 {
     embed_id: Option<usize>,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
-    #[expect(clippy::type_complexity)]
-    cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
+    cached_final: Rc<FinalCache>,
     log_pool: LogPool,
     embed_buf: Vec<f32>,
     width: usize,
@@ -1153,8 +1156,7 @@ impl Qwen4 {
         // Zero-alloc single-token warm fast path: avoids 32 KiB large-allocator
         // churn and per-token Vec scaffolding when all layers + fused final tail
         // complete in one GPU submission; preserves exact cold-miss fallback.
-        #[expect(clippy::type_complexity)]
-        let mut pre_advanced: Option<(usize, RoutedInput, Vec<(usize, Vec<f32>)>)> = None;
+        let mut pre_advanced: Option<AdvancedInput> = None;
         if rows.len() == 1 && rows[0].1.len() == 1 && count <= State::MAX_DEPTH
             && !rows[0].0.has_custom_hooks()
             && c.supports_resident_projections() && rows[0].0.layers[0].block.mlp.is_routed()
@@ -1783,10 +1785,10 @@ impl Qwen4 {
     }
 }
 
-#[expect(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(clippy::too_many_arguments)]
 fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         lm_head_id: Option<usize>,
-                        cache_slot: Option<&std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
+                        cache_slot: Option<&FinalCache>,
                         greedy_head: Option<(&str, bool)>,
                         need_hidden: bool,
                         need_pre_mixer: bool)
@@ -1863,14 +1865,13 @@ fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
 }
 
 fn mixer(c: &Checkpoint, base: &str, streams: &[f32], eps: f32, inject: bool)
-    -> Result<(Vec<f32>, Option<Vec<f32>>), String>
+    -> Result<StreamOutput, String>
 {
     mixers(c, base, &[streams], eps, inject)?.pop().ok_or("missing hyperconnection output".into())
 }
 
-#[expect(clippy::type_complexity)]
 fn mixers(c: &Checkpoint, base: &str, streams: &[&[f32]], eps: f32, inject: bool)
-    -> Result<Vec<(Vec<f32>, Option<Vec<f32>>)>, String>
+    -> Result<Vec<StreamOutput>, String>
 {
     if !inject && c.supports_resident_projections() {
         if let Ok(Some(spec)) = build_final_spec(c, base, [None; 3], None, None, None, true, false) {
@@ -1932,11 +1933,11 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
     active
 }
 
-#[expect(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(clippy::too_many_arguments)]
 fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], positions: &[usize], eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
                mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
-    -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
+    -> Result<RoutedSpan, String>
 {
     let batch_size = sequences.len();
     let span = streams.len() / batch_size;

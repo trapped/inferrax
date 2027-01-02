@@ -1,5 +1,7 @@
 //! Fixed projection → attention → projection submission. Matrix storage stays
 //! borrowed from the checkpoint. Only this sequence owns the private Metal state.
+type SlotMap = (u64, [u64; 3], Rc<[[u32; 3]; 256]>);
+
 use super::{Linear, NativeProjection, all_finite, c_char, c_void, metal_error, ptr};
 use crate::checkpoint::{Checkpoint, Matrix};
 mod prefix;
@@ -174,8 +176,7 @@ pub(crate) struct RoutedInput {
 pub(crate) struct ResidentExperts<'a> {
     pub addrs: Cow<'a, [[u64; 3]]>, // gate/up/down GPU addresses; shared expert last
     pub table_buf: Option<Rc<super::Packed>>,
-    #[expect(clippy::type_complexity)]
-    pub slot_map: Option<(u64, [u64; 3], Rc<[[u32; 3]; 256]>)>,
+    pub slot_map: Option<SlotMap>,
     pub resources: Cow<'a, [*mut c_void]>,
     pub hidden: usize,
     pub k: usize,
@@ -1881,10 +1882,9 @@ mod tests {
         // Maintain CPU KV cache to verify the post-2048 gqa_flash outputs against exact math.
         let mut cpu_k: Vec<Vec<f32>> = Vec::with_capacity(total);
         let mut cpu_v: Vec<Vec<f32>> = Vec::with_capacity(total);
-        #[expect(clippy::needless_range_loop)]
-        for t in 0..total {
-            cpu_k.push(rms_rope(&matvec(&k_w, 4, 4, &xs[t]), t));
-            cpu_v.push(matvec(&v_w, 4, 4, &xs[t]));
+        for (t, x) in xs[..total].iter().enumerate() {
+            cpu_k.push(rms_rope(&matvec(&k_w, 4, 4, x), t));
+            cpu_v.push(matvec(&v_w, 4, 4, x));
         }
 
         let mut pos = 0;
@@ -1905,9 +1905,8 @@ mod tests {
                         let gate = &qg[(2 * h + 1) * dk..(2 * h + 2) * dk];
                         let mut scores = Vec::with_capacity(t + 1);
                         let mut max_s = f32::NEG_INFINITY;
-                        #[expect(clippy::needless_range_loop)]
-                        for s_idx in 0..=t {
-                            let dot: f32 = (0..dk).map(|d| qh[d] * cpu_k[s_idx][d]).sum();
+                        for key in &cpu_k[..=t] {
+                            let dot: f32 = (0..dk).map(|d| qh[d] * key[d]).sum();
                             let sc = dot * inv_sqrt_dk;
                             max_s = max_s.max(sc);
                             scores.push(sc);
@@ -1957,9 +1956,8 @@ mod tests {
                         let gate = &qg[(2 * h + 1) * dk..(2 * h + 2) * dk];
                         let mut scores = Vec::with_capacity(t + 1);
                         let mut max_s = f32::NEG_INFINITY;
-                        #[expect(clippy::needless_range_loop)]
-                        for s_idx in 0..=t {
-                            let dot: f32 = (0..dk).map(|d| qh[d] * cpu_k[s_idx][d]).sum();
+                        for key in &cpu_k[..=t] {
+                            let dot: f32 = (0..dk).map(|d| qh[d] * key[d]).sum();
                             let sc = dot * inv_sqrt_dk;
                             max_s = max_s.max(sc);
                             scores.push(sc);

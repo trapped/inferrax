@@ -1,6 +1,8 @@
 //! CLI text/token conversion, interactive chat, serving dashboard, and measurement.
 //! Model execution stays in the library.
 
+type ChatSession = (Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>);
+
 use inferrax::{
     ActQuantMode, Checkpoint, DFlash2, KvCacheMode, LoopConfig, LoopMode, QuantFormat, Server,
     greedy_token, wsp::WspAdapter,
@@ -1265,8 +1267,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     };
     let spinner = ui::Spinner::start(spin_label);
 
-    #[expect(clippy::type_complexity)]
-    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>), String> = (|| {
+    let init_res: Result<ChatSession, String> = (|| {
         // SAFETY: local immutable checkpoint directories.
         let mut model = unsafe { Checkpoint::open(dir) }?;
         model.set_target_quant(target_quant);

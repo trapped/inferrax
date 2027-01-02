@@ -1,5 +1,7 @@
 //! Hybrid attention and feed-forward layers shared by Qwen3.5, Next and Qwen4.
 //! Each model owns its residual stream and composes these layers separately.
+type BoundRoute<'a> = (crate::linear::attention::Route<'a>, Option<std::rc::Rc<crate::linear::attention::CachedRouteBindings>>);
+
 mod mlp;
 mod resident;
 mod paged;
@@ -245,11 +247,10 @@ impl Layer {
         }))
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn route<'a>(&'a mut self, c: &'a Checkpoint, mixers: [crate::checkpoint::Matrix<'a>; 8],
         norms: [std::borrow::Cow<'a, [f32]>; 2], norm_bufs: [Option<&'a crate::linear::Packed>; 2],
         cache: Option<&crate::experts::ExpertCache>)
-        -> Result<Option<(crate::linear::attention::Route<'a>, Option<std::rc::Rc<crate::linear::attention::CachedRouteBindings>>)>, String>
+        -> Result<Option<BoundRoute<'a>>, String>
     {
         if self.paged.is_some() { return Ok(None); }
         let Attention::Resident(block) = &mut self.attention else { return Ok(None) };

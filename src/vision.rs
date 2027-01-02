@@ -879,9 +879,8 @@ impl VisionEncoder {
         let half_d = self.cfg.head_dim / 2;
         let qtr_d = half_d / 2;
         let mut inv_freq = vec![0.0f32; qtr_d];
-        #[expect(clippy::needless_range_loop)]
-        for k in 0..qtr_d {
-            inv_freq[k] = 1.0 / 10000.0_f32.powf((2 * k) as f32 / half_d as f32);
+        for (k, freq) in inv_freq.iter_mut().enumerate() {
+            *freq = 1.0 / 10000.0_f32.powf((2 * k) as f32 / half_d as f32);
         }
         let mut freqs = vec![0.0f32; seq_len * half_d];
         let mut tok_idx = 0usize;

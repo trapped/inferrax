@@ -3,6 +3,8 @@
 //! Recurrence and routing: https://github.com/huggingface/transformers/pull/52217
 //! Only the causal text trunk is evaluated, not the MTP draft or vision heads.
 
+type PrefillOutput = (Vec<f32>, Option<u32>);
+
 use crate::checkpoint::Checkpoint;
 use crate::experts::MAX_RESIDENT_EXPERTS;
 use crate::linear::{NativeProjection, Packed, prefill::PrefillMoeTile};
@@ -336,7 +338,7 @@ impl Mistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>), String> {
+    ) -> Result<PrefillOutput, String> {
         if tokens.is_empty() {
             return Err("empty Mistral5 chunk".into());
         }
@@ -1220,7 +1222,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>), String> {
+    ) -> Result<PrefillOutput, String> {
         if self.pending_gdp_restore.is_some()
             && m5_prefill_min_tokens() > 0
             && tokens.len() > m5_prefill_min_tokens()
@@ -1246,7 +1248,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>), String> {
+    ) -> Result<PrefillOutput, String> {
         let mut last_hidden = Vec::new();
         let mut last_greedy = None;
         let mut pos = start_pos;
@@ -1471,7 +1473,6 @@ impl GpuMistral5 {
     /// Processes prompts in outer slabs of up to 2,048 tokens across all layers so
     /// shared Q8/BF16 weights and 3-bit MoE experts execute on NAX tensor cores with
     /// cache-bounded wave residency (cutting 2K+ TTFT by 6-10x).
-    #[expect(clippy::type_complexity)]
     fn try_prefill(
         &mut self,
         c: &Checkpoint,
@@ -1479,7 +1480,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
-    ) -> Result<Option<(Vec<f32>, Option<u32>)>, String> {
+    ) -> Result<Option<PrefillOutput>, String> {
         let min_tok = m5_prefill_min_tokens();
         if min_tok == 0
             || tokens.len() < min_tok
@@ -1950,7 +1951,7 @@ impl GpuMistral5 {
         base_pos: usize,
         do_readout: bool,
         do_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>), String> {
+    ) -> Result<PrefillOutput, String> {
         let mtp_active = self.mtp.as_ref().is_some_and(|m| m.active);
         let need_readout = do_readout || mtp_active;
         let (greedy_ids, greedy_ok) = self.forward_tile_ext(
@@ -2038,9 +2039,7 @@ impl GpuMistral5 {
         while start_layer < n_layers {
             let slabs = self.sync_expert_tables(c, start_layer)?;
             let mut descs = Vec::with_capacity(n_layers);
-            #[expect(clippy::needless_range_loop)]
-            for l in 0..n_layers {
-                let layer = &mut self.layers[l];
+            for layer in &mut self.layers {
                 let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
                 let attn_beta = match &layer.attn_beta_id {
                     Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,

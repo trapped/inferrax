@@ -8,6 +8,8 @@
 //! share layer projections; emitting rows also share vocabulary dispatches.
 //! New requests can enter between any two ticks.
 
+type CapturedOutput = (Vec<u32>, Vec<Vec<f32>>);
+
 mod lookahead;
 
 use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
@@ -992,9 +994,8 @@ impl<'a> Scheduler<'a> {
                 let tree_opt = if active.len() == 1 && last - first == 1 {
                     self.sequences.get_mut(&plan.handles[first]).and_then(|s| s.pending_tree.take())
                 } else {
-                    #[expect(clippy::needless_range_loop)]
-                    for idx in first..last {
-                        if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
+                    for handle in &plan.handles[first..last] {
+                        if let Some(s) = self.sequences.get_mut(handle) {
                             s.pending_tree = None;
                         }
                     }
@@ -1013,9 +1014,8 @@ impl<'a> Scheduler<'a> {
                     Decoder::verify_chunks_capturing(&mut active, capture_layers)
                 }
             } else {
-                #[expect(clippy::needless_range_loop)]
-                for idx in first..last {
-                    if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
+                for handle in &plan.handles[first..last] {
+                    if let Some(s) = self.sequences.get_mut(handle) {
                         s.pending_tree = None;
                     }
                 }
@@ -1402,10 +1402,9 @@ impl<'a> Scheduler<'a> {
         Ok(events)
     }
 
-    #[expect(clippy::type_complexity)]
     fn ordinary(&self, active: &mut [(&mut Decoder<'a>, &[u32])], emits: Vec<bool>,
                 capture_layers: Option<&[usize]>)
-        -> Vec<Result<(Vec<u32>, Vec<Vec<f32>>), String>>
+        -> Vec<Result<CapturedOutput, String>>
     {
         let prepared = Decoder::forward_chunks_capturing(active, capture_layers, &emits);
         let inputs: Vec<_> = prepared.iter().zip(&emits).filter_map(|(row, &emit)| {
@@ -1451,7 +1450,7 @@ impl<'a> Scheduler<'a> {
         clone_at: &[usize],
         snaps_out: &mut Vec<crate::decoder::PromptSnapshot>,
         clones_out: &mut Vec<(usize, Decoder<'a>)>,
-    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+    ) -> Result<CapturedOutput, String> {
         let mut captured_all = Vec::new();
         let mut rel = 0usize;
         for &cp in checkpoints {

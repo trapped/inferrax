@@ -27,6 +27,8 @@
 //! `config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`, and
 //! `chat_template` directly inside the file for completely self-contained distribution.
 
+pub type ProgressCallback<'a> = dyn FnMut(usize, usize, &str) + 'a;
+
 use crate::Checkpoint;
 use crate::quant::{QuantFormat, QuantMatrix};
 use memmap2::{Mmap, MmapOptions};
@@ -1633,12 +1635,11 @@ pub struct PackReport {
 /// `generation_config.json`, and `chat_template` embedded. Otherwise, a sharded `.rax` directory
 /// containing `manifest.rax.json`, `model-00001-of-0000N.rax` shards, and companion metadata files
 /// is written.
-#[expect(clippy::type_complexity)]
 pub fn pack_checkpoint(
     src: &Path,
     dst: &Path,
     opts: &PackOptions,
-    mut on_progress: Option<&mut dyn FnMut(usize, usize, &str)>,
+    mut on_progress: Option<&mut ProgressCallback<'_>>,
 ) -> Result<PackReport, String> {
     // SAFETY: caller provides a completed, immutable source checkpoint.
     let ckpt = unsafe { Checkpoint::open(src) }?;

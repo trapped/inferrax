@@ -131,8 +131,7 @@ impl TensorBuilder {
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups);
         let mut s2_raw = Vec::with_capacity(n_exp * 4);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
-        #[expect(clippy::needless_range_loop)]
-        for e in 0..n_exp {
+        for (e, expert) in exact.iter_mut().enumerate() {
             let s2 = scale * (0.6 + 0.15 * (e as f32));
             s2_raw.extend_from_slice(&s2.to_le_bytes());
             for r in 0..rows {
@@ -146,7 +145,7 @@ impl TensorBuilder {
                         for k in 0..8 {
                             let nib = (rng.next_u32() & 0xf) as u8;
                             packed |= u32::from(nib) << (k * 4);
-                            exact[e][r * cols + g * 16 + w * 8 + k] = fp4_e2m1_to_f32(nib) * sf * s2;
+                            expert[r * cols + g * 16 + w * 8 + k] = fp4_e2m1_to_f32(nib) * sf * s2;
                         }
                         w_raw.extend_from_slice(&packed.to_le_bytes());
                     }
@@ -172,8 +171,7 @@ impl TensorBuilder {
         let mut w_raw = Vec::with_capacity(n_exp * rows * words_per_row * 4);
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
-        #[expect(clippy::needless_range_loop)]
-        for e in 0..n_exp {
+        for expert in &mut exact {
             for r in 0..rows {
                 for g in 0..groups {
                     // UE8M0 scale byte around 2^-5 .. 2^-2 (exp = 122..125)
@@ -187,7 +185,7 @@ impl TensorBuilder {
                             let mag = 0x18u8 + ((rng.next_u32() % 32) as u8); // normal FP8 E4M3
                             let b = sign | mag;
                             bytes[k] = b;
-                            exact[e][r * cols + g * 32 + w * 4 + k] = fp8_e4m3_to_f32(b) * sf;
+                            expert[r * cols + g * 32 + w * 4 + k] = fp8_e4m3_to_f32(b) * sf;
                         }
                         w_raw.extend_from_slice(&bytes);
                     }
@@ -214,8 +212,7 @@ impl TensorBuilder {
         let mut s_raw = Vec::with_capacity(n_exp * rows * groups * 2);
         let mut b_raw = Vec::with_capacity(n_exp * rows * groups * 2);
         let mut exact = vec![vec![0.0f32; rows * cols]; n_exp];
-        #[expect(clippy::needless_range_loop)]
-        for e in 0..n_exp {
+        for expert in &mut exact {
             for r in 0..rows {
                 for g in 0..groups {
                     let sc_b = f32_to_bf16((rng.next_u32() % 5 + 1) as f32 * scale * 0.06);
@@ -229,7 +226,7 @@ impl TensorBuilder {
                         for k in 0..8 {
                             let nib = (rng.next_u32() & 0xf) as u8;
                             packed |= u32::from(nib) << (k * 4);
-                            exact[e][r * cols + g * 64 + w * 8 + k] = (nib as f32) * sc + bi;
+                            expert[r * cols + g * 64 + w * 8 + k] = (nib as f32) * sc + bi;
                         }
                         w_raw.extend_from_slice(&packed.to_le_bytes());
                     }
@@ -576,9 +573,8 @@ impl OracleModel {
                         prelude_blocks = blocks.len();
                     } else {
                         bank.clear();
-                        #[expect(clippy::needless_range_loop)]
-                        for sb in (prelude_blocks + 1)..blocks.len() {
-                            bank.push(rms_norm(&blocks[sb], None, self.eps));
+                        for block in blocks.iter().skip(prelude_blocks + 1) {
+                            bank.push(rms_norm(block, None, self.eps));
                         }
                         bank.push(rms_norm(&x_cur, None, self.eps));
                         x_cur = prelude_x.clone();
@@ -691,9 +687,8 @@ impl OracleModel {
                 let qh = &q[head * self.hd..(head + 1) * self.hd];
                 let rh = &r[head * self.d_rel..(head + 1) * self.d_rel];
                 let mut scores = Vec::with_capacity(pos + 1 - k_start + 1);
-                #[expect(clippy::needless_range_loop)]
-                for kp in k_start..=pos {
-                    let kk = &vc.k_cache[kp][kh * self.hd..(kh + 1) * self.hd];
+                for (kp, key) in vc.k_cache[..=pos].iter().enumerate().skip(k_start) {
+                    let kk = &key[kh * self.hd..(kh + 1) * self.hd];
                     let mut sc = qh
                         .iter()
                         .zip(kk)

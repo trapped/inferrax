@@ -9,6 +9,10 @@
 
 pub(crate) mod kv;
 
+type FusedProjection = (NativeProjection, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, OpsBuf);
+type MessageGate = (OpsBuf, OpsBuf, OpsBuf, NativeProjection, NativeProjection, OpsBuf, Option<OpsBuf>);
+type ConvBuffers = (OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32);
+
 use crate::linear::{Linear, NativeProjection, Packed};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -753,15 +757,14 @@ impl OpsTape {
     /// `(proj, x, optional gamma, optional norm_sq, y)`, pre-normed `(x_h, x_sum)` scratch for
     /// small-batch reuse (`count = 2..=8`), and optional fused `short_conv` + `resid` + `copy` epilogue on proj 0!
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     pub fn project_multi_fused(
         &mut self,
-        items: &[(NativeProjection, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, OpsBuf)],
+        items: &[FusedProjection],
         x_h: OpsBuf,
         x_sum: OpsBuf,
         count: usize,
         norm_eps: f32,
-        conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32)>,
+        conv: Option<ConvBuffers>,
     ) {
         if items.is_empty() {
             return;
@@ -1066,10 +1069,9 @@ impl OpsTape {
     }
 
     /// Batched MessageController forget+gain BF16 proj + gate apply + atomic norm_sq for 1..=3 controllers (count = 1..=8).
-    #[expect(clippy::type_complexity)]
     pub fn msg_gate_batch(
         &mut self,
-        items: &[(OpsBuf, OpsBuf, OpsBuf, NativeProjection, NativeProjection, OpsBuf, Option<OpsBuf>)],
+        items: &[MessageGate],
         count: usize,
         hidden: usize,
         rank: usize,
@@ -1788,14 +1790,13 @@ impl OpsTape {
     /// `router_bias`, `route_scale`), FP32 `slot_out` butterfly combine, and optional fused
     /// static k=4 `short_conv` + `resid` + `conv_hist` save + optional speculative `tree_meta`.
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     pub fn moe_run_grouped_small(
         &mut self,
         x: OpsBuf,
         x_h: OpsBuf,
         norm: Option<(OpsBuf, f32)>,
         route: Option<(OpsBuf, Option<OpsBuf>, f32)>,
-        conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32)>,
+        conv: Option<ConvBuffers>,
         tree_meta: Option<OpsBuf>,
         top_ids: OpsBuf,
         top_wts: OpsBuf,
@@ -4446,9 +4447,8 @@ mod tests {
             let wv = wvals.as_slice::<f32>(count * n_tiles);
             for tok in 0..count {
                 let mut best_v = f32::NEG_INFINITY; let mut best_i = 0u32;
-                #[expect(clippy::needless_range_loop)]
-                for idx in 0..vocab {
-                    let sr = inv_perm[idx] as usize;
+                for (idx, &entry) in inv_perm[..vocab].iter().enumerate() {
+                    let sr = entry as usize;
                     let raw = if sr < n4 { t1[tok * n4 + sr] }
                         else if sr < n4 + n3 { t2[tok * n3 + (sr - n4)] }
                         else if sr < n4 + n3 + nt { t3[tok * nt + (sr - n4 - n3)] }
@@ -4829,9 +4829,8 @@ mod tests {
         tape.execute(&gpu, &[]).unwrap();
         let got_rope = b_rope.as_slice::<f32>(total);
         let half = hd / 2;
-        #[expect(clippy::needless_range_loop)]
-        for t in 0..count {
-            let pos = (base_pos + meta.depths[t] as usize) as f64;
+        for (t, &depth) in meta.depths[..count].iter().enumerate() {
+            let pos = (base_pos + depth as usize) as f64;
             for h in 0..n_heads {
                 let off = (t * n_heads + h) * hd;
                 let sq: f64 = x[off..off + hd].iter().map(|&v| (v as f64) * (v as f64)).sum();

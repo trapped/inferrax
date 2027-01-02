@@ -5,6 +5,8 @@
 //! NF4/NF5 rotated attention with rank-32 EoRA on L06..L17, 4-tier hybrid LM head) directly
 //! from mmap'd `neutrino-2-mac.weights` with zero-copy Metal buffers.
 
+type ChunkOutput = (Vec<f32>, Option<u32>, Vec<u32>);
+
 use crate::checkpoint::{Checkpoint, KvCacheMode, LoopConfig as InferLoopConfig, LoopMode};
 use crate::linear::{Linear, Packed};
 use crate::ops::{OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsRouteParams, OpsTape};
@@ -381,13 +383,10 @@ impl Neutrino2Draft {
         let fuse = file.read_f32_vec("fuse_ch_weight")?;
         let mut mix = vec![0.0f32; 16 * hidden];
         for m in 0..4 {
-            #[expect(clippy::needless_range_loop)]
-            for i in 0..4 {
-                let tn = &tap_norms[i];
-                #[expect(clippy::needless_range_loop)]
-                for c in 0..hidden {
+            for (i, tn) in tap_norms.iter().enumerate() {
+                for (c, &norm) in tn[..hidden].iter().enumerate() {
                     let idx = (m * 4 + i) * hidden + c;
-                    mix[idx] = fuse[idx] * tn[c];
+                    mix[idx] = fuse[idx] * norm;
                 }
             }
         }
@@ -1131,15 +1130,14 @@ impl EmbedTable {
                 let rb = &pay[row * row_b..(row + 1) * row_b];
                 let mut tmp = vec![0.0f32; self.hidden];
                 let mut bit_pos = 0usize;
-                #[expect(clippy::needless_range_loop)]
-                for k in 0..self.hidden {
+                for (k, dst) in tmp.iter_mut().enumerate() {
                     let byte_i = bit_pos >> 3;
                     let sh = bit_pos & 7;
                     let w = (rb[byte_i] as u32) | (rb.get(byte_i + 1).copied().unwrap_or(0) as u32) << 8;
                     let code = ((w >> sh) & 7) as usize;
                     let g = k / 128;
                     let s = f16::from_le_bytes([sc[(row * ng + g) * 2], sc[(row * ng + g) * 2 + 1]]).to_f32();
-                    tmp[k] = NF3[code] * s;
+                    *dst = NF3[code] * s;
                     bit_pos += 3;
                 }
                 self.unrot(&tmp)
@@ -1803,7 +1801,6 @@ impl Neutrino2 {
         Ok((lg, tok))
     }
 
-    #[expect(clippy::type_complexity)]
     fn forward_chunk_impl(
         &mut self,
         gpu: &Linear,
@@ -1812,7 +1809,7 @@ impl Neutrino2 {
         emit: bool,
         need_logits: bool,
         emit_all_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>, Vec<u32>), String> {
+    ) -> Result<ChunkOutput, String> {
         let count = tokens.len();
         self.flush_pending_post(gpu)?;
         let h = self.cfg.hidden;

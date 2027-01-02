@@ -7,6 +7,10 @@
 //! query-dependent sinks, static/dynamic k=4 short convolutions, Block AttentionResidual,
 //! loop message controllers, and prefix-cache snapshots / live cloning.
 
+type DraftVerification = (Vec<u32>, usize, Vec<Vec<f32>>);
+type CapturedTokens = (Vec<f32>, Option<u32>, Vec<Vec<f32>>);
+type CapturedChunk = (Vec<f32>, Vec<u32>, Vec<Vec<f32>>);
+
 use crate::checkpoint::{Checkpoint, KvCacheMode, LoopConfig as InferLoopConfig, LoopMode};
 use crate::dspark::DsparkSession;
 use crate::linear::{Linear, NativeProjection};
@@ -1397,14 +1401,13 @@ impl Inkling2 {
         Ok(drafts)
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_greedy_capturing(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start: usize,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+    ) -> Result<DraftVerification, String> {
         if tokens.is_empty() || tokens.len() > 16 {
             return Err(format!("inkling2 verify window {} out of 1..=16", tokens.len()));
         }
@@ -1456,7 +1459,6 @@ impl Inkling2 {
 
     /// Speculative tree verification (`tokens.len() <= 16`, `parents[0] = -1`, `0 <= parents[i] < i`),
     /// returning `(accepted_plus_bonus_ids, 0, path_captured)` with deferred GPU conv+KV commit.
-    #[expect(clippy::type_complexity)]
     pub(crate) fn verify_tree_capturing(
         &mut self,
         c: &Checkpoint,
@@ -1464,7 +1466,7 @@ impl Inkling2 {
         parents: &[i8],
         start: usize,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+    ) -> Result<DraftVerification, String> {
         let n = tokens.len();
         if n != parents.len() || !(2..=16).contains(&n) || parents[0] != -1 {
             return Err(format!("inkling2 invalid tree verify window len={n}"));
@@ -1669,7 +1671,6 @@ impl Inkling2 {
         Ok((logits, tok.unwrap_or(0)))
     }
 
-    #[expect(clippy::type_complexity)]
     pub(crate) fn forward_tokens_capturing(
         &mut self,
         c: &Checkpoint,
@@ -1678,7 +1679,7 @@ impl Inkling2 {
         need_logits: bool,
         emit: bool,
         capture_layers: Option<&[usize]>,
-    ) -> Result<(Vec<f32>, Option<u32>, Vec<Vec<f32>>), String> {
+    ) -> Result<CapturedTokens, String> {
         if tokens.is_empty() {
             return Err("inkling2: empty token slice".into());
         }
@@ -1729,7 +1730,7 @@ impl Inkling2 {
         Ok((last_logits, last_tok, captured_all))
     }
 
-    #[expect(clippy::too_many_arguments, clippy::type_complexity)]
+    #[expect(clippy::too_many_arguments)]
     fn forward_chunk(
         &mut self,
         c: &Checkpoint,
@@ -1739,7 +1740,7 @@ impl Inkling2 {
         external_taps: Option<&[usize]>,
         tree_meta: Option<OpsBuf>,
         capture_skip: usize,
-    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
+    ) -> Result<CapturedChunk, String> {
         let gpu = c.gpu()?;
         let count = tokens.len();
         let h = self.cfg.hidden;
@@ -2305,10 +2306,9 @@ impl Inkling2 {
                     }
                     let mut fused_all = count <= 8 || count >= 32;
                     if fused_all {
-                        #[expect(clippy::needless_range_loop)]
-                        for p in 0..3 {
+                        for ctrl in &ctrls[..3] {
                             let ok = matches!(
-                                (ctrls[p].forget.bf16_dense_raw(), ctrls[p].gain.bf16_dense_raw()),
+                                (ctrl.forget.bf16_dense_raw(), ctrl.gain.bf16_dense_raw()),
                                 (Some((_, _, fr, fc)), Some((_, _, gr, gc)))
                                     if fr == h && gr == h && fc == gc && fc <= 128 && fc % 4 == 0 && (count <= 8 || fc % 32 == 0)
                             );

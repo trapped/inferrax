@@ -1,3 +1,5 @@
+type VerifiedTokens = (Vec<u32>, usize, usize);
+
 use crate::{
     Checkpoint,
     inkling2::{Inkling2, Inkling2PromptSnap},
@@ -547,8 +549,7 @@ impl Decoder<'_> {
     // All chunks in one call are verification windows from the same model.
     // Snapshot only mutable histories; weights and the expert cache stay shared.
     // Report submitted drafts and inputs actually replayed, not just rejected tokens.
-    #[expect(clippy::type_complexity)]
-    pub(crate) fn verify_chunks(rows: &mut [(&mut Self, &[u32])]) -> Vec<Result<(Vec<u32>, usize, usize), String>> {
+    pub(crate) fn verify_chunks(rows: &mut [(&mut Self, &[u32])]) -> Vec<Result<VerifiedTokens, String>> {
         Self::verify_chunks_capturing(rows, None)
             .into_iter()
             .map(|r| r.map(|(ids, sub, rep, _)| (ids, sub, rep)))

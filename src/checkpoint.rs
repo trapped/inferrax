@@ -1,5 +1,7 @@
 //! Read-only SafeTensors access. Keep the packed shards file-backed and slice only
 //! the requested projection, expert or embedding row.
+type MappedQ8 = ([(*mut std::ffi::c_void, usize); 3], usize, usize);
+
 use crate::experts::{ExpertCache, ExpertStats, Payload};
 use crate::linear::{Affine, Input, Linear, Packed, Projection};
 use crate::prism::Prism;
@@ -988,11 +990,10 @@ impl Checkpoint {
     /// Zero-copy Metal buffer handles `(w, s, b)` + `(rows, cols)` for a
     /// 2D 8-bit group-64 BF16-parameter affine tensor (e.g. `embed_tokens`),
     /// copying 0 bytes into RAM. Pointers remain valid while `&self` is borrowed.
-    #[expect(clippy::type_complexity)]
     pub(crate) fn q8_affine_mmap_ptrs(
         &self,
         base: &str,
-    ) -> Result<Option<([(*mut std::ffi::c_void, usize); 3], usize, usize)>, String> {
+    ) -> Result<Option<MappedQ8>, String> {
         let Some(&id) = self.entry_index.get(&format!("{base}.weight")) else {
             return Ok(None);
         };

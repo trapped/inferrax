@@ -8,7 +8,7 @@
 use super::math::{STREAMS, inject, inject_scaled};
 use super::{Layer, LayerMeta, build_final_spec, mixer, mixers, routed_span};
 use crate::checkpoint::Checkpoint;
-use crate::linear::attention::{CachedFinalBindings, State};
+use crate::linear::attention::State;
 use crate::qwen;
 use serde_json::{Value, json};
 use std::rc::Rc;
@@ -39,8 +39,7 @@ struct MtpShared {
     final_base: String,
     final_ids: [Option<usize>; 3],
     lm_head_id: Option<usize>,
-    #[expect(clippy::type_complexity)]
-    cached_final: Rc<std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
+    cached_final: Rc<super::FinalCache>,
     width: usize,
     eps: f32,
     limit: usize,

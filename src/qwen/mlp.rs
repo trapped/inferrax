@@ -1,5 +1,7 @@
 //! Qwen's dense, shared and routed SwiGLU paths. The scheduler and the Metal
 //! bridge do not need to know about checkpoint naming or routing conventions.
+type PrefillMeta<'a> = (&'a [String; 3], &'a [String; 3], usize, usize, usize, bool, u32);
+
 use super::{Checkpoint, Value, dim, sigmoid, silu, softmax, width};
 use crate::checkpoint::SwiGlu;
 
@@ -204,9 +206,8 @@ impl Mlp {
     /// `flags`: bit 0 = routed 4-bit g32 BF16 (else 4-bit g64 BF16);
     ///          bit 1 = shared 8-bit g64 BF16 (including promoted g128, else 4-bit g64 BF16);
     ///          bit 2 = routed down_proj 5-bit g64 BF16 (e.g. Unsloth mixed-bit Qwen4).
-    #[expect(clippy::type_complexity)]
     pub(crate) fn prefill_meta(&self, c: &Checkpoint, width: usize)
-        -> Option<(&[String; 3], &[String; 3], usize, usize, usize, bool, u32)>
+        -> Option<PrefillMeta<'_>>
     {
         let Routed { routing, stacked: true, switch_names, shared_names, .. } = self.inner.routed.as_ref()? else {
             return None;

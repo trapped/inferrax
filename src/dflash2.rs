@@ -558,9 +558,8 @@ impl DepthModel {
             let start_k = if self.smooth_curve { 1 } else { 8 };
             let mut best_k: Option<usize> = None;
             let mut best_dist = usize::MAX;
-            #[expect(clippy::needless_range_loop)]
-            for k in start_k..self.ema_v.len() {
-                if self.seen_v[k] > 0.0 {
+            for (k, &seen) in self.seen_v[..self.ema_v.len()].iter().enumerate().skip(start_k) {
+                if seen > 0.0 {
                     let d = k.abs_diff(j);
                     if d < best_dist {
                         best_dist = d;
@@ -735,11 +734,10 @@ fn push_q8_g64_aligned(blob: &mut Vec<u8>, bf16_bytes: &[u8], rows: usize, cols:
         for g in 0..groups_per_row {
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
-            #[expect(clippy::needless_range_loop)]
-            for i in 0..64 {
+            for (i, dst) in vals.iter_mut().enumerate() {
                 let b = (g * 64 + i) * 2;
                 let v = bf16_to_f32(src_row[b], src_row[b + 1]);
-                vals[i] = v;
+                *dst = v;
                 if v < min_v { min_v = v; }
                 if v > max_v { max_v = v; }
             }
@@ -787,11 +785,10 @@ fn push_q4_g64_aligned(blob: &mut Vec<u8>, bf16_bytes: &[u8], rows: usize, cols:
         for g in 0..groups_per_row {
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
-            #[expect(clippy::needless_range_loop)]
-            for i in 0..64 {
+            for (i, dst) in vals.iter_mut().enumerate() {
                 let b = (g * 64 + i) * 2;
                 let v = bf16_to_f32(src_row[b], src_row[b + 1]);
-                vals[i] = v;
+                *dst = v;
                 if v < min_v { min_v = v; }
                 if v > max_v { max_v = v; }
             }
@@ -2879,9 +2876,8 @@ impl DFlash2 {
             }
             if self.min_cum_prob > 0.0 || self.throughput_sizing {
                 let mut denom = 0.0f32;
-                #[expect(clippy::needless_range_loop)]
-                for c in 0..k {
-                    denom += (scores[c] - best_score).exp();
+                for &score in &scores[..k] {
+                    denom += (score - best_score).exp();
                 }
                 let prob = 1.0 / denom;
                 probs[p] = prob;

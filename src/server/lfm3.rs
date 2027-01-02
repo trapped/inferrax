@@ -69,14 +69,13 @@ fn template_json(v: &Value) -> String {
 }
 
 impl ChatTokenizer {
-    #[expect(clippy::type_complexity)]
     pub(super) fn render_lfm3(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
         thinking: bool,
         extra: &str,
-    ) -> Result<(Vec<u32>, Option<&'static str>, Vec<usize>), String> {
+    ) -> Result<super::RenderedPrompt, String> {
         let mut p = Prompt {
             tok: self,
             ids: Vec::new(),

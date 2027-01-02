@@ -1581,9 +1581,7 @@ mod tests {
         }
         let mix_row = |row: usize, t: usize, gamma_w: &[f32]| -> Vec<f32> {
             let mut acc = vec![0.0f32; h];
-            #[expect(clippy::needless_range_loop)]
-            for k in 0..n_taps {
-                let a = alphas[row][k];
+            for (k, &a) in alphas[row][..n_taps].iter().enumerate() {
                 let off = (k * tap_stride + t) * h;
                 for d in 0..h {
                     acc[d] += a * taps_vals[off + d];

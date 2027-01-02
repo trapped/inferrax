@@ -13,6 +13,9 @@
 //! - `POST /v1/messages` (Anthropic Messages API, sync & SSE streaming, thinking & tool_use)
 //! - `POST /v1/messages/count_tokens` (Anthropic token counter)
 
+type RenderedPrompt = (Vec<u32>, Option<&'static str>, Vec<usize>);
+type RenderedMultimodal = (Vec<u32>, Option<&'static str>, Vec<usize>, Option<Arc<PromptMultimodal>>);
+
 mod lfm3;
 
 use crate::{
@@ -596,14 +599,13 @@ impl ChatTokenizer {
             || self.mg_eot == Some(id)
     }
 
-    #[expect(clippy::type_complexity)]
     fn render_chat(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
         effort: &str,
         opts: &RenderOptions,
-    ) -> Result<(Vec<u32>, Option<&'static str>, Vec<usize>), String> {
+    ) -> Result<RenderedPrompt, String> {
         let (ids, think, bounds, _) =
             self.render_chat_multimodal(messages, tools, effort, opts, None, &[])?;
         Ok((ids, think, bounds))
@@ -660,7 +662,6 @@ impl ChatTokenizer {
         Ok(())
     }
 
-    #[expect(clippy::type_complexity)]
     fn render_chat_multimodal(
         &self,
         messages: &[ChatMessage],
@@ -669,7 +670,7 @@ impl ChatTokenizer {
         opts: &RenderOptions,
         vcfg: Option<&VisionConfig>,
         images: &[EncodedImage],
-    ) -> Result<(Vec<u32>, Option<&'static str>, Vec<usize>, Option<Arc<PromptMultimodal>>), String> {
+    ) -> Result<RenderedMultimodal, String> {
         let effective_tools: &[ToolSpec] = match opts.tool_choice {
             ToolChoice::None => &[],
             _ => tools,
